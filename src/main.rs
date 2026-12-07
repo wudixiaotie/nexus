@@ -78,7 +78,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
-    let db_path = std::env::var("DB_PATH").unwrap_or_else(|_| "/var/lib/nexus/chat.db".to_string());
+    let db_path = std::env::var("DB_PATH").unwrap_or_else(|_| "/var/lib/nexus/nexus.db".to_string());
     if let Some(parent) = std::path::Path::new(&db_path).parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
