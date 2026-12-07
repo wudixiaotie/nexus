@@ -6,7 +6,9 @@ use axum::{
     Json, Router,
 };
 use clap::{Parser, Subcommand};
-use futures_util::StreamExt;
+use futures_util::Stream;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use reqwest::Client;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -105,6 +107,7 @@ async fn main() -> anyhow::Result<()> {
                 .route("/nexus/api/conversations/{id}/messages", get(get_messages))
                 .route("/nexus/api/models", get(list_models))
                 .route("/health", get(|| async { "ok" }))
+                .layer(axum::extract::DefaultBodyLimit::max(40 * 1024 * 1024))
                 .with_state(state);
 
             let addr: SocketAddr = format!("127.0.0.1:{}", port).parse()?;
@@ -466,6 +469,140 @@ struct Message {
     content: serde_json::Value,
 }
 
+fn message_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| {
+                if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                    if text.trim().is_empty() {
+                        return None;
+                    }
+                    return Some(text.to_string());
+                }
+                match part.get("type").and_then(|v| v.as_str()) {
+                    Some("image_url") => Some("图片".to_string()),
+                    Some("file") => part
+                        .get("file")
+                        .and_then(|f| f.get("filename"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| Some("PDF".to_string())),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => other.to_string(),
+    }
+}
+
+fn title_from_text(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(32).collect()
+}
+
+fn sse_delta(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("data:")?.trim();
+    if rest.is_empty() || rest == "[DONE]" {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(rest).ok()?;
+    v["choices"][0]["delta"]["content"]
+        .as_str()
+        .or_else(|| v["choices"][0]["message"]["content"].as_str())
+        .map(|s| s.to_string())
+}
+
+struct TeeSave<S> {
+    inner: S,
+    acc: String,
+    pending: String,
+    db: Db,
+    conv_id: String,
+    provider: String,
+    model: String,
+    saved: bool,
+}
+
+impl<S> TeeSave<S> {
+    fn take_line(&mut self) {
+        while let Some(idx) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=idx).collect();
+            if let Some(delta) = sse_delta(line.trim_end_matches(['\r', '\n'])) {
+                self.acc.push_str(&delta);
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        if self.saved {
+            return;
+        }
+        self.take_line();
+        let leftover = self.pending.trim().to_string();
+        if let Some(delta) = sse_delta(&leftover) {
+            self.acc.push_str(&delta);
+        }
+        self.pending.clear();
+        let text = self.acc.trim().to_string();
+        if text.is_empty() {
+            self.saved = true;
+            return;
+        }
+        self.saved = true;
+        let stored = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_string());
+        let db = self.db.clone();
+        let conv_id = self.conv_id.clone();
+        let provider = self.provider.clone();
+        let model = self.model.clone();
+        tokio::spawn(async move {
+            let conn = db.lock().await;
+            let now = chrono::Utc::now().timestamp();
+            let _ = conn.execute(
+                "INSERT INTO messages (id, conversation_id, role, content, provider, model, created_at) VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6)",
+                params![Uuid::new_v4().to_string(), conv_id, stored, provider, model, now],
+            );
+        });
+    }
+}
+
+impl<S> Stream for TeeSave<S>
+where
+    S: Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+{
+    type Item = Result<bytes::Bytes, std::io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if let Ok(text) = std::str::from_utf8(&chunk) {
+                    this.pending.push_str(text);
+                    this.take_line();
+                }
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.save();
+                Poll::Ready(Some(Err(std::io::Error::other(err))))
+            }
+            Poll::Ready(None) => {
+                this.save();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S> Drop for TeeSave<S> {
+    fn drop(&mut self) {
+        self.save();
+    }
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -537,6 +674,7 @@ async fn chat_completions(
     {
         let db = state.db.lock().await;
         let now = chrono::Utc::now().timestamp();
+        let mut first_user = None;
         for msg in &req.messages {
             if msg.role == "user" || msg.role == "system" {
                 let content_str = serde_json::to_string(&msg.content).unwrap_or_default();
@@ -545,6 +683,20 @@ async fn chat_completions(
                     params![Uuid::new_v4().to_string(), conv_id, msg.role, content_str, provider_name, req.model, now],
                 )
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if msg.role == "user" && first_user.is_none() {
+                    first_user = Some(message_text(&msg.content));
+                }
+            }
+        }
+        if history.is_empty() {
+            if let Some(text) = first_user {
+                let title = title_from_text(&text);
+                if !title.is_empty() {
+                    let _ = db.execute(
+                        "UPDATE conversations SET title = ?1 WHERE id = ?2 AND title IN ('New Chat', '新对话')",
+                        params![title, conv_id],
+                    );
+                }
             }
         }
         db.execute(
@@ -589,10 +741,17 @@ async fn chat_completions(
     let is_stream = req.stream.unwrap_or(false);
     if is_stream {
         // 流式直接透传（assistant 消息暂不自动入库，可后续完善）
-        let stream = resp.bytes_stream();
-        let body = axum::body::Body::from_stream(stream.map(|r| {
-            r.map(|b| b).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-        }));
+        let tee = TeeSave {
+            inner: resp.bytes_stream(),
+            acc: String::new(),
+            pending: String::new(),
+            db: state.db.clone(),
+            conv_id,
+            provider: provider_name,
+            model: req.model,
+            saved: false,
+        };
+        let body = axum::body::Body::from_stream(tee);
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/event-stream")
@@ -604,9 +763,10 @@ async fn chat_completions(
         if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
             let db = state.db.lock().await;
             let now = chrono::Utc::now().timestamp();
+            let stored = serde_json::to_string(content).unwrap_or_else(|_| "\"\"".to_string());
             let _ = db.execute(
                 "INSERT INTO messages (id, conversation_id, role, content, provider, model, created_at) VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6)",
-                params![Uuid::new_v4().to_string(), conv_id, content, provider_name, req.model, now],
+                params![Uuid::new_v4().to_string(), conv_id, stored, provider_name, req.model, now],
             );
         }
         Ok(Json(json).into_response())
@@ -739,5 +899,30 @@ mod tests {
         let code = format!("{:06}", hotp(b"12345678901234567890", (now / 30) as u64));
         assert!(totp_ok(&secret, &code, now));
         assert!(!totp_ok(&secret, "000000", now));
+    }
+
+    #[test]
+    fn title_clips_to_one_line() {
+        assert_eq!(title_from_text("  你好\n世界  "), "你好 世界");
+        assert_eq!(title_from_text(&"字".repeat(40)).chars().count(), 32);
+    }
+
+    #[test]
+    fn sse_reads_delta() {
+        assert_eq!(
+            sse_delta("data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}").as_deref(),
+            Some("你")
+        );
+        assert_eq!(sse_delta("data: [DONE]"), None);
+    }
+
+    #[test]
+    fn attachment_title_skips_file_bytes() {
+        let content = serde_json::json!([
+            {"type": "text", "text": "看这份材料"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,aaaa"}},
+            {"type": "file", "file": {"filename": "合同.pdf", "file_data": "data:application/pdf;base64,bbbb"}}
+        ]);
+        assert_eq!(message_text(&content), "看这份材料 图片 合同.pdf");
     }
 }

@@ -2,426 +2,363 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#12110f">
 <title>Nexus</title>
 <style>
 :root {
-  --bg: #09090b;
-  --side: #101012;
-  --elev: #161618;
-  --line: rgba(255,255,255,.08);
-  --line-strong: rgba(255,255,255,.14);
-  --text: #f4f4f5;
-  --muted: #8b8b93;
-  --faint: #5c5c66;
-  --user: #2a2a2e;
-  --danger: #f07178;
-  --shadow: 0 24px 80px rgba(0,0,0,.45);
-  --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
-  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --bg: #12110f;
+  --side: #1a1916;
+  --elev: #23211d;
+  --ink: #f3f0e8;
+  --muted: #a39c90;
+  --faint: #736d63;
+  --line: rgba(243,240,232,.1);
+  --line2: rgba(243,240,232,.18);
+  --user: #2b2924;
+  --danger: #e08574;
+  --serif: "Iowan Old Style", Palatino, "Songti SC", "Noto Serif SC", Georgia, serif;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --side-w: 280px;
+  --thread: 42rem;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: 100%; }
 body {
   font-family: var(--sans);
   background: var(--bg);
-  color: var(--text);
+  color: var(--ink);
   height: 100dvh;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
 }
-button, input, textarea, select { font-family: inherit; color: inherit; }
-button { cursor: pointer; }
+button, input, textarea, select { font-family: inherit; color: inherit; font-size: 16px; }
+button { cursor: pointer; background: none; border: none; }
+img { max-width: 100%; display: block; }
 
 #login {
-  position: fixed; inset: 0;
-  z-index: 100;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-columns: 1fr;
+  background:
+    radial-gradient(800px 420px at 80% -10%, rgba(243,240,232,.06), transparent 55%),
+    var(--bg);
+}
+.login-aside { display: none; }
+.login-main {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
-  background:
-    radial-gradient(900px 480px at 50% -10%, rgba(255,255,255,.06), transparent 60%),
-    var(--bg);
+  padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom));
 }
-#login .card {
-  width: min(400px, 100%);
-  background: rgba(22,22,24,.92);
-  border: 1px solid var(--line);
-  border-radius: 20px;
-  padding: 32px 28px 28px;
-  box-shadow: var(--shadow);
-}
-.mark {
-  width: 36px; height: 36px;
-  border-radius: 10px;
-  display: grid; place-items: center;
-  background: #fafafa;
-  color: #09090b;
-  font-weight: 650;
-  font-size: 16px;
-  letter-spacing: -.04em;
-  margin-bottom: 18px;
-}
-#login h1 {
-  font-size: 22px;
-  font-weight: 600;
+.login-card { width: min(420px, 100%); }
+.wordmark {
+  font-family: var(--serif);
+  font-size: 28px;
   letter-spacing: -.03em;
-  line-height: 1.2;
+  font-weight: 500;
 }
-#login .sub {
-  margin: 6px 0 22px;
-  color: var(--muted);
-  font-size: 14px;
+.login-card h1 {
+  margin-top: 28px;
+  font-family: var(--serif);
+  font-size: 34px;
+  font-weight: 500;
+  letter-spacing: -.03em;
 }
-#login label {
-  display: block;
-  margin: 0 0 6px;
-  color: var(--muted);
-  font-size: 12px;
-  letter-spacing: .01em;
-}
+.login-card .sub { margin: 8px 0 28px; color: var(--muted); font-size: 15px; line-height: 1.5; }
+#login label { display: block; margin: 0 0 6px; color: var(--muted); font-size: 13px; }
 #login input {
   width: 100%;
-  height: 44px;
-  margin-bottom: 14px;
-  padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid var(--line-strong);
-  background: #0c0c0e;
-  font-size: 15px;
+  height: 48px;
+  margin-bottom: 16px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line2);
+  background: transparent;
   outline: none;
-  transition: border-color .15s, box-shadow .15s;
 }
-#login input:focus {
-  border-color: rgba(255,255,255,.38);
-  box-shadow: 0 0 0 3px rgba(255,255,255,.06);
-}
-#loginErr {
-  min-height: 18px;
-  margin: -4px 0 12px;
-  color: var(--danger);
-  font-size: 13px;
-}
-#login button {
+#login input:focus { border-color: rgba(243,240,232,.45); }
+#loginErr { min-height: 20px; margin: -6px 0 12px; color: var(--danger); font-size: 13px; }
+#login button[type="submit"] {
   width: 100%;
-  height: 44px;
-  border: none;
-  border-radius: 10px;
-  background: #fafafa;
-  color: #09090b;
-  font-size: 15px;
+  height: 48px;
+  border-radius: 12px;
+  background: var(--ink);
+  color: #161512;
   font-weight: 600;
 }
-#login button:hover { background: #fff; }
-#login button:active { transform: translateY(1px); }
+#login button[type="submit"]:active { transform: translateY(1px); }
 
-#app {
-  display: none;
-  height: 100dvh;
-  background: var(--bg);
-  flex-direction: column;
-}
-
+#app { display: none; height: 100dvh; min-height: 0; }
 #overlay {
   position: fixed; inset: 0;
-  background: rgba(0,0,0,.55);
-  z-index: 40;
+  background: rgba(0,0,0,.48);
+  z-index: 20;
   display: none;
 }
 #overlay.show { display: block; }
-
 #sidebar {
   position: fixed;
-  top: 0; left: 0; bottom: 0;
-  width: min(300px, 86vw);
+  z-index: 30;
+  top: 0; bottom: 0; left: 0;
+  width: min(86vw, 320px);
   background: var(--side);
-  z-index: 50;
+  border-right: 1px solid var(--line);
   transform: translateX(-105%);
-  transition: transform .22s ease;
+  transition: transform .2s ease;
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--line);
+  padding-top: env(safe-area-inset-top);
 }
-#sidebar.open { transform: translateX(0); }
-#sidebar header {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 16px 14px 8px;
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-weight: 600;
-  letter-spacing: -.03em;
-}
-.brand i {
-  width: 22px; height: 22px;
-  border-radius: 6px;
-  background: #fafafa;
-  color: #09090b;
-  display: grid; place-items: center;
-  font-style: normal;
-  font-size: 12px;
-  font-weight: 700;
-}
+#sidebar.open { transform: none; }
+.side-top { padding: 16px 14px 8px; }
+.brand { font-family: var(--serif); font-size: 22px; letter-spacing: -.03em; }
 #newchat {
-  margin: 8px 12px 12px;
-  height: 36px;
-  border-radius: 9px;
-  border: 1px solid var(--line-strong);
-  background: transparent;
-  color: var(--text);
-  font-size: 13.5px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
+  margin-top: 14px;
+  width: 100%;
+  height: 40px;
+  border-radius: 10px;
+  border: 1px solid var(--line2);
+  font-size: 14px;
 }
-#newchat:hover { background: rgba(255,255,255,.04); }
-#conversations {
-  flex: 1;
-  overflow-y: auto;
-  padding: 0 8px 8px;
-}
-#conversations::-webkit-scrollbar { width: 8px; }
-#conversations::-webkit-scrollbar-thumb { background: rgba(255,255,255,.12); border-radius: 8px; }
+#newchat:hover { background: rgba(243,240,232,.04); }
+#conversations { flex: 1; overflow-y: auto; padding: 8px; overscroll-behavior: contain; }
 .conv {
+  width: 100%;
+  min-height: 48px;
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 2px 0;
-  padding: 9px 10px;
-  border-radius: 9px;
-  cursor: pointer;
-  font-size: 14px;
-  color: #d4d4d8;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 12px;
 }
-.conv:hover { background: rgba(255,255,255,.04); }
-.conv.active { background: rgba(255,255,255,.08); color: #fff; }
-.conv .t {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.conv .del {
-  opacity: 0;
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  padding: 2px 4px;
-  border-radius: 6px;
-}
-.conv:hover .del, .conv .del:focus { opacity: 1; }
-.conv .del:hover { color: var(--danger); background: rgba(240,113,120,.1); }
-#provider-wrap {
-  padding: 12px;
-  border-top: 1px solid var(--line);
-}
-#provider-wrap span {
-  display: block;
-  margin-bottom: 6px;
-  color: var(--faint);
-  font-size: 11px;
-  letter-spacing: .08em;
-  text-transform: uppercase;
-}
+.conv:hover, .conv.active { background: rgba(243,240,232,.06); }
+.conv .t { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.conv .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.conv .when { color: var(--faint); font-size: 11px; }
+.conv .del { color: var(--muted); font-size: 12px; padding: 6px; border-radius: 8px; flex-shrink: 0; }
+.conv .del.arm { color: var(--danger); }
+.side-foot { padding: 12px; border-top: 1px solid var(--line); padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+.side-foot span { display: block; margin-bottom: 6px; color: var(--faint); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
 #provider {
   width: 100%;
-  height: 36px;
-  padding: 0 10px;
-  border-radius: 9px;
+  height: 40px;
+  border-radius: 10px;
   border: 1px solid var(--line);
-  background: #0c0c0e;
-  font-size: 13px;
-  outline: none;
+  background: #12110f;
+  padding: 0 10px;
 }
+#logout { margin-top: 10px; color: var(--muted); font-size: 13px; height: 36px; }
 
-.main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  position: relative;
-  height: 100dvh;
-}
+.main { height: 100dvh; min-width: 0; display: flex; flex-direction: column; }
 #topbar {
-  height: 52px;
+  height: calc(52px + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) 8px 0;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 10px;
+  gap: 6px;
   flex-shrink: 0;
 }
-#topbar .menu {
-  width: 36px; height: 36px;
-  border: none;
-  border-radius: 9px;
+.iconbtn {
+  width: 40px; height: 40px;
+  border-radius: 10px;
+  display: grid; place-items: center;
+  color: var(--ink);
+}
+.iconbtn:hover { background: rgba(243,240,232,.05); }
+#topTitle { font-size: 15px; font-weight: 600; letter-spacing: -.02em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#messages { flex: 1; overflow-y: auto; padding: 8px 16px 12px; overscroll-behavior: contain; }
+.thread, .empty { width: min(var(--thread), 100%); margin: 0 auto; }
+.empty { min-height: 100%; display: flex; flex-direction: column; justify-content: center; padding: 24px 0 48px; }
+.empty h2 { font-family: var(--serif); font-weight: 500; font-size: 36px; letter-spacing: -.03em; }
+.empty p { margin: 8px 0 18px; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chips button, .filechip, .pdfchip {
+  border: 1px solid var(--line2);
+  border-radius: 999px;
+  padding: 8px 12px;
+  color: var(--muted);
+  font-size: 13px;
   background: transparent;
-  font-size: 18px;
 }
-#topbar .menu:hover { background: rgba(255,255,255,.05); }
-#topbar .title {
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -.02em;
-}
-#messages {
-  flex: 1;
-  overflow-y: auto;
-  padding: 8px 16px 12px;
-}
-#messages:empty {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-#messages:empty::before {
-  content: "发一条消息开始";
-  color: var(--faint);
-  font-size: 15px;
-  letter-spacing: -.01em;
-}
-.thread {
-  width: min(720px, 100%);
-  margin: 0 auto;
-}
-.msg {
-  margin: 0 0 18px;
-  line-height: 1.7;
-  font-size: 15.5px;
-  word-wrap: break-word;
-  white-space: pre-wrap;
-}
-.msg.user {
+.msg { position: relative; margin: 0 0 22px; }
+.msg .who { font-family: var(--serif); font-style: italic; color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+.msg.user { display: flex; flex-direction: column; align-items: flex-end; }
+.msg.user .body {
   width: fit-content;
-  max-width: min(85%, 540px);
-  margin-left: auto;
+  max-width: min(85%, 34rem);
   padding: 10px 14px;
   background: var(--user);
-  border-radius: 16px 16px 5px 16px;
+  border-radius: 18px 18px 6px 18px;
 }
-.msg.assistant {
-  max-width: 100%;
-  padding: 2px 2px 2px 0;
-  color: #ececef;
+.msg .body { line-height: 1.65; font-size: 16px; word-wrap: break-word; }
+.msg .body code { font-family: var(--mono); font-size: .9em; background: rgba(243,240,232,.08); padding: 0 4px; border-radius: 4px; }
+.msg pre {
+  margin: 10px 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  background: #0c0c0b;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.55;
 }
+.atts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.atts img { width: min(240px, 70vw); max-height: 240px; object-fit: cover; border-radius: 14px; border: 1px solid var(--line); }
+.pdfchip { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); }
+.copy {
+  opacity: 0;
+  margin-top: 4px;
+  color: var(--faint);
+  font-size: 12px;
+  padding: 2px 0;
+}
+.msg:hover .copy, .copy:focus { opacity: 1; }
 
-#input-area {
-  position: fixed;
-  left: 0; right: 0; bottom: 0;
-  padding: 0 16px calc(14px + env(safe-area-inset-bottom));
-  background: linear-gradient(transparent, var(--bg) 28%);
-}
+.dock { flex-shrink: 0; padding: 0 12px calc(12px + env(safe-area-inset-bottom)); }
 .composer {
-  width: min(720px, 100%);
+  width: min(var(--thread), 100%);
   margin: 0 auto;
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  padding: 8px 8px 8px 16px;
-  border-radius: 22px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line2);
   background: var(--elev);
-  box-shadow: 0 10px 40px rgba(0,0,0,.28);
+  border-radius: 22px;
+  padding: 8px 8px 8px 12px;
 }
+#pending { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 4px 8px; }
+#pending:empty { display: none; }
+.pend {
+  position: relative;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: #161512;
+  overflow: hidden;
+}
+.pend img { width: 72px; height: 72px; object-fit: cover; }
+.pend .pdf { width: 140px; height: 72px; display: flex; align-items: center; padding: 8px 28px 8px 10px; font-size: 12px; line-height: 1.3; }
+.pend .x {
+  position: absolute; top: 4px; right: 4px;
+  width: 22px; height: 22px; border-radius: 50%;
+  background: rgba(0,0,0,.6); color: white; font-size: 14px;
+}
+.composer-row { display: flex; align-items: flex-end; gap: 6px; }
 #input {
   flex: 1;
   border: none;
   outline: none;
   resize: none;
   background: transparent;
-  font-size: 16px;
-  line-height: 1.5;
+  line-height: 1.45;
   max-height: 160px;
-  padding: 8px 0;
+  padding: 8px 4px;
 }
 #input::placeholder { color: var(--faint); }
 #send {
-  width: 34px; height: 34px;
-  border: none;
+  width: 36px; height: 36px;
   border-radius: 50%;
-  background: #fafafa;
-  color: #09090b;
-  font-size: 16px;
+  background: var(--ink);
+  color: #161512;
   font-weight: 700;
   flex-shrink: 0;
-  margin-bottom: 2px;
 }
-#send:hover { background: #fff; }
-#send:disabled { opacity: .4; }
+#send.stop { border-radius: 10px; }
+#send:disabled { opacity: .35; }
+#sendErr { width: min(var(--thread), 100%); margin: 6px auto 0; min-height: 18px; color: var(--danger); font-size: 13px; }
+.hint { width: min(var(--thread), 100%); margin: 6px auto 0; color: var(--faint); font-size: 12px; text-align: center; }
+.drop #composer { outline: 1px dashed var(--line2); }
 
-@media (max-width: 767px) {
-  .conv .del { opacity: 1; }
-  #messages { padding-bottom: 96px; }
+@media (hover: none) {
+  .copy { opacity: 1; }
 }
-@media (min-width: 768px) {
-  #app { flex-direction: row; }
-  #app.ready, #app[style*="flex"] { display: flex; }
-  #sidebar {
-    position: relative;
-    transform: none;
-    width: 268px;
-    flex-shrink: 0;
+@media (min-width: 900px) {
+  #login { grid-template-columns: 1.05fr .95fr; }
+  .login-aside {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    padding: 48px;
+    border-right: 1px solid var(--line);
   }
-  #topbar .menu { display: none; }
-  #topbar { padding-left: 22px; }
-  #input-area {
-    position: relative;
-    background: var(--bg);
-    padding: 8px 20px 18px;
-  }
-  #messages { padding: 8px 28px 8px; }
+  .login-aside .big { font-family: var(--serif); font-size: clamp(64px, 8vw, 108px); letter-spacing: -.045em; line-height: .9; }
+  .login-aside p { margin-top: 18px; max-width: 18em; color: var(--muted); font-size: 16px; line-height: 1.6; }
+  .login-card .wordmark { display: none; }
+  #app.show { display: flex; }
+  #sidebar { position: relative; transform: none; width: var(--side-w); flex-shrink: 0; }
   #overlay { display: none !important; }
+  .menu { display: none; }
+  #topbar { padding-left: 22px; }
+  #messages { padding: 12px 28px; }
+  .dock { padding: 0 24px 18px; }
+}
+@media (min-width: 900px) and (max-width: 1180px) {
+  :root { --side-w: 240px; }
 }
 </style>
 </head>
 <body>
 <div id="login">
-  <div class="card">
-    <div class="mark">N</div>
-    <h1>登录 Nexus</h1>
-    <p class="sub">用户名、密码，以及手机上的 6 位验证码</p>
-    <label for="userName">用户名</label>
-    <input id="userName" placeholder="名字" autocomplete="username" />
-    <label for="userPass">密码</label>
-    <input id="userPass" type="password" placeholder="至少 8 位" autocomplete="current-password" />
-    <label for="userCode">验证码</label>
-    <input id="userCode" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code" />
-    <p id="loginErr"></p>
-    <button onclick="doLogin()">继续</button>
+  <aside class="login-aside">
+    <div class="big">Nexus</div>
+    <p>密码，再加上手机上每 30 秒变化的验证码。</p>
+  </aside>
+  <div class="login-main">
+    <form class="login-card" onsubmit="event.preventDefault(); doLogin();">
+      <div class="wordmark">Nexus</div>
+      <h1>登录</h1>
+      <p class="sub">用户名、密码，以及验证器里的 6 位数</p>
+      <label for="userName">用户名</label>
+      <input id="userName" autocomplete="username" />
+      <label for="userPass">密码</label>
+      <input id="userPass" type="password" autocomplete="current-password" />
+      <label for="userCode">验证码</label>
+      <input id="userCode" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6 位数字" />
+      <p id="loginErr"></p>
+      <button type="submit">继续</button>
+    </form>
   </div>
 </div>
 
 <div id="app">
-  <div id="overlay" onclick="toggleSidebar()"></div>
-  <div id="sidebar">
-    <header>
-      <div class="brand"><i>N</i> Nexus</div>
-    </header>
-    <button id="newchat" onclick="newChat()">＋ 新对话</button>
+  <div id="overlay" onclick="closeDrawer()"></div>
+  <aside id="sidebar">
+    <div class="side-top">
+      <div class="brand">Nexus</div>
+      <button id="newchat" type="button" onclick="newChat()">新对话</button>
+    </div>
     <div id="conversations"></div>
-    <div id="provider-wrap">
+    <div class="side-foot">
       <span>模型</span>
       <select id="provider"></select>
+      <button id="logout" type="button" onclick="logout()">退出登录</button>
     </div>
-  </div>
-
+  </aside>
   <div class="main">
-    <div id="topbar">
-      <button class="menu" onclick="toggleSidebar()">☰</button>
-      <div class="title">Nexus</div>
-    </div>
+    <header id="topbar">
+      <button class="menu iconbtn" type="button" onclick="toggleSidebar()" aria-label="对话列表">
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 5h12M3 9h12M3 13h12"/></svg>
+      </button>
+      <div id="topTitle">Nexus</div>
+    </header>
     <div id="messages"></div>
-    <div id="input-area">
-      <div class="composer">
-        <textarea id="input" rows="1" placeholder="写点什么…" oninput="autoResize(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();send();}"></textarea>
-        <button id="send" onclick="send()" aria-label="发送">↑</button>
+    <div class="dock">
+      <div id="drop">
+        <div class="composer" id="composer">
+          <div id="pending"></div>
+          <div class="composer-row">
+            <button class="iconbtn" type="button" onclick="document.getElementById('file').click()" aria-label="添加图片或 PDF">
+              <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 3v12M3 9h12"/></svg>
+            </button>
+            <textarea id="input" rows="1" placeholder="写点什么，或附上图片、PDF" oninput="autoResize(this)" onkeydown="onKey(event)"></textarea>
+            <button id="send" type="button" onclick="onSendClick()" aria-label="发送">↑</button>
+          </div>
+        </div>
       </div>
+      <p id="sendErr"></p>
+      <p class="hint">图片或 PDF · 手机可直接拍照或选文件</p>
+      <input id="file" type="file" accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,.pdf" multiple hidden />
     </div>
   </div>
 </div>
@@ -430,22 +367,188 @@ button { cursor: pointer; }
 const API = '/nexus/api';
 let key = localStorage.getItem('nexus_key') || '';
 let currentConv = null;
+let busy = false;
+let aborter = null;
+let pending = [];
 
-function autoResize(el) {
-  el.style.height = 'auto';
-  el.style.height = Math.min(el.scrollHeight, 160) + 'px';
-}
-
-function toggleSidebar() {
-  document.getElementById('sidebar').classList.toggle('open');
-  document.getElementById('overlay').classList.toggle('show');
-}
-
-async function api(path, opts = {}) {
-  const res = await fetch(API + path, {
-    ...opts,
-    headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', ...(opts.headers||{}) }
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, function (c) {
+    return ({ "&": "&" + "amp;", "<": "&" + "lt;", ">": "&" + "gt;", '"': "&" + "quot;", "'": "&" + "#39;" })[c];
   });
+}
+function renderText(raw) {
+  const parts = String(raw).split("```");
+  let html = "";
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) {
+      let code = parts[i];
+      const nl = code.indexOf("\n");
+      if (nl !== -1 && nl < 24) code = code.slice(nl + 1);
+      html += "<pre><code>" + escapeHtml(code.replace(/\n$/, "")) + "</code></pre>";
+    } else {
+      html += escapeHtml(parts[i]).split("\n").join("<br>").replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    }
+  }
+  return html;
+}
+function clip(s) { return String(s || "").replace(/\s+/g, " ").trim().slice(0, 32); }
+function relTime(ts) {
+  if (!ts) return "";
+  const d = Date.now() / 1000 - ts;
+  if (d < 60) return "刚刚";
+  if (d < 3600) return Math.floor(d / 60) + " 分钟前";
+  if (d < 86400) return Math.floor(d / 3600) + " 小时前";
+  if (d < 604800) return Math.floor(d / 86400) + " 天前";
+  const dt = new Date(ts * 1000);
+  return (dt.getMonth() + 1) + "/" + dt.getDate();
+}
+function narrow() { return window.matchMedia("(max-width: 899px)").matches; }
+function closeDrawer() {
+  document.getElementById("sidebar").classList.remove("open");
+  document.getElementById("overlay").classList.remove("show");
+}
+function toggleSidebar() {
+  if (!narrow()) return;
+  document.getElementById("sidebar").classList.toggle("open");
+  document.getElementById("overlay").classList.toggle("show");
+}
+function setTitle(t) { document.getElementById("topTitle").textContent = t || "Nexus"; }
+function autoResize(el) {
+  el.style.height = "auto";
+  el.style.height = Math.min(el.scrollHeight, 160) + "px";
+}
+function scrollDown() {
+  const el = document.getElementById("messages");
+  el.scrollTop = el.scrollHeight;
+}
+function emptyHtml() {
+  const box = document.createElement("div");
+  box.className = "empty";
+  box.innerHTML = '<h2>Nexus</h2><p>从一句话开始，也可以附上图片或 PDF。</p><div class="chips"></div>';
+  const chips = box.querySelector(".chips");
+  ["帮我把这段话写清楚一点", "用三句话说明这件事", "列一个简短的下一步"].forEach(function (t) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = t;
+    b.onclick = function () {
+      const input = document.getElementById("input");
+      input.value = t;
+      autoResize(input);
+      input.focus();
+    };
+    chips.appendChild(b);
+  });
+  return box;
+}
+function showEmpty() {
+  const el = document.getElementById("messages");
+  el.replaceChildren(emptyHtml());
+}
+function threadEl() {
+  let thread = document.querySelector("#messages .thread");
+  if (!thread) {
+    document.getElementById("messages").replaceChildren();
+    thread = document.createElement("div");
+    thread.className = "thread";
+    document.getElementById("messages").appendChild(thread);
+  }
+  return thread;
+}
+
+function safeUrl(url, kind) {
+  if (typeof url !== "string") return "";
+  if (kind === "image" && /^data:image\/(png|jpeg|gif|webp);base64,/i.test(url)) return url;
+  if (kind === "pdf" && /^data:application\/pdf;base64,/i.test(url)) return url;
+  return "";
+}
+function partsOf(content) {
+  if (typeof content === "string") return { text: content, files: [] };
+  if (!Array.isArray(content)) return { text: content == null ? "" : JSON.stringify(content), files: [] };
+  const text = [];
+  const files = [];
+  content.forEach(function (p) {
+    if (!p || typeof p !== "object") return;
+    if (p.type === "text" && p.text) text.push(p.text);
+    else if (p.type === "image_url" && p.image_url) files.push({ kind: "image", name: "图片", url: p.image_url.url || "" });
+    else if (p.type === "file" && p.file) files.push({ kind: "pdf", name: p.file.filename || "文件.pdf", url: p.file.file_data || "" });
+  });
+  return { text: text.join("\n"), files: files };
+}
+function openData(name, url) {
+  const mime = url.slice(5, url.indexOf(";"));
+  const b64 = url.slice(url.indexOf(",") + 1);
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const blob = new Blob([bytes], { type: mime });
+  const obj = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = obj;
+  a.target = "_blank";
+  a.rel = "noopener";
+  if (!window.matchMedia("(min-width: 900px)").matches) a.download = name;
+  a.click();
+  setTimeout(function () { URL.revokeObjectURL(obj); }, 60000);
+}
+function appendMessage(role, content) {
+  const parsed = partsOf(content);
+  const div = document.createElement("div");
+  div.className = "msg " + (role === "user" ? "user" : "assistant");
+  div._raw = parsed.text;
+  if (role !== "user") {
+    const who = document.createElement("div");
+    who.className = "who";
+    who.textContent = "Nexus";
+    div.appendChild(who);
+  }
+  if (parsed.files.length) {
+    const atts = document.createElement("div");
+    atts.className = "atts";
+    parsed.files.forEach(function (f) {
+      const url = safeUrl(f.url, f.kind);
+      if (!url) return;
+      if (f.kind === "image") {
+        const img = document.createElement("img");
+        img.src = url;
+        img.alt = f.name;
+        atts.appendChild(img);
+      } else {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "pdfchip";
+        btn.textContent = f.name;
+        btn.onclick = function () { openData(f.name, url); };
+        atts.appendChild(btn);
+      }
+    });
+    div.appendChild(atts);
+  }
+  const body = document.createElement("div");
+  body.className = "body";
+  if (parsed.text) body.innerHTML = renderText(parsed.text);
+  div.appendChild(body);
+  if (parsed.text) {
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "copy";
+    copy.textContent = "复制";
+    copy.onclick = function () {
+      navigator.clipboard.writeText(div._raw).then(function () {
+        copy.textContent = "已复制";
+        setTimeout(function () { copy.textContent = "复制"; }, 1200);
+      }).catch(function () {});
+    };
+    div.appendChild(copy);
+  }
+  threadEl().appendChild(div);
+  return div;
+}
+
+async function api(path, opts) {
+  opts = opts || {};
+  const res = await fetch(API + path, Object.assign({}, opts, {
+    headers: Object.assign({ "Authorization": "Bearer " + key, "Content-Type": "application/json" }, opts.headers || {})
+  }));
   if (!res.ok) {
     const err = new Error(await res.text());
     err.status = res.status;
@@ -454,56 +557,55 @@ async function api(path, opts = {}) {
   if (res.status === 204) return null;
   return res.json();
 }
-
 function showApp() {
-  document.getElementById('login').style.display = 'none';
-  const app = document.getElementById('app');
-  app.style.display = 'flex';
-  app.classList.add('ready');
+  document.getElementById("login").style.display = "none";
+  const app = document.getElementById("app");
+  app.style.display = "flex";
+  app.classList.add("show");
+  if (!currentConv) showEmpty();
 }
-
 function logout() {
-  key = '';
-  localStorage.removeItem('nexus_key');
-  const app = document.getElementById('app');
-  app.style.display = 'none';
-  app.classList.remove('ready');
-  document.getElementById('login').style.display = 'flex';
+  key = "";
+  currentConv = null;
+  pending = [];
+  renderPending();
+  localStorage.removeItem("nexus_key");
+  const app = document.getElementById("app");
+  app.style.display = "none";
+  app.classList.remove("show");
+  document.getElementById("login").style.display = "grid";
+  closeDrawer();
 }
-
 async function doLogin() {
-  const name = document.getElementById('userName').value.trim();
-  const password = document.getElementById('userPass').value;
-  const code = document.getElementById('userCode').value.trim();
-  const err = document.getElementById('loginErr');
-  err.textContent = '';
+  const name = document.getElementById("userName").value.trim();
+  const password = document.getElementById("userPass").value;
+  const code = document.getElementById("userCode").value.trim();
+  const err = document.getElementById("loginErr");
+  err.textContent = "";
   try {
-    const res = await fetch(API + '/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, password, code })
+    const res = await fetch(API + "/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name, password: password, code: code })
     });
-    if (!res.ok) {
-      err.textContent = '用户名、密码或验证码不对';
-      return;
-    }
+    if (!res.ok) { err.textContent = "用户名、密码或验证码不对"; return; }
     const data = await res.json();
     key = data.token;
-    localStorage.setItem('nexus_key', key);
-    document.getElementById('userPass').value = '';
-    document.getElementById('userCode').value = '';
+    localStorage.setItem("nexus_key", key);
+    document.getElementById("userPass").value = "";
+    document.getElementById("userCode").value = "";
     showApp();
     loadConversations();
     loadProviders();
+    document.getElementById("input").focus();
   } catch (e) {
-    err.textContent = '登录失败';
+    err.textContent = "登录失败";
   }
 }
-
 async function trySession() {
   if (!key) return;
   try {
-    await api('/conversations');
+    await api("/conversations");
     showApp();
     loadConversations();
     loadProviders();
@@ -511,116 +613,291 @@ async function trySession() {
     if (e.status === 401) logout();
   }
 }
-trySession();
 
 async function loadConversations() {
   try {
-    const list = await api('/conversations');
-    const el = document.getElementById('conversations');
-    el.innerHTML = list.map(c => `<div class="conv${c.id===currentConv?' active':''}" onclick="openConv('${c.id}');toggleSidebar()"><span class="t">${escapeHtml(c.title || '新对话')}</span><button type="button" class="del" onclick="event.stopPropagation();delConv('${c.id}')">删除</button></div>`).join('');
+    const list = await api("/conversations");
+    const el = document.getElementById("conversations");
+    el.replaceChildren();
+    list.forEach(function (c) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "conv" + (c.id === currentConv ? " active" : "");
+      row.dataset.id = c.id;
+      row.dataset.title = c.title || "新对话";
+      const t = document.createElement("span");
+      t.className = "t";
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = c.title || "新对话";
+      const when = document.createElement("span");
+      when.className = "when";
+      when.textContent = relTime(c.updated_at || c.created_at);
+      t.append(name, when);
+      const del = document.createElement("span");
+      del.className = "del";
+      del.textContent = "删除";
+      row.append(t, del);
+      el.appendChild(row);
+    });
   } catch (e) {
     if (e.status === 401) logout();
   }
 }
-
+document.getElementById("conversations").addEventListener("click", function (e) {
+  const row = e.target.closest(".conv");
+  if (!row) return;
+  if (e.target.closest(".del")) {
+    const btn = e.target.closest(".del");
+    if (!btn.classList.contains("arm")) {
+      btn.classList.add("arm");
+      btn.textContent = "确认";
+      setTimeout(function () { btn.classList.remove("arm"); btn.textContent = "删除"; }, 2500);
+      return;
+    }
+    delConv(row.dataset.id);
+    return;
+  }
+  openConv(row.dataset.id, row.dataset.title);
+  if (narrow()) closeDrawer();
+});
 async function loadProviders() {
   try {
-    const data = await api('/models');
-    const sel = document.getElementById('provider');
-    sel.innerHTML = (data.data || []).map(m => `<option value="${m.id}">${m.id}</option>`).join('') || '<option>default</option>';
-  } catch(e) {}
+    const data = await api("/models");
+    const sel = document.getElementById("provider");
+    const items = data.data || [];
+    sel.replaceChildren();
+    if (!items.length) {
+      const o = document.createElement("option");
+      o.textContent = "还没有模型";
+      sel.appendChild(o);
+      return;
+    }
+    items.forEach(function (m) {
+      const o = document.createElement("option");
+      o.value = m.id;
+      o.textContent = m.id;
+      sel.appendChild(o);
+    });
+  } catch (e) {}
 }
-
-async function openConv(id) {
+async function openConv(id, title) {
   currentConv = id;
-  const msgs = await api('/conversations/' + id + '/messages');
-  const el = document.getElementById('messages');
-  el.innerHTML = '<div class="thread">' + msgs.map(m => `<div class="msg ${m.role}">${escapeHtml(typeof m.content === 'string' ? m.content : JSON.stringify(m.content))}</div>`).join('') + '</div>';
-  el.scrollTop = el.scrollHeight;
+  setTitle(title);
+  const msgs = await api("/conversations/" + id + "/messages");
+  document.getElementById("messages").replaceChildren();
+  if (!msgs.length) showEmpty();
+  else msgs.forEach(function (m) { appendMessage(m.role, m.content); });
+  scrollDown();
+  loadConversations();
 }
-
 async function delConv(id) {
-  const res = await fetch(API + '/conversations/' + id, {
-    method: 'DELETE',
-    headers: { 'Authorization': 'Bearer ' + key }
-  });
-  if (!res.ok) throw new Error(await res.text());
+  const res = await fetch(API + "/conversations/" + id, { method: "DELETE", headers: { "Authorization": "Bearer " + key } });
+  if (res.status === 401) return logout();
+  if (!res.ok && res.status !== 204) return;
   if (currentConv === id) {
     currentConv = null;
-    document.getElementById('messages').innerHTML = '';
+    setTitle("Nexus");
+    showEmpty();
   }
   loadConversations();
 }
-
-async function newChat() {
-  const c = await api('/conversations', { method: 'POST', body: JSON.stringify({ title: '新对话' }) });
+async function ensureConv(title) {
+  if (currentConv) return;
+  const c = await api("/conversations", { method: "POST", body: JSON.stringify({ title: title || "新对话" }) });
   currentConv = c.id;
-  document.getElementById('messages').innerHTML = '';
+  setTitle(c.title || title || "新对话");
   loadConversations();
-  toggleSidebar();
+}
+function newChat() {
+  currentConv = null;
+  setTitle("Nexus");
+  showEmpty();
+  document.getElementById("input").focus();
+  if (narrow()) closeDrawer();
+  loadConversations();
 }
 
-async function send() {
-  const input = document.getElementById('input');
-  const text = input.value.trim();
-  if (!text) return;
-  if (!currentConv) await newChat();
-  input.value = '';
-  autoResize(input);
-
-  const el = document.getElementById('messages');
-  let thread = el.querySelector('.thread');
-  if (!thread) {
-    el.innerHTML = '<div class="thread"></div>';
-    thread = el.querySelector('.thread');
+function renderPending() {
+  const box = document.getElementById("pending");
+  box.replaceChildren();
+  pending.forEach(function (f, i) {
+    const item = document.createElement("div");
+    item.className = "pend";
+    if (f.kind === "image") {
+      const img = document.createElement("img");
+      img.src = f.url;
+      img.alt = f.name;
+      item.appendChild(img);
+    } else {
+      const label = document.createElement("div");
+      label.className = "pdf";
+      label.textContent = f.name;
+      item.appendChild(label);
+    }
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "x";
+    x.textContent = "×";
+    x.onclick = function () { pending.splice(i, 1); renderPending(); };
+    item.appendChild(x);
+    box.appendChild(item);
+  });
+}
+function addFiles(list) {
+  const err = document.getElementById("sendErr");
+  err.textContent = "";
+  const incoming = Array.from(list || []);
+  for (const file of incoming) {
+    if (pending.length >= 4) { err.textContent = "一次最多 4 个附件"; break; }
+    const pdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+    const img = /^image\/(png|jpeg|gif|webp)$/.test(file.type);
+    if (!pdf && !img) { err.textContent = "只支持 PNG、JPEG、GIF、WebP 和 PDF"; continue; }
+    const max = pdf ? 12 * 1024 * 1024 : 8 * 1024 * 1024;
+    if (file.size > max) { err.textContent = (file.name || "文件") + " 太大"; continue; }
+    const reader = new FileReader();
+    reader.onload = function () {
+      pending.push({ kind: pdf ? "pdf" : "image", name: file.name || (pdf ? "文件.pdf" : "图片"), type: pdf ? "application/pdf" : file.type, url: reader.result });
+      renderPending();
+    };
+    reader.readAsDataURL(file);
   }
-  thread.insertAdjacentHTML('beforeend', `<div class="msg user">${escapeHtml(text)}</div>`);
-  el.scrollTop = el.scrollHeight;
+}
+document.getElementById("file").addEventListener("change", function (e) {
+  addFiles(e.target.files);
+  e.target.value = "";
+});
+const drop = document.getElementById("drop");
+["dragenter", "dragover"].forEach(function (ev) {
+  drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.add("drop"); });
+});
+["dragleave", "drop"].forEach(function (ev) {
+  drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.remove("drop"); });
+});
+drop.addEventListener("drop", function (e) { addFiles(e.dataTransfer.files); });
+document.getElementById("input").addEventListener("paste", function (e) {
+  const files = e.clipboardData && e.clipboardData.files;
+  if (files && files.length) { e.preventDefault(); addFiles(files); }
+});
 
-  const provider = document.getElementById('provider').value;
+function onKey(e) {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+}
+function onSendClick() { if (busy) stop(); else send(); }
+function stop() { if (aborter) aborter.abort(); }
+function setBusy(on) {
+  busy = on;
+  const btn = document.getElementById("send");
+  btn.textContent = on ? "■" : "↑";
+  btn.classList.toggle("stop", on);
+  btn.setAttribute("aria-label", on ? "停止" : "发送");
+}
+async function send() {
+  if (busy) return;
+  const input = document.getElementById("input");
+  const text = input.value.trim();
+  if (!text && !pending.length) return;
+  const err = document.getElementById("sendErr");
+  err.textContent = "";
+  const files = pending.slice();
+  const title = clip(text) || (files[0] && files[0].name) || "新对话";
+  let content;
+  if (!files.length) content = text;
+  else {
+    content = [];
+    content.push({ type: "text", text: text || "请看附件。" });
+    files.forEach(function (f) {
+      if (f.kind === "pdf") content.push({ type: "file", file: { filename: f.name, file_data: f.url } });
+      else content.push({ type: "image_url", image_url: { url: f.url } });
+    });
+  }
+  try {
+    await ensureConv(title);
+  } catch (e) {
+    err.textContent = e.status === 401 ? "登录已失效" : "没能开始对话";
+    if (e.status === 401) logout();
+    return;
+  }
+  input.value = "";
+  autoResize(input);
+  pending = [];
+  renderPending();
+  appendMessage("user", content);
+  scrollDown();
+  const provider = document.getElementById("provider").value;
   const body = {
-    model: provider || 'gpt-4o',
-    provider: provider || 'default',
-    messages: [{ role: 'user', content: text }],
+    model: provider || "gpt-4o",
+    provider: provider || "default",
+    messages: [{ role: "user", content: content }],
     conversation_id: currentConv,
     stream: true
   };
-
-  const res = await fetch(API + '/chat/completions', {
-    method: 'POST',
-    headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  const assistant = document.createElement('div');
-  assistant.className = 'msg assistant';
-  thread.appendChild(assistant);
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = decoder.decode(value);
-    for (const line of chunk.split('\n')) {
-      if (line.startsWith('data: ') && line !== 'data: [DONE]') {
-        try {
-          const data = JSON.parse(line.slice(6));
-          const content = data.choices?.[0]?.delta?.content || '';
-          assistant.textContent += content;
-        } catch(e) {}
-      }
+  aborter = new AbortController();
+  setBusy(true);
+  const bubble = appendMessage("assistant", "");
+  const bodyEl = bubble.querySelector(".body");
+  let raw = "";
+  try {
+    const res = await fetch(API + "/chat/completions", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + key, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: aborter.signal
+    });
+    if (!res.ok) {
+      bubble.remove();
+      err.textContent = res.status === 400 ? "还没有可用模型，或这个模型不支持附件" : "发送失败";
+      return;
     }
-    el.scrollTop = el.scrollHeight;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    while (true) {
+      const step = await reader.read();
+      if (step.done) break;
+      const chunk = decoder.decode(step.value);
+      chunk.split("\n").forEach(function (line) {
+        if (line.indexOf("data: ") === 0 && line !== "data: [DONE]") {
+          try {
+            const data = JSON.parse(line.slice(6));
+            raw += (data.choices && data.choices[0] && data.choices[0].delta && data.choices[0].delta.content) || "";
+          } catch (e) {}
+        }
+      });
+      bodyEl.textContent = raw;
+      scrollDown();
+    }
+    bubble._raw = raw;
+    bodyEl.innerHTML = raw ? renderText(raw) : "";
+    if (raw) {
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "copy";
+      copy.textContent = "复制";
+      copy.onclick = function () {
+        navigator.clipboard.writeText(raw).then(function () {
+          copy.textContent = "已复制";
+          setTimeout(function () { copy.textContent = "复制"; }, 1200);
+        }).catch(function () {});
+      };
+      bubble.appendChild(copy);
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") {
+      if (!raw) bubble.remove();
+      err.textContent = "连接中断";
+    } else if (raw) {
+      bodyEl.innerHTML = renderText(raw);
+    }
+  } finally {
+    setBusy(false);
+    aborter = null;
+    loadConversations();
   }
-  loadConversations();
 }
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({
-    '&': '&', '<': '<', '>': '>', '"': '"', "'": '&#39;'
-  }[c]));
-}
+window.matchMedia("(max-width: 899px)").addEventListener("change", function (e) { if (!e.matches) closeDrawer(); });
+document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeDrawer(); });
+trySession();
 </script>
 </body>
 </html>
