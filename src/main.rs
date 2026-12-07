@@ -59,8 +59,10 @@ enum ProviderAction {
 
 #[derive(Subcommand)]
 enum UserAction {
-    /// Create a new user
-    Create { name: String },
+    /// Create a new user. Password is set on the command line, or "-" to read one line from stdin.
+    Create { name: String, password: String },
+    /// Set a new password and TOTP secret for an existing user
+    Passwd { name: String, password: String },
     /// Delete a user by name
     Del { name: String },
     /// List all users
@@ -96,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
             };
 
             let app = Router::new()
+                .route("/nexus/api/login", post(login))
                 .route("/nexus/api/chat/completions", post(chat_completions))
                 .route("/nexus/api/conversations", get(list_conversations).post(create_conversation))
                 .route("/nexus/api/conversations/{id}", delete(delete_conversation))
@@ -150,8 +153,15 @@ fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_conv_user ON conversations(user_id);
         CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id);
+        CREATE TABLE IF NOT EXISTS sessions (
+            token TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
         ",
     )?;
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''", []);
     Ok(())
 }
 
@@ -190,44 +200,216 @@ fn handle_provider_cmd(conn: &Connection, action: ProviderAction) -> anyhow::Res
 
 fn handle_user_cmd(conn: &Connection, action: UserAction) -> anyhow::Result<()> {
     match action {
-        UserAction::Create { name } => {
+        UserAction::Create { name, password } => {
+            let password = read_secret(password)?;
+            ensure_password(&password)?;
+            let (hash, totp) = credentials(&password)?;
             let id = Uuid::new_v4().to_string();
             let now = chrono::Utc::now().timestamp();
             conn.execute(
-                "INSERT INTO users (id, name, created_at) VALUES (?1, ?2, ?3)",
-                params![id, name, now],
+                "INSERT INTO users (id, name, created_at, password_hash, totp_secret) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, name, now, hash, totp],
             )?;
             println!("Created user: {}", name);
-            println!("API Key: {}", id);
+            print_totp(&name, &totp);
+        }
+        UserAction::Passwd { name, password } => {
+            let password = read_secret(password)?;
+            ensure_password(&password)?;
+            let (hash, totp) = credentials(&password)?;
+            let user_id: Option<String> = conn
+                .query_row("SELECT id FROM users WHERE name = ?1", params![name], |row| row.get(0))
+                .optional()?;
+            let Some(user_id) = user_id else {
+                println!("User not found: {}", name);
+                return Ok(());
+            };
+            conn.execute(
+                "UPDATE users SET password_hash = ?1, totp_secret = ?2 WHERE id = ?3",
+                params![hash, totp, user_id],
+            )?;
+            conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+            println!("Updated user: {}", name);
+            print_totp(&name, &totp);
         }
         UserAction::Del { name } => {
-            let changed = conn.execute("DELETE FROM users WHERE name = ?1", params![name])?;
-            if changed == 0 {
+            let user_id: Option<String> = conn
+                .query_row("SELECT id FROM users WHERE name = ?1", params![name], |row| row.get(0))
+                .optional()?;
+            let Some(user_id) = user_id else {
                 println!("User not found: {}", name);
-            } else {
-                println!("Deleted user: {}", name);
-            }
+                return Ok(());
+            };
+            conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+            conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+            println!("Deleted user: {}", name);
         }
         UserAction::List => {
-            let mut stmt = conn.prepare("SELECT name, id, created_at FROM users ORDER BY created_at")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?;
-            println!("{:<16} {:<36} CREATED", "NAME", "KEY");
+            let mut stmt = conn.prepare("SELECT name, created_at FROM users ORDER BY created_at")?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+            println!("{:<16} CREATED", "NAME");
             for row in rows {
-                let (name, id, ts) = row?;
+                let (name, ts) = row?;
                 let dt = chrono::DateTime::from_timestamp(ts, 0)
                     .map(|d| d.format("%Y-%m-%d").to_string())
                     .unwrap_or_default();
-                println!("{:<16} {:<36} {}", name, id, dt);
+                println!("{:<16} {}", name, dt);
             }
         }
     }
     Ok(())
+}
+
+fn read_secret(password: String) -> anyhow::Result<String> {
+    if password != "-" {
+        return Ok(password);
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn ensure_password(password: &str) -> anyhow::Result<()> {
+    if password.chars().count() < 8 {
+        anyhow::bail!("密码至少 8 位");
+    }
+    Ok(())
+}
+
+fn credentials(password: &str) -> anyhow::Result<(String, String)> {
+    use argon2::password_hash::SaltString;
+    use argon2::{Argon2, PasswordHasher};
+    let salt_bytes = random_bytes(16)?;
+    let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| anyhow::anyhow!(e))?;
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!(e))?
+        .to_string();
+    let raw = random_bytes(20)?;
+    Ok((hash, base32(&raw)))
+}
+
+fn random_bytes(n: usize) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = vec![0u8; n];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn print_totp(name: &str, secret: &str) {
+    println!("TOTP secret: {}", secret);
+    println!(
+        "otpauth://totp/Nexus:{}?secret={}&issuer=Nexus&algorithm=SHA1&digits=6&period=30",
+        name, secret
+    );
+    println!("用手机验证器添加这串密钥。验证码每 30 秒变一次。密钥只显示这一次。");
+}
+
+fn base32(data: &[u8]) -> String {
+    const ALPH: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for &b in data {
+        buf = (buf << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPH[((buf >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPH[((buf << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+fn base32_decode(s: &str) -> Option<Vec<u8>> {
+    let mut buf = 0u32;
+    let mut bits = 0;
+    let mut out = Vec::new();
+    for c in s.chars() {
+        let val = match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            'a'..='z' => c as u32 - 'a' as u32,
+            '2'..='7' => c as u32 - '2' as u32 + 26,
+            '=' => break,
+            _ => return None,
+        };
+        buf = (buf << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn hotp(secret: &[u8], counter: u64) -> u32 {
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+    let mut mac = Hmac::<Sha1>::new_from_slice(secret).expect("hmac key");
+    mac.update(&counter.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let off = (digest[19] & 0x0f) as usize;
+    let bin = u32::from_be_bytes([digest[off], digest[off + 1], digest[off + 2], digest[off + 3]])
+        & 0x7fff_ffff;
+    bin % 1_000_000
+}
+
+fn totp_ok(secret_b32: &str, code: &str, now: i64) -> bool {
+    let Some(secret) = base32_decode(secret_b32.trim()) else {
+        return false;
+    };
+    if secret.is_empty() {
+        return false;
+    }
+    let code = code.trim();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let step = now.div_euclid(30);
+    (-1..=1).any(|delta| format!("{:06}", hotp(&secret, (step + delta) as u64)) == code)
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    name: String,
+    password: String,
+    code: String,
+}
+
+async fn login(State(state): State<AppState>, Json(body): Json<LoginReq>) -> Result<Json<serde_json::Value>, StatusCode> {
+    use argon2::{Argon2, PasswordVerifier};
+    use argon2::password_hash::PasswordHash;
+    let db = state.db.lock().await;
+    let row: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT id, password_hash, totp_secret FROM users WHERE name = ?1",
+            params![body.name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some((user_id, hash, totp)) = row else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let parsed = PasswordHash::new(&hash).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if Argon2::default().verify_password(body.password.as_bytes(), &parsed).is_err() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if !totp_ok(&totp, &body.code, chrono::Utc::now().timestamp()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let token = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().timestamp();
+    db.execute(
+        "INSERT INTO sessions (token, user_id, created_at) VALUES (?1, ?2, ?3)",
+        params![token, user_id, now],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "token": token })))
 }
 
 async fn auth(headers: &HeaderMap, db: &Db) -> Result<String, StatusCode> {
@@ -237,20 +419,15 @@ async fn auth(headers: &HeaderMap, db: &Db) -> Result<String, StatusCode> {
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let key = auth.strip_prefix("Bearer ").unwrap_or(auth);
     let db = db.lock().await;
-    let exists: bool = db
+    let user_id: Option<String> = db
         .query_row(
-            "SELECT 1 FROM users WHERE id = ?1",
+            "SELECT user_id FROM sessions WHERE token = ?1",
             params![key],
-            |_| Ok(true),
+            |row| row.get(0),
         )
         .optional()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .unwrap_or(false);
-    if exists {
-        Ok(key.to_string())
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
-    }
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    user_id.ok_or(StatusCode::UNAUTHORIZED)
 }
 
 #[derive(Deserialize)]
@@ -524,4 +701,24 @@ async fn list_models(State(state): State<AppState>) -> Result<Response, StatusCo
 
     let models: Vec<_> = names.iter().map(|n| serde_json::json!({"id": n, "object": "model"})).collect();
     Ok(Json(serde_json::json!({"object": "list", "data": models})).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc6238_sha1_vector() {
+        let secret = b"12345678901234567890";
+        assert_eq!(hotp(secret, 59 / 30), 287082);
+    }
+
+    #[test]
+    fn totp_accepts_current_code() {
+        let secret = base32(b"12345678901234567890");
+        let now = 59;
+        let code = format!("{:06}", hotp(b"12345678901234567890", (now / 30) as u64));
+        assert!(totp_ok(&secret, &code, now));
+        assert!(!totp_ok(&secret, "000000", now));
+    }
 }

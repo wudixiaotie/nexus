@@ -232,8 +232,11 @@ body {
 <div id="login">
   <div class="card">
     <h1>Nexus</h1>
-    <input id="apiKey" placeholder="输入用户 Key" />
-    <button onclick="login()">进入</button>
+    <input id="userName" placeholder="用户名" autocomplete="username" />
+    <input id="userPass" type="password" placeholder="密码" autocomplete="current-password" />
+    <input id="userCode" inputmode="numeric" maxlength="6" placeholder="6 位验证码" autocomplete="one-time-code" />
+    <p id="loginErr" style="color:#e55;font-size:14px;min-height:20px;margin-bottom:12px;"></p>
+    <button onclick="doLogin()">进入</button>
   </div>
 </div>
 
@@ -284,28 +287,77 @@ async function api(path, opts = {}) {
     ...opts,
     headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', ...(opts.headers||{}) }
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    const err = new Error(await res.text());
+    err.status = res.status;
+    throw err;
+  }
   if (res.status === 204) return null;
   return res.json();
 }
 
-function login() {
-  key = document.getElementById('apiKey').value.trim();
-  if (!key) return;
-  localStorage.setItem('nexus_key', key);
+function showApp() {
   document.getElementById('login').style.display = 'none';
   document.getElementById('app').style.display = 'flex';
-  loadConversations();
-  loadProviders();
 }
-if (key) login();
+
+function logout() {
+  key = '';
+  localStorage.removeItem('nexus_key');
+  document.getElementById('app').style.display = 'none';
+  document.getElementById('login').style.display = 'flex';
+}
+
+async function doLogin() {
+  const name = document.getElementById('userName').value.trim();
+  const password = document.getElementById('userPass').value;
+  const code = document.getElementById('userCode').value.trim();
+  const err = document.getElementById('loginErr');
+  err.textContent = '';
+  try {
+    const res = await fetch(API + '/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, password, code })
+    });
+    if (!res.ok) {
+      err.textContent = '用户名、密码或验证码不对';
+      return;
+    }
+    const data = await res.json();
+    key = data.token;
+    localStorage.setItem('nexus_key', key);
+    document.getElementById('userPass').value = '';
+    document.getElementById('userCode').value = '';
+    showApp();
+    loadConversations();
+    loadProviders();
+  } catch (e) {
+    err.textContent = '登录失败';
+  }
+}
+
+async function trySession() {
+  if (!key) return;
+  try {
+    await api('/conversations');
+    showApp();
+    loadConversations();
+    loadProviders();
+  } catch (e) {
+    if (e.status === 401) logout();
+  }
+}
+trySession();
 
 async function loadConversations() {
   try {
     const list = await api('/conversations');
     const el = document.getElementById('conversations');
     el.innerHTML = list.map(c => `<div class="conv${c.id===currentConv?' active':''}" onclick="openConv('${c.id}');toggleSidebar()"><span class="t">${escapeHtml(c.title || '新对话')}</span><button type="button" class="del" onclick="event.stopPropagation();delConv('${c.id}')">删除</button></div>`).join('');
-  } catch(e) {}
+  } catch (e) {
+    if (e.status === 401) logout();
+  }
 }
 
 async function loadProviders() {
