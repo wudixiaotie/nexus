@@ -297,12 +297,31 @@ fn random_bytes(n: usize) -> anyhow::Result<Vec<u8>> {
 }
 
 fn print_totp(name: &str, secret: &str) {
-    println!("TOTP secret: {}", secret);
-    println!(
+    let url = format!(
         "otpauth://totp/Nexus:{}?secret={}&issuer=Nexus&algorithm=SHA1&digits=6&period=30",
         name, secret
     );
-    println!("用手机验证器添加这串密钥。验证码每 30 秒变一次。密钥只显示这一次。");
+    println!("用手机验证器扫下面的二维码。验证码每 30 秒变一次，密钥只显示这一次。");
+    if let Err(err) = print_qr(&url) {
+        println!("二维码生成失败: {err}");
+    }
+    println!("TOTP secret: {secret}");
+    println!("{url}");
+}
+
+fn print_qr(data: &str) -> anyhow::Result<()> {
+    let code = qrcode::QrCode::new(data.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let w = code.width();
+    let q = 2;
+    let n = w + q * 2;
+    for y in 0..n {
+        for x in 0..n {
+            let dark = x >= q && y >= q && x < w + q && y < w + q && code[(x - q, y - q)] == qrcode::types::Color::Dark;
+            print!("{}", if dark { "\u{1b}[40m  \u{1b}[0m" } else { "\u{1b}[47m  \u{1b}[0m" });
+        }
+        println!();
+    }
+    Ok(())
 }
 
 fn base32(data: &[u8]) -> String {
