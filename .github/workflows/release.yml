@@ -37,7 +37,8 @@ jobs:
           set -euo pipefail
           bin=target/x86_64-unknown-linux-musl/release/nexus
           file "$bin"
-          if ! file "$bin" | grep -q 'statically linked'; then
+          # Ubuntu file(1) reports musl static PIE as "static-pie linked", not "statically linked".
+          if ! file "$bin" | grep -Eq 'statically linked|static-pie linked'; then
             echo "expected a statically linked musl binary"
             exit 1
           fi
