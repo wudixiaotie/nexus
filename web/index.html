@@ -115,8 +115,27 @@ body {
   cursor: pointer;
   border-bottom: 1px solid var(--border);
   font-size: 15px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .conv:hover, .conv.active { background: #222; }
+.conv .t {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conv .del {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  flex-shrink: 0;
+  padding: 4px 0;
+}
+.conv .del:hover { color: #e55; }
 #provider-wrap { padding: 12px; border-top: 1px solid var(--border); }
 #provider {
   width: 100%;
@@ -266,6 +285,7 @@ async function api(path, opts = {}) {
     headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', ...(opts.headers||{}) }
   });
   if (!res.ok) throw new Error(await res.text());
+  if (res.status === 204) return null;
   return res.json();
 }
 
@@ -284,7 +304,7 @@ async function loadConversations() {
   try {
     const list = await api('/conversations');
     const el = document.getElementById('conversations');
-    el.innerHTML = list.map(c => `<div class="conv" onclick="openConv('${c.id}');toggleSidebar()">${c.title || '新对话'}</div>`).join('');
+    el.innerHTML = list.map(c => `<div class="conv${c.id===currentConv?' active':''}" onclick="openConv('${c.id}');toggleSidebar()"><span class="t">${escapeHtml(c.title || '新对话')}</span><button type="button" class="del" onclick="event.stopPropagation();delConv('${c.id}')">删除</button></div>`).join('');
   } catch(e) {}
 }
 
@@ -302,6 +322,19 @@ async function openConv(id) {
   const el = document.getElementById('messages');
   el.innerHTML = msgs.map(m => `<div class="msg ${m.role}">${escapeHtml(typeof m.content === 'string' ? m.content : JSON.stringify(m.content))}</div>`).join('');
   el.scrollTop = el.scrollHeight;
+}
+
+async function delConv(id) {
+  const res = await fetch(API + '/conversations/' + id, {
+    method: 'DELETE',
+    headers: { 'Authorization': 'Bearer ' + key }
+  });
+  if (!res.ok) throw new Error(await res.text());
+  if (currentConv === id) {
+    currentConv = null;
+    document.getElementById('messages').innerHTML = '';
+  }
+  loadConversations();
 }
 
 async function newChat() {
@@ -365,7 +398,7 @@ async function send() {
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({
-    '&': '&', '<': '<', '>': '>', '"': '"', "'": '&#39;'
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   }[c]));
 }
 </script>
