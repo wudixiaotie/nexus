@@ -28,12 +28,14 @@
 
 ## 在 Alpine 上编译
 
+TLS 走 rustls（`ring`），SQLite 用 `bundled`，不需要系统 OpenSSL。
+
 ```bash
-apk add --no-cache curl gcc musl-dev openssl-dev pkgconfig
+apk add --no-cache curl gcc musl-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source $HOME/.cargo/env
 rustup target add x86_64-unknown-linux-musl
 
-cargo build --release --target x86_64-unknown-linux-musl
+cargo build --release --locked --target x86_64-unknown-linux-musl
 # 二进制：target/x86_64-unknown-linux-musl/release/nexus
 ```

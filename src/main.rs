@@ -182,6 +182,8 @@ fn handle_provider_cmd(conn: &Connection, action: ProviderAction) -> anyhow::Res
     }
     Ok(())
 }
+
+fn handle_user_cmd(conn: &Connection, action: UserAction) -> anyhow::Result<()> {
     match action {
         UserAction::Create { name } => {
             let id = Uuid::new_v4().to_string();
