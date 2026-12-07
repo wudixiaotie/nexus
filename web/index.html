@@ -6,120 +6,201 @@
 <title>Nexus</title>
 <style>
 :root {
-  --bg: #0d0d0d;
-  --panel: #171717;
-  --border: #2a2a2a;
-  --text: #ececec;
-  --muted: #8e8e8e;
-  --accent: #10a37f;
-  --user-bg: #2f2f2f;
+  --bg: #09090b;
+  --side: #101012;
+  --elev: #161618;
+  --line: rgba(255,255,255,.08);
+  --line-strong: rgba(255,255,255,.14);
+  --text: #f4f4f5;
+  --muted: #8b8b93;
+  --faint: #5c5c66;
+  --user: #2a2a2e;
+  --danger: #f07178;
+  --shadow: 0 24px 80px rgba(0,0,0,.45);
+  --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
 body {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: var(--sans);
   background: var(--bg);
   color: var(--text);
   height: 100dvh;
   overflow: hidden;
+  -webkit-font-smoothing: antialiased;
 }
+button, input, textarea, select { font-family: inherit; color: inherit; }
+button { cursor: pointer; }
+
 #login {
   position: fixed; inset: 0;
-  display: flex; align-items: center; justify-content: center;
-  background: var(--bg);
   z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(900px 480px at 50% -10%, rgba(255,255,255,.06), transparent 60%),
+    var(--bg);
 }
 #login .card {
-  width: min(360px, 90vw);
-  background: var(--panel);
-  padding: 32px 24px;
-  border-radius: 16px;
-  text-align: center;
+  width: min(400px, 100%);
+  background: rgba(22,22,24,.92);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 32px 28px 28px;
+  box-shadow: var(--shadow);
 }
-#login h1 { margin-bottom: 24px; font-weight: 600; }
+.mark {
+  width: 36px; height: 36px;
+  border-radius: 10px;
+  display: grid; place-items: center;
+  background: #fafafa;
+  color: #09090b;
+  font-weight: 650;
+  font-size: 16px;
+  letter-spacing: -.04em;
+  margin-bottom: 18px;
+}
+#login h1 {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -.03em;
+  line-height: 1.2;
+}
+#login .sub {
+  margin: 6px 0 22px;
+  color: var(--muted);
+  font-size: 14px;
+}
+#login label {
+  display: block;
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: .01em;
+}
 #login input {
   width: 100%;
-  padding: 14px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
-  font-size: 16px;
-  margin-bottom: 16px;
+  height: 44px;
+  margin-bottom: 14px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: #0c0c0e;
+  font-size: 15px;
+  outline: none;
+  transition: border-color .15s, box-shadow .15s;
+}
+#login input:focus {
+  border-color: rgba(255,255,255,.38);
+  box-shadow: 0 0 0 3px rgba(255,255,255,.06);
+}
+#loginErr {
+  min-height: 18px;
+  margin: -4px 0 12px;
+  color: var(--danger);
+  font-size: 13px;
 }
 #login button {
   width: 100%;
-  padding: 14px;
+  height: 44px;
   border: none;
-  border-radius: 12px;
-  background: var(--accent);
-  color: white;
-  font-size: 16px;
-  font-weight: 500;
-  cursor: pointer;
+  border-radius: 10px;
+  background: #fafafa;
+  color: #09090b;
+  font-size: 15px;
+  font-weight: 600;
 }
+#login button:hover { background: #fff; }
+#login button:active { transform: translateY(1px); }
 
 #app {
   display: none;
   height: 100dvh;
+  background: var(--bg);
   flex-direction: column;
 }
 
-/* Top bar */
-#topbar {
-  height: 56px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-  flex-shrink: 0;
+#overlay {
+  position: fixed; inset: 0;
+  background: rgba(0,0,0,.55);
+  z-index: 40;
+  display: none;
 }
-#topbar button {
-  background: none;
-  border: none;
-  color: var(--text);
-  font-size: 20px;
-  padding: 8px;
-  cursor: pointer;
-}
-#topbar .title {
-  font-weight: 600;
-  font-size: 16px;
-}
+#overlay.show { display: block; }
 
-/* Sidebar overlay */
 #sidebar {
   position: fixed;
   top: 0; left: 0; bottom: 0;
-  width: min(300px, 85vw);
-  background: var(--panel);
+  width: min(300px, 86vw);
+  background: var(--side);
   z-index: 50;
-  transform: translateX(-100%);
-  transition: transform 0.25s ease;
+  transform: translateX(-105%);
+  transition: transform .22s ease;
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--border);
+  border-right: 1px solid var(--line);
 }
 #sidebar.open { transform: translateX(0); }
 #sidebar header {
-  padding: 16px;
-  border-bottom: 1px solid var(--border);
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  gap: 10px;
+  padding: 16px 14px 8px;
 }
-#conversations { flex: 1; overflow-y: auto; }
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  letter-spacing: -.03em;
+}
+.brand i {
+  width: 22px; height: 22px;
+  border-radius: 6px;
+  background: #fafafa;
+  color: #09090b;
+  display: grid; place-items: center;
+  font-style: normal;
+  font-size: 12px;
+  font-weight: 700;
+}
+#newchat {
+  margin: 8px 12px 12px;
+  height: 36px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+#newchat:hover { background: rgba(255,255,255,.04); }
+#conversations {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 8px 8px;
+}
+#conversations::-webkit-scrollbar { width: 8px; }
+#conversations::-webkit-scrollbar-thumb { background: rgba(255,255,255,.12); border-radius: 8px; }
 .conv {
-  padding: 14px 16px;
-  cursor: pointer;
-  border-bottom: 1px solid var(--border);
-  font-size: 15px;
   display: flex;
   align-items: center;
   gap: 8px;
+  margin: 2px 0;
+  padding: 9px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  font-size: 14px;
+  color: #d4d4d8;
 }
-.conv:hover, .conv.active { background: #222; }
+.conv:hover { background: rgba(255,255,255,.04); }
+.conv.active { background: rgba(255,255,255,.08); color: #fff; }
 .conv .t {
   flex: 1;
   overflow: hidden;
@@ -127,103 +208,174 @@ body {
   white-space: nowrap;
 }
 .conv .del {
-  background: none;
+  opacity: 0;
   border: none;
+  background: transparent;
   color: var(--muted);
-  cursor: pointer;
-  font-size: 13px;
-  flex-shrink: 0;
-  padding: 4px 0;
+  font-size: 12px;
+  padding: 2px 4px;
+  border-radius: 6px;
 }
-.conv .del:hover { color: #e55; }
-#provider-wrap { padding: 12px; border-top: 1px solid var(--border); }
+.conv:hover .del, .conv .del:focus { opacity: 1; }
+.conv .del:hover { color: var(--danger); background: rgba(240,113,120,.1); }
+#provider-wrap {
+  padding: 12px;
+  border-top: 1px solid var(--line);
+}
+#provider-wrap span {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--faint);
+  font-size: 11px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
 #provider {
   width: 100%;
-  padding: 10px;
-  border-radius: 8px;
-  background: var(--bg);
-  color: var(--text);
-  border: 1px solid var(--border);
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: #0c0c0e;
+  font-size: 13px;
+  outline: none;
 }
 
-/* Messages */
+.main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  height: 100dvh;
+}
+#topbar {
+  height: 52px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  flex-shrink: 0;
+}
+#topbar .menu {
+  width: 36px; height: 36px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  font-size: 18px;
+}
+#topbar .menu:hover { background: rgba(255,255,255,.05); }
+#topbar .title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -.02em;
+}
 #messages {
   flex: 1;
   overflow-y: auto;
-  padding: 16px 12px 80px;
+  padding: 8px 16px 12px;
+}
+#messages:empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+#messages:empty::before {
+  content: "发一条消息开始";
+  color: var(--faint);
+  font-size: 15px;
+  letter-spacing: -.01em;
+}
+.thread {
+  width: min(720px, 100%);
+  margin: 0 auto;
 }
 .msg {
-  margin: 8px 0;
-  max-width: 85%;
-  padding: 12px 16px;
-  border-radius: 18px;
-  line-height: 1.5;
+  margin: 0 0 18px;
+  line-height: 1.7;
+  font-size: 15.5px;
   word-wrap: break-word;
   white-space: pre-wrap;
 }
 .msg.user {
+  width: fit-content;
+  max-width: min(85%, 540px);
   margin-left: auto;
-  background: var(--user-bg);
-  border-bottom-right-radius: 6px;
+  padding: 10px 14px;
+  background: var(--user);
+  border-radius: 16px 16px 5px 16px;
 }
 .msg.assistant {
-  background: transparent;
-  border: 1px solid var(--border);
-  border-bottom-left-radius: 6px;
+  max-width: 100%;
+  padding: 2px 2px 2px 0;
+  color: #ececef;
 }
 
-/* Input area */
 #input-area {
   position: fixed;
-  bottom: 0; left: 0; right: 0;
-  padding: 12px;
-  background: linear-gradient(transparent, var(--bg) 20%);
+  left: 0; right: 0; bottom: 0;
+  padding: 0 16px calc(14px + env(safe-area-inset-bottom));
+  background: linear-gradient(transparent, var(--bg) 28%);
+}
+.composer {
+  width: min(720px, 100%);
+  margin: 0 auto;
   display: flex;
-  gap: 8px;
   align-items: flex-end;
+  gap: 8px;
+  padding: 8px 8px 8px 16px;
+  border-radius: 22px;
+  border: 1px solid var(--line-strong);
+  background: var(--elev);
+  box-shadow: 0 10px 40px rgba(0,0,0,.28);
 }
 #input {
   flex: 1;
-  padding: 14px 16px;
-  border-radius: 24px;
-  border: 1px solid var(--border);
-  background: var(--panel);
-  color: var(--text);
-  font-size: 16px;
-  resize: none;
-  max-height: 120px;
-  outline: none;
-}
-#send {
-  width: 44px; height: 44px;
-  border-radius: 50%;
   border: none;
-  background: var(--accent);
-  color: white;
-  font-size: 18px;
-  cursor: pointer;
+  outline: none;
+  resize: none;
+  background: transparent;
+  font-size: 16px;
+  line-height: 1.5;
+  max-height: 160px;
+  padding: 8px 0;
+}
+#input::placeholder { color: var(--faint); }
+#send {
+  width: 34px; height: 34px;
+  border: none;
+  border-radius: 50%;
+  background: #fafafa;
+  color: #09090b;
+  font-size: 16px;
+  font-weight: 700;
   flex-shrink: 0;
+  margin-bottom: 2px;
 }
+#send:hover { background: #fff; }
+#send:disabled { opacity: .4; }
 
-/* Overlay when sidebar open */
-#overlay {
-  position: fixed; inset: 0;
-  background: rgba(0,0,0,0.5);
-  z-index: 40;
-  display: none;
+@media (max-width: 767px) {
+  .conv .del { opacity: 1; }
+  #messages { padding-bottom: 96px; }
 }
-#overlay.show { display: block; }
-
 @media (min-width: 768px) {
+  #app { flex-direction: row; }
+  #app.ready, #app[style*="flex"] { display: flex; }
   #sidebar {
     position: relative;
     transform: none;
-    width: 280px;
+    width: 268px;
+    flex-shrink: 0;
   }
-  #app { flex-direction: row; }
   #topbar .menu { display: none; }
-  #input-area { position: relative; background: var(--bg); border-top: 1px solid var(--border); }
-  #messages { padding-bottom: 16px; }
+  #topbar { padding-left: 22px; }
+  #input-area {
+    position: relative;
+    background: var(--bg);
+    padding: 8px 20px 18px;
+  }
+  #messages { padding: 8px 28px 8px; }
   #overlay { display: none !important; }
 }
 </style>
@@ -231,12 +383,17 @@ body {
 <body>
 <div id="login">
   <div class="card">
-    <h1>Nexus</h1>
-    <input id="userName" placeholder="用户名" autocomplete="username" />
-    <input id="userPass" type="password" placeholder="密码" autocomplete="current-password" />
-    <input id="userCode" inputmode="numeric" maxlength="6" placeholder="6 位验证码" autocomplete="one-time-code" />
-    <p id="loginErr" style="color:#e55;font-size:14px;min-height:20px;margin-bottom:12px;"></p>
-    <button onclick="doLogin()">进入</button>
+    <div class="mark">N</div>
+    <h1>登录 Nexus</h1>
+    <p class="sub">用户名、密码，以及手机上的 6 位验证码</p>
+    <label for="userName">用户名</label>
+    <input id="userName" placeholder="名字" autocomplete="username" />
+    <label for="userPass">密码</label>
+    <input id="userPass" type="password" placeholder="至少 8 位" autocomplete="current-password" />
+    <label for="userCode">验证码</label>
+    <input id="userCode" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code" />
+    <p id="loginErr"></p>
+    <button onclick="doLogin()">继续</button>
   </div>
 </div>
 
@@ -244,25 +401,27 @@ body {
   <div id="overlay" onclick="toggleSidebar()"></div>
   <div id="sidebar">
     <header>
-      <strong>Nexus</strong>
-      <button onclick="newChat()" style="background:var(--accent);color:white;border:none;padding:6px 12px;border-radius:8px;cursor:pointer;">+新对话</button>
+      <div class="brand"><i>N</i> Nexus</div>
     </header>
+    <button id="newchat" onclick="newChat()">＋ 新对话</button>
     <div id="conversations"></div>
     <div id="provider-wrap">
+      <span>模型</span>
       <select id="provider"></select>
     </div>
   </div>
 
-  <div style="flex:1; display:flex; flex-direction:column; position:relative;">
+  <div class="main">
     <div id="topbar">
       <button class="menu" onclick="toggleSidebar()">☰</button>
       <div class="title">Nexus</div>
-      <div style="width:40px;"></div>
     </div>
     <div id="messages"></div>
     <div id="input-area">
-      <textarea id="input" rows="1" placeholder="发送消息..." oninput="autoResize(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();send();}"></textarea>
-      <button id="send" onclick="send()">↑</button>
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="写点什么…" oninput="autoResize(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();send();}"></textarea>
+        <button id="send" onclick="send()" aria-label="发送">↑</button>
+      </div>
     </div>
   </div>
 </div>
@@ -274,7 +433,7 @@ let currentConv = null;
 
 function autoResize(el) {
   el.style.height = 'auto';
-  el.style.height = Math.min(el.scrollHeight, 120) + 'px';
+  el.style.height = Math.min(el.scrollHeight, 160) + 'px';
 }
 
 function toggleSidebar() {
@@ -298,13 +457,17 @@ async function api(path, opts = {}) {
 
 function showApp() {
   document.getElementById('login').style.display = 'none';
-  document.getElementById('app').style.display = 'flex';
+  const app = document.getElementById('app');
+  app.style.display = 'flex';
+  app.classList.add('ready');
 }
 
 function logout() {
   key = '';
   localStorage.removeItem('nexus_key');
-  document.getElementById('app').style.display = 'none';
+  const app = document.getElementById('app');
+  app.style.display = 'none';
+  app.classList.remove('ready');
   document.getElementById('login').style.display = 'flex';
 }
 
@@ -372,7 +535,7 @@ async function openConv(id) {
   currentConv = id;
   const msgs = await api('/conversations/' + id + '/messages');
   const el = document.getElementById('messages');
-  el.innerHTML = msgs.map(m => `<div class="msg ${m.role}">${escapeHtml(typeof m.content === 'string' ? m.content : JSON.stringify(m.content))}</div>`).join('');
+  el.innerHTML = '<div class="thread">' + msgs.map(m => `<div class="msg ${m.role}">${escapeHtml(typeof m.content === 'string' ? m.content : JSON.stringify(m.content))}</div>`).join('') + '</div>';
   el.scrollTop = el.scrollHeight;
 }
 
@@ -406,7 +569,12 @@ async function send() {
   autoResize(input);
 
   const el = document.getElementById('messages');
-  el.innerHTML += `<div class="msg user">${escapeHtml(text)}</div>`;
+  let thread = el.querySelector('.thread');
+  if (!thread) {
+    el.innerHTML = '<div class="thread"></div>';
+    thread = el.querySelector('.thread');
+  }
+  thread.insertAdjacentHTML('beforeend', `<div class="msg user">${escapeHtml(text)}</div>`);
   el.scrollTop = el.scrollHeight;
 
   const provider = document.getElementById('provider').value;
@@ -428,7 +596,7 @@ async function send() {
   const decoder = new TextDecoder();
   const assistant = document.createElement('div');
   assistant.className = 'msg assistant';
-  el.appendChild(assistant);
+  thread.appendChild(assistant);
 
   while (true) {
     const { done, value } = await reader.read();
@@ -450,7 +618,7 @@ async function send() {
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    '&': '&', '<': '<', '>': '>', '"': '"', "'": '&#39;'
   }[c]));
 }
 </script>
