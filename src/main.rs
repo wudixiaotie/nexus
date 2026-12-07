@@ -98,8 +98,8 @@ async fn main() -> anyhow::Result<()> {
             let app = Router::new()
                 .route("/v1/chat/completions", post(chat_completions))
                 .route("/v1/conversations", get(list_conversations).post(create_conversation))
-                .route("/v1/conversations/:id", delete(delete_conversation))
-                .route("/v1/conversations/:id/messages", get(get_messages))
+                .route("/v1/conversations/{id}", delete(delete_conversation))
+                .route("/v1/conversations/{id}/messages", get(get_messages))
                 .route("/v1/models", get(list_models))
                 .route("/health", get(|| async { "ok" }))
                 .with_state(state);
