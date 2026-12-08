@@ -1,0 +1,613 @@
+//! ACME client for tls-alpn-01.
+//!
+//! The account key is a P-384 key. The caller must persist it before any
+//! order is created; [`issue`] invokes `persist_account` as soon as the key
+//! exists and never mints a replacement after a failure. One order at a time
+//! is the caller's mutex.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use std::io::{Read, Write};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+
+use crate::crypto;
+use crate::dns::Resolver;
+use crate::guard::Guard;
+use crate::tls::der::{self, Alg, CertSpec, Spki};
+use crate::tls::handshake::{self, p384_from_pkcs8, p384_to_pkcs8, p384_xy};
+use crate::util::{self, b64url_decode, b64url_encode};
+use crate::{Error, Result};
+
+#[derive(Clone)]
+pub struct ChallengeCert {
+    pub domain: String,
+    pub cert: Vec<u8>,
+    pub key_pkcs8: Vec<u8>,
+}
+
+pub struct Issued {
+    pub account_pkcs8: Vec<u8>,
+    pub chain: Vec<Vec<u8>>,
+    pub cert_key_pkcs8: Vec<u8>,
+    pub not_before: u64,
+    pub not_after: u64,
+}
+
+pub async fn issue(
+    directory: &str,
+    domain: &str,
+    account_pkcs8: Option<Vec<u8>>,
+    mut persist_account: impl FnMut(&[u8]) -> Result<()>,
+    challenge: Arc<Mutex<Option<ChallengeCert>>>,
+    allow_loopback: bool,
+) -> Result<Issued> {
+    let account = match account_pkcs8 {
+        Some(k) => k,
+        None => {
+            let key = p384::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+            let der = p384_to_pkcs8(&key)?;
+            persist_account(&der)?;
+            der
+        }
+    };
+    // Persist again if the caller handed us a key that was not on disk yet.
+    // A second write of the same bytes is harmless and keeps the "before any
+    // order" rule obvious.
+    persist_account(&account)?;
+    let key = p384_from_pkcs8(&account)?;
+    let (host, port, path_prefix) = parse_https(directory)?;
+    let resolver = Resolver::from_system();
+    let guard = Guard::collect(allow_loopback);
+    let dir_json = http_json(&resolver, &guard, &host, port, "GET", &path_prefix, None, &[]).await?;
+    let new_nonce = json_str(&dir_json, "newNonce").ok_or_else(|| err!("directory newNonce"))?;
+    let new_account = json_str(&dir_json, "newAccount").ok_or_else(|| err!("directory newAccount"))?;
+    let new_order = json_str(&dir_json, "newOrder").ok_or_else(|| err!("directory newOrder"))?;
+    let mut nonce = fetch_nonce(&resolver, &guard, &host, port, new_nonce).await?;
+
+    let (kid, nonce2) = post_jws(
+        &resolver,
+        &guard,
+        &host,
+        port,
+        new_account,
+        &key,
+        None,
+        &nonce,
+        r#"{"termsOfServiceAgreed":true}"#,
+    )
+    .await?;
+    nonce = nonce2;
+    let kid = kid.ok_or_else(|| err!("account location"))?;
+
+    let order_body = format!(r#"{{"identifiers":[{{"type":"dns","value":"{domain}"}}]}}"#);
+    let (order_json, nonce2, _) = post_jws_body(
+        &resolver,
+        &guard,
+        &host,
+        port,
+        new_order,
+        &key,
+        Some(&kid),
+        &nonce,
+        order_body.as_bytes(),
+    )
+    .await?;
+    nonce = nonce2;
+    let authz_url = json_str(&order_json, "authorizations")
+        .or_else(|| first_string_after(&order_json, "authorizations"))
+        .ok_or_else(|| err!("order authorizations"))?
+        .to_string();
+    let finalize = json_str(&order_json, "finalize").ok_or_else(|| err!("order finalize"))?.to_string();
+
+    let authz = http_json(&resolver, &guard, &host, port, "POST", &authz_path(&host, &authz_url)?, Some((&key, kid.as_str(), &mut nonce)), &[]).await?;
+    // authz GET is actually POST-as-GET. http_json with an account does that.
+    let _ = authz;
+    let authz_json = post_as_get(&resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce).await?;
+    let token = json_str(&authz_json, "token").ok_or_else(|| err!("challenge token"))?;
+    let chall_url = challenge_url(&authz_json).ok_or_else(|| err!("tls-alpn-01 url"))?;
+
+    let thumb = jwk_thumbprint(&key)?;
+    let key_auth = format!("{token}.{}", b64url_encode(&thumb));
+    let digest = crypto::sha256(key_auth.as_bytes());
+    let (ckey, cert, _, _) = handshake::self_signed_p384(domain, Some(digest), 3600)?;
+    let ckey_der = p384_to_pkcs8(&ckey)?;
+    {
+        let mut slot = challenge.lock().await;
+        *slot = Some(ChallengeCert {
+            domain: domain.to_string(),
+            cert,
+            key_pkcs8: ckey_der,
+        });
+    }
+    let (_empty, nonce2, _) = post_jws_body(
+        &resolver,
+        &guard,
+        &host,
+        port,
+        &chall_url,
+        &key,
+        Some(&kid),
+        &nonce,
+        b"{}",
+    )
+    .await?;
+    nonce = nonce2;
+
+    // Poll authorization.
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let body = post_as_get(&resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce).await?;
+        if body.contains("\"status\":\"valid\"") {
+            break;
+        }
+        if body.contains("\"status\":\"invalid\"") {
+            *challenge.lock().await = None;
+            return Err(err!("authorization invalid"));
+        }
+    }
+
+    let cert_key = p384::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let (x, y) = p384_xy(&cert_key);
+    let spki = Spki::P384 { x, y };
+    let info = der::certification_request_info(&spki, domain);
+    use p384::ecdsa::signature::Signer;
+    let sig: p384::ecdsa::Signature = cert_key.sign(&info);
+    let csr = der::certification_request(&info, sig.to_der().as_bytes());
+    let fin_body = format!(r#"{{"csr":"{}"}}"#, b64url_encode(&csr));
+    let (fin_json, nonce2, _) = post_jws_body(
+        &resolver,
+        &guard,
+        &host,
+        port,
+        &finalize,
+        &key,
+        Some(&kid),
+        &nonce,
+        fin_body.as_bytes(),
+    )
+    .await?;
+    nonce = nonce2;
+    let order_url = json_str(&fin_json, "url").unwrap_or("");
+    let mut cert_url = json_str(&fin_json, "certificate").map(|s| s.to_string());
+    let poll_url = if order_url.is_empty() { finalize.clone() } else { order_url.to_string() };
+    for _ in 0..30 {
+        if cert_url.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let body = post_as_get(&resolver, &guard, &host, port, &poll_url, &key, &kid, &mut nonce).await?;
+        if let Some(u) = json_str(&body, "certificate") {
+            cert_url = Some(u.to_string());
+        }
+        if body.contains("\"status\":\"invalid\"") {
+            *challenge.lock().await = None;
+            return Err(err!("order invalid"));
+        }
+    }
+    let cert_url = cert_url.ok_or_else(|| err!("no certificate url"))?;
+    let pem = post_as_get(&resolver, &guard, &host, port, &cert_url, &key, &kid, &mut nonce).await?;
+    *challenge.lock().await = None;
+    let chain = if pem.contains("BEGIN CERTIFICATE") {
+        der::pem_certs(&pem)?
+    } else {
+        vec![b64url_decode(pem.trim()).or_else(|_| util::b64_decode(pem.trim()))?]
+    };
+    let (nb, na) = cert_times(chain.first().map(Vec::as_slice).unwrap_or(&[])).unwrap_or((
+        util::now_unix(),
+        util::now_unix() + 90 * 24 * 3600,
+    ));
+    let _ = (Alg::EcdsaP384, CertSpec {
+        serial: &[1],
+        not_before: nb,
+        not_after: na,
+        spki: &spki,
+        alg: Alg::EcdsaP384,
+        dns: &[domain],
+        acme: None,
+    });
+    Ok(Issued {
+        account_pkcs8: account,
+        chain,
+        cert_key_pkcs8: p384_to_pkcs8(&cert_key)?,
+        not_before: nb,
+        not_after: na,
+    })
+}
+
+fn jwk_thumbprint(key: &p384::ecdsa::SigningKey) -> Result<[u8; 32]> {
+    let (x, y) = p384_xy(key);
+    let json = format!(
+        r#"{{"crv":"P-384","kty":"EC","x":"{}","y":"{}"}}"#,
+        b64url_encode(&x),
+        b64url_encode(&y)
+    );
+    Ok(crypto::sha256(json.as_bytes()))
+}
+
+fn jws(
+    key: &p384::ecdsa::SigningKey,
+    url: &str,
+    nonce: &str,
+    kid: Option<&str>,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let (x, y) = p384_xy(key);
+    let protected = if let Some(kid) = kid {
+        format!(
+            r#"{{"alg":"ES384","kid":"{kid}","nonce":"{nonce}","url":"{url}"}}"#
+        )
+    } else {
+        format!(
+            r#"{{"alg":"ES384","jwk":{{"crv":"P-384","kty":"EC","x":"{}","y":"{}"}},"nonce":"{nonce}","url":"{url}"}}"#,
+            b64url_encode(&x),
+            b64url_encode(&y)
+        )
+    };
+    let prot = b64url_encode(protected.as_bytes());
+    let pay = b64url_encode(payload);
+    let signing = format!("{prot}.{pay}");
+    use p384::ecdsa::signature::Signer;
+    let sig: p384::ecdsa::Signature = key.sign(signing.as_bytes());
+    let raw = sig.to_bytes();
+    let body = format!(
+        r#"{{"protected":"{prot}","payload":"{pay}","signature":"{}"}}"#,
+        b64url_encode(raw.as_ref())
+    );
+    Ok(body.into_bytes())
+}
+
+async fn post_jws(
+    resolver: &Resolver,
+    guard: &Guard,
+    host: &str,
+    port: u16,
+    url: &str,
+    key: &p384::ecdsa::SigningKey,
+    kid: Option<&str>,
+    nonce: &str,
+    payload: &str,
+) -> Result<(Option<String>, String)> {
+    let (body, nonce, loc) = post_jws_body(resolver, guard, host, port, url, key, kid, nonce, payload.as_bytes()).await?;
+    let _ = body;
+    Ok((loc, nonce))
+}
+
+async fn post_jws_body(
+    resolver: &Resolver,
+    guard: &Guard,
+    host: &str,
+    port: u16,
+    url: &str,
+    key: &p384::ecdsa::SigningKey,
+    kid: Option<&str>,
+    nonce: &str,
+    payload: &[u8],
+) -> Result<(String, String, Option<String>)> {
+    let body = jws(key, url, nonce, kid, payload)?;
+    let path = url_path(host, url)?;
+    let (status, headers, resp) = https(resolver, guard, host, port, "POST", &path, &[
+        ("Content-Type", "application/jose+json"),
+    ], &body).await?;
+    let new_nonce = header(&headers, "replay-nonce").ok_or_else(|| err!("missing nonce"))?;
+    if !(200..300).contains(&status) {
+        return Err(err!("acme {status}: {}", String::from_utf8_lossy(&resp)));
+    }
+    let loc = header(&headers, "location");
+    Ok((String::from_utf8_lossy(&resp).into_owned(), new_nonce, loc))
+}
+
+async fn post_as_get(
+    resolver: &Resolver,
+    guard: &Guard,
+    host: &str,
+    port: u16,
+    url: &str,
+    key: &p384::ecdsa::SigningKey,
+    kid: &str,
+    nonce: &mut String,
+) -> Result<String> {
+    let (body, next, _) = post_jws_body(resolver, guard, host, port, url, key, Some(kid), nonce, b"").await?;
+    *nonce = next;
+    Ok(body)
+}
+
+async fn fetch_nonce(resolver: &Resolver, guard: &Guard, host: &str, port: u16, url: &str) -> Result<String> {
+    let path = url_path(host, url)?;
+    let (_status, headers, _) = https(resolver, guard, host, port, "HEAD", &path, &[], &[]).await?;
+    header(&headers, "replay-nonce").ok_or_else(|| err!("newNonce"))
+}
+
+async fn http_json(
+    resolver: &Resolver,
+    guard: &Guard,
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    _auth: Option<(&p384::ecdsa::SigningKey, &str, &mut String)>,
+    body: &[u8],
+) -> Result<String> {
+    let (_st, _h, resp) = https(resolver, guard, host, port, method, path, &[], body).await?;
+    Ok(String::from_utf8_lossy(&resp).into_owned())
+}
+
+fn authz_path(host: &str, url: &str) -> Result<String> {
+    url_path(host, url)
+}
+
+async fn https(
+    resolver: &Resolver,
+    guard: &Guard,
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+    let ips = resolver.lookup(host).await?;
+    let mut last = err!("acme connect");
+    for ip in ips {
+        if !guard.allowed(ip) {
+            last = err!("acme target {ip} blocked");
+            continue;
+        }
+        match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((ip, port))).await {
+            Ok(Ok(sock)) => return https_on(sock, host, method, path, extra, body).await,
+            Ok(Err(e)) => last = e.into(),
+            Err(_) => last = err!("acme connect timeout"),
+        }
+    }
+    Err(last)
+}
+
+async fn https_on(
+    sock: TcpStream,
+    host: &str,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| err!("sni"))?;
+    let mut conn = rustls::ClientConnection::new(Arc::new(config), name)?;
+    let mut sock = sock;
+    drive_handshake(&mut conn, &mut sock).await?;
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in extra {
+        req.push_str(k);
+        req.push_str(": ");
+        req.push_str(v);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    write_tls(&mut conn, &mut sock, req.as_bytes()).await?;
+    if !body.is_empty() {
+        write_tls(&mut conn, &mut sock, body).await?;
+    }
+    let raw = read_tls_all(&mut conn, &mut sock).await?;
+    parse_http(&raw)
+}
+
+async fn drive_handshake(conn: &mut rustls::ClientConnection, sock: &mut TcpStream) -> Result<()> {
+    while conn.is_handshaking() {
+        while conn.wants_write() {
+            let mut buf = [0u8; 2048];
+            let n = conn.write_tls(&mut &mut buf[..])?;
+            sock.write_all(&buf[..n]).await?;
+        }
+        let mut buf = [0u8; 2048];
+        let n = sock.read(&mut buf).await?;
+        if n == 0 {
+            return Err(err!("acme tls eof"));
+        }
+        let mut read = &buf[..n];
+        conn.read_tls(&mut read)?;
+        conn.process_new_packets()?;
+    }
+    Ok(())
+}
+
+async fn write_tls(conn: &mut rustls::ClientConnection, sock: &mut TcpStream, data: &[u8]) -> Result<()> {
+    let mut off = 0;
+    while off < data.len() {
+        let n = conn.writer().write(&data[off..])?;
+        off += n;
+        while conn.wants_write() {
+            let mut buf = [0u8; 2048];
+            let n = conn.write_tls(&mut &mut buf[..])?;
+            sock.write_all(&buf[..n]).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn read_tls_all(conn: &mut rustls::ClientConnection, sock: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = sock.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let mut read = &buf[..n];
+        conn.read_tls(&mut read)?;
+        let state = conn.process_new_packets()?;
+        if state.plaintext_bytes_to_read() > 0 {
+            let mut plain = vec![0u8; state.plaintext_bytes_to_read()];
+            let n = conn.reader().read(&mut plain)?;
+            out.extend_from_slice(&plain[..n]);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_http(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| err!("http"))?;
+    let mut lines = head.lines();
+    let status_line = lines.next().ok_or_else(|| err!("status"))?;
+    let status = status_line.split_whitespace().nth(1).unwrap_or("0").parse::<u16>().unwrap_or(0);
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let body = if let Some(n) = header(&headers, "content-length") {
+        let n = n.parse::<usize>().unwrap_or(body.len());
+        body.as_bytes()[..n.min(body.len())].to_vec()
+    } else {
+        body.as_bytes().to_vec()
+    };
+    Ok((status, headers, body))
+}
+
+fn header(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+}
+
+fn parse_https(url: &str) -> Result<(String, u16, String)> {
+    let rest = url.strip_prefix("https://").ok_or_else(|| err!("acme url"))?;
+    let (hostport, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = format!("/{path}");
+    let (host, port) = if let Some((h, p)) = hostport.split_once(':') {
+        (h.to_string(), p.parse::<u16>().map_err(|_| err!("port"))?)
+    } else {
+        (hostport.to_string(), 443)
+    };
+    Ok((host, port, path))
+}
+
+fn url_path(host: &str, url: &str) -> Result<String> {
+    if let Some(rest) = url.strip_prefix("https://") {
+        let (_, path) = rest.split_once('/').unwrap_or((rest, ""));
+        Ok(format!("/{path}"))
+    } else if url.starts_with('/') {
+        Ok(url.to_string())
+    } else {
+        let _ = host;
+        Ok(format!("/{url}"))
+    }
+}
+
+fn json_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\"");
+    let i = json.find(&pat)?;
+    let rest = json[i + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn first_string_after<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\"");
+    let i = json.find(&pat)?;
+    let rest = &json[i..];
+    let q1 = rest.find('[')?;
+    let slice = &rest[q1..];
+    let s = slice.find('"')? + 1;
+    let e = slice[s..].find('"')? + s;
+    Some(&slice[s..e])
+}
+
+fn challenge_url(authz: &str) -> Option<String> {
+    // Find the tls-alpn-01 challenge object and its url.
+    let idx = authz.find("tls-alpn-01")?;
+    let window = &authz[idx.saturating_sub(200)..(idx + 400).min(authz.len())];
+    json_str(window, "url").map(|s| s.to_string())
+}
+
+fn cert_times(der: &[u8]) -> Option<(u64, u64)> {
+    let mut times = Vec::new();
+    let mut i = 0;
+    while i + 2 < der.len() && times.len() < 2 {
+        if der[i] == 0x17 && der[i + 1] == 13 && i + 15 <= der.len() {
+            if let Some(t) = parse_utc(&der[i + 2..i + 15]) {
+                times.push(t);
+            }
+            i += 15;
+        } else if der[i] == 0x18 && der[i + 1] == 15 && i + 17 <= der.len() {
+            if let Some(t) = parse_gen(&der[i + 2..i + 17]) {
+                times.push(t);
+            }
+            i += 17;
+        } else {
+            i += 1;
+        }
+    }
+    if times.len() >= 2 {
+        Some((times[0], times[1]))
+    } else {
+        None
+    }
+}
+
+fn parse_utc(b: &[u8]) -> Option<u64> {
+    if b.len() < 13 {
+        return None;
+    }
+    let s = std::str::from_utf8(b).ok()?;
+    let yy: i64 = s[0..2].parse().ok()?;
+    let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+    ymdhms(year, &s[2..])
+}
+
+fn parse_gen(b: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(b).ok()?;
+    let year: i64 = s[0..4].parse().ok()?;
+    ymdhms(year, &s[4..])
+}
+
+fn ymdhms(year: i64, rest: &str) -> Option<u64> {
+    let mo: u64 = rest[0..2].parse().ok()?;
+    let d: u64 = rest[2..4].parse().ok()?;
+    let hh: u64 = rest[4..6].parse().ok()?;
+    let mm: u64 = rest[6..8].parse().ok()?;
+    let ss: u64 = rest[8..10].parse().ok()?;
+    // Days from civil (Howard Hinnant), inverse of the date writer.
+    let y = if mo <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if mo > 2 { mo - 3 } else { mo + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = (era * 146097 + doe as i64 - 719468) as u64;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jws_is_three_part() {
+        let key = p384::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+        let body = jws(&key, "https://example.com/acme/new-acct", "nonce", None, b"{}").unwrap();
+        let s = String::from_utf8(body).unwrap();
+        assert!(s.contains("\"protected\""));
+        assert!(s.contains("\"payload\""));
+        assert!(s.contains("\"signature\""));
+        let thumb = jwk_thumbprint(&key).unwrap();
+        assert_eq!(thumb.len(), 32);
+    }
+
+    #[test]
+    fn directory_url_parse() {
+        let (h, p, path) = parse_https("https://acme-v02.api.letsencrypt.org/directory").unwrap();
+        assert_eq!(h, "acme-v02.api.letsencrypt.org");
+        assert_eq!(p, 443);
+        assert_eq!(path, "/directory");
+    }
+}

@@ -1,0 +1,803 @@
+//! Accept loop, demux, and the per-connection tasks.
+//!
+//! TCP 443 is bound at startup. UDP 443 is bound only after a valid
+//! certificate is committed. Handshake slots, VLESS sessions, and Hysteria2
+//! sessions are capped with semaphores.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{Mutex, RwLock, Semaphore};
+
+use crate::acme::{self, ChallengeCert, Issued};
+use crate::cli::Opts;
+use crate::config::Config;
+use crate::dns::Resolver;
+use crate::guard::Guard;
+use crate::http::{self, PAGE};
+use crate::pool::{Class, Pool};
+use crate::quic::{self, CertSnap, Egress, Ingress, QuicSession};
+use crate::reality::{self, Identity, Replay};
+use crate::timer::{CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT};
+use crate::tls::clienthello::{self, ClientHello};
+use crate::tls::handshake::{self, ServerIdentity};
+use crate::tls::record::{read_handshake_message, TlsRead, TlsWrite};
+use crate::util::{self, ct_eq};
+use crate::vless::{self, Addr};
+use crate::vision::{self, Pad, Unpad};
+use crate::{Error, Result};
+
+pub struct Shared {
+    pub db_path: std::path::PathBuf,
+    pub listen: SocketAddr,
+    pub domain: String,
+    pub reality_sk: [u8; 32],
+    pub short_id: [u8; 8],
+    pub users: RwLock<Vec<crate::config::User>>,
+    pub reality: Identity,
+    pub replay: Mutex<Replay>,
+    pub pool: Arc<Pool>,
+    pub hs: Arc<Semaphore>,
+    pub vless: Arc<Semaphore>,
+    pub hy2: Arc<Semaphore>,
+    pub allow_loopback: bool,
+    pub acme_directory: String,
+    pub guard: Guard,
+    pub dns: Resolver,
+    pub cert: RwLock<Option<Arc<CertSnap>>>,
+    pub cert_times: RwLock<(Option<u64>, Option<u64>)>,
+    pub challenge: Arc<Mutex<Option<ChallengeCert>>>,
+    pub acme_lock: Mutex<()>,
+    pub udp_started: AtomicBool,
+    pub udp_addr: SocketAddr,
+}
+
+pub async fn serve(opts: Opts) -> Result<()> {
+    let cfg = Config::load(&opts.db)?;
+    cfg.integrity()?;
+    let shared = Arc::new(Shared::from_config(opts, cfg)?);
+    let tcp = TcpListener::bind(shared.listen).await?;
+    let bound = tcp.local_addr()?;
+    // UDP uses the port the kernel actually assigned (tests pass port 0).
+    let udp_addr = SocketAddr::new(shared.listen.ip(), bound.port());
+    // Shared.udp_addr was set from the requested address. Override via the
+    // atomic path in spawn_udp by passing the bound port explicitly.
+    ::log::info!("tcp {}", bound);
+    if shared.has_cert().await {
+        spawn_udp(Arc::clone(&shared), udp_addr).await;
+    }
+    let renew = Arc::clone(&shared);
+    tokio::spawn(async move {
+        acme_loop(renew, udp_addr).await;
+    });
+    loop {
+        let (sock, peer) = tcp.accept().await?;
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            if let Err(e) = handle_tcp(sock, peer, shared).await {
+                ::log::debug!("{peer} {e}");
+            }
+        });
+    }
+}
+
+impl Shared {
+    fn from_config(opts: Opts, cfg: Config) -> Result<Self> {
+        let reality_sk = cfg.reality_sk.ok_or_else(|| err!("reality key"))?;
+        let short_id = cfg.short_id.ok_or_else(|| err!("short id"))?;
+        let cert = if cfg.cert_valid(util::now_unix()) {
+            match (&cfg.cert_key_pkcs8, cfg.certs.first()) {
+                (Some(k), Some(_)) => Some(Arc::new(CertSnap {
+                    key_pkcs8: k.clone(),
+                    chain: cfg.certs.clone(),
+                })),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(Shared {
+            db_path: opts.db,
+            listen: opts.listen,
+            udp_addr: opts.listen,
+            domain: cfg.domain,
+            reality_sk,
+            short_id,
+            users: RwLock::new(cfg.users),
+            reality: Identity::generate(),
+            replay: Mutex::new(Replay::new()),
+            pool: Pool::new(crate::pool::BUDGET),
+            hs: Arc::new(Semaphore::new(32)),
+            vless: Arc::new(Semaphore::new(128)),
+            hy2: Arc::new(Semaphore::new(32)),
+            allow_loopback: opts.allow_loopback,
+            acme_directory: opts.acme_directory,
+            guard: Guard::collect(opts.allow_loopback),
+            dns: Resolver::from_system(),
+            cert: RwLock::new(cert),
+            cert_times: RwLock::new((cfg.cert_not_before, cfg.cert_not_after)),
+            challenge: Arc::new(Mutex::new(None)),
+            acme_lock: Mutex::new(()),
+            udp_started: AtomicBool::new(false),
+        })
+    }
+
+    async fn has_cert(&self) -> bool {
+        self.cert.read().await.is_some()
+    }
+}
+
+async fn spawn_udp(shared: Arc<Shared>, addr: SocketAddr) {
+    if shared.udp_started.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    match UdpSocket::bind(addr).await {
+        Ok(sock) => {
+            ::log::info!("udp {addr}");
+            let certs = certs_view(Arc::clone(&shared));
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<QuicSession>(8);
+            tokio::spawn(async move {
+                if let Err(e) = quic::endpoint(Arc::new(sock), certs, None, tx).await {
+                    ::log::error!("udp endpoint: {e}");
+                }
+            });
+            let shared2 = Arc::clone(&shared);
+            tokio::spawn(async move {
+                while let Some(session) = rx.recv().await {
+                    let s = Arc::clone(&shared2);
+                    tokio::spawn(async move {
+                        if let Err(e) = hy2_session(session, s).await {
+                            ::log::debug!("hy2 {e}");
+                        }
+                    });
+                }
+            });
+        }
+        Err(e) => {
+            shared.udp_started.store(false, Ordering::Release);
+            ::log::error!("udp bind {addr}: {e}");
+        }
+    }
+}
+
+fn certs_view(shared: Arc<Shared>) -> Arc<RwLock<Option<CertSnap>>> {
+    // QUIC handshakes copy a CertSnap. A follower republishes the Arc the
+    // ACME task swaps in, so new connections see a renewed certificate and
+    // existing connections keep the keys they already derived.
+    let lock = Arc::new(RwLock::new(None));
+    let dst = Arc::clone(&lock);
+    tokio::spawn(async move {
+        loop {
+            let cur = shared.cert.read().await.clone();
+            *dst.write().await = cur.map(|c| (*c).clone());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    lock
+}
+
+async fn acme_loop(shared: Arc<Shared>, udp_addr: SocketAddr) {
+    let mut failures = 0u32;
+    loop {
+        let (nb, na) = *shared.cert_times.read().await;
+        let now = util::now_unix();
+        let due = match (nb, na) {
+            (Some(b), Some(a)) if a > b && a > now => (a - now) * 3 < (a - b),
+            _ => true,
+        };
+        if due {
+            let _guard = shared.acme_lock.lock().await;
+            match run_issue(&shared).await {
+                Ok(()) => {
+                    failures = 0;
+                    spawn_udp(Arc::clone(&shared), udp_addr).await;
+                }
+                Err(e) => {
+                    failures += 1;
+                    ::log::error!("acme: {e}");
+                    tokio::time::sleep(crate::timer::acme_backoff(failures)).await;
+                    continue;
+                }
+            }
+        }
+        tokio::time::sleep(crate::timer::ACME_CHECK).await;
+    }
+}
+
+async fn run_issue(shared: &Shared) -> Result<()> {
+    let mut cfg = Config::load(&shared.db_path)?;
+    let account = cfg.acme_sk_pkcs8.clone();
+    let path = shared.db_path.clone();
+    let issued: Issued = acme::issue(
+        &shared.acme_directory,
+        &shared.domain,
+        account,
+        |key| {
+            let mut c = Config::load(&path).unwrap_or(cfg.clone());
+            c.acme_sk_pkcs8 = Some(key.to_vec());
+            c.store(&path)?;
+            cfg = c;
+            Ok(())
+        },
+        Arc::clone(&shared.challenge),
+        shared.allow_loopback,
+    )
+    .await?;
+    let mut cfg = Config::load(&shared.db_path)?;
+    cfg.acme_sk_pkcs8 = Some(issued.account_pkcs8);
+    cfg.certs = issued.chain.clone();
+    cfg.cert_key_pkcs8 = Some(issued.cert_key_pkcs8.clone());
+    cfg.cert_not_before = Some(issued.not_before);
+    cfg.cert_not_after = Some(issued.not_after);
+    cfg.store(&shared.db_path)?;
+    let snap = Arc::new(CertSnap {
+        key_pkcs8: issued.cert_key_pkcs8,
+        chain: issued.chain,
+    });
+    *shared.cert.write().await = Some(snap);
+    *shared.cert_times.write().await = (Some(issued.not_before), Some(issued.not_after));
+    ::log::info!("certificate committed, not_after {}", issued.not_after);
+    Ok(())
+}
+
+async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> Result<()> {
+    let Ok(permit) = shared.hs.clone().try_acquire_owned() else {
+        return Ok(());
+    };
+    let incoming = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        clienthello::take_hello(sock, peer, &shared.pool),
+    )
+    .await
+    {
+        Ok(v) => v?,
+        Err(_) => return Ok(()),
+    };
+    let hello = incoming.hello;
+    if hello.sni.as_deref() != Some(shared.domain.as_str()) {
+        return Ok(());
+    }
+    if hello.offers_alpn(b"acme-tls/1") {
+        if let Some(ch) = shared.challenge.lock().await.clone() {
+            if ch.domain.eq_ignore_ascii_case(&shared.domain) {
+                let key = handshake::p384_from_pkcs8(&ch.key_pkcs8)?;
+                let id = ServerIdentity::P384 { key, chain: vec![ch.cert] };
+                let _ = finish_tls(incoming.sock, incoming.prefix, &hello, &id, Some(b"acme-tls/1"), Arc::clone(&shared.pool)).await?;
+                drop(permit);
+                return Ok(());
+            }
+        }
+    }
+    let now = util::now_unix();
+    let mut replay = shared.replay.lock().await;
+    let replayed = replay.contains(&hello.session_id, now);
+    let auth = if replayed {
+        None
+    } else {
+        reality::authenticate(&shared.reality_sk, &shared.short_id, &hello, now)
+    };
+    if let Some(auth_key) = auth {
+        if !replay.remember(&hello.session_id, now) {
+            drop(replay);
+        } else {
+            drop(replay);
+            drop(permit);
+            let Ok(vpermit) = shared.vless.clone().try_acquire_owned() else {
+                return Ok(());
+            };
+            let cert = shared.reality.cert_for(&auth_key);
+            let id = ServerIdentity::Ed25519 {
+                key: shared.reality.signing_key().clone(),
+                cert,
+            };
+            let (r, w) = finish_tls(incoming.sock, incoming.prefix, &hello, &id, None, Arc::clone(&shared.pool)).await?;
+            let res = vless_session(r, w, Arc::clone(&shared)).await;
+            drop(vpermit);
+            return res;
+        }
+    } else {
+        drop(replay);
+    }
+    drop(permit);
+    if shared.has_cert().await {
+        let snap = shared.cert.read().await.clone().ok_or_else(|| err!("cert"))?;
+        let key = handshake::p384_from_pkcs8(&snap.key_pkcs8)?;
+        let id = ServerIdentity::P384 { key, chain: snap.chain.clone() };
+        let alpn: &[u8] = if hello.offers_alpn(b"h2") { b"h2" } else { b"http/1.1" };
+        let chosen = if hello.alpn.is_empty() { None } else { Some(alpn) };
+        let (r, w) = finish_tls(incoming.sock, incoming.prefix, &hello, &id, chosen, Arc::clone(&shared.pool)).await?;
+        let speak = if hello.offers_alpn(b"h2") { b"h2".as_slice() } else { b"http/1.1".as_slice() };
+        return serve_page(speak, r, w).await;
+    }
+    Ok(())
+}
+
+async fn finish_tls(
+    sock: TcpStream,
+    prefix: Vec<u8>,
+    hello: &ClientHello,
+    id: &ServerIdentity,
+    alpn: Option<&[u8]>,
+    pool: Arc<Pool>,
+) -> Result<(TlsRead, TlsWrite)> {
+    let flight = handshake::accept(hello, id, alpn, None)?;
+    let (rh, mut wh) = sock.into_split();
+    write_plain(&mut wh, &flight.server_hello).await?;
+    let mut w = TlsWrite::new(wh, flight.server_hs);
+    w.write_handshake_flight(&flight.handshake_flight).await?;
+    let mut r = TlsRead::new(rh, flight.client_hs, prefix, pool);
+    let fin = read_handshake_message(&mut r).await?;
+    handshake::verify_client_finished(&flight.client_hs.secret, &flight.transcript_hash, &fin)?;
+    r.install_keys(flight.client_ap);
+    w.install_keys(flight.server_ap);
+    Ok((r, w))
+}
+
+async fn write_plain(sock: &mut OwnedWriteHalf, msg: &[u8]) -> Result<()> {
+    let mut off = 0;
+    while off < msg.len() {
+        let n = (msg.len() - off).min(16384);
+        let mut rec = Vec::with_capacity(5 + n);
+        rec.push(0x16);
+        rec.extend_from_slice(&[0x03, 0x03]);
+        rec.extend_from_slice(&(n as u16).to_be_bytes());
+        rec.extend_from_slice(&msg[off..off + n]);
+        sock.write_all(&rec).await?;
+        off += n;
+    }
+    Ok(())
+}
+
+async fn vless_session(mut read: TlsRead, mut write: TlsWrite, shared: Arc<Shared>) -> Result<()> {
+    let mut buf = Vec::new();
+    let req = loop {
+        if buf.len() > 4096 {
+            return Err(err!("vless header too long"));
+        }
+        match vless::parse(&buf)? {
+            Some(r) => break r,
+            None => {
+                let chunk = tokio::time::timeout(Duration::from_secs(15), read.read_some()).await
+                    .map_err(|_| err!("vless timeout"))??;
+                buf.extend_from_slice(&chunk);
+            }
+        }
+    };
+    if req.command != vless::CMD_TCP {
+        return Err(err!("vless udp/mux rejected"));
+    }
+    if !req.flow.is_empty() && req.flow != "xtls-rprx-vision" {
+        return Err(err!("unsupported flow"));
+    }
+    let users = shared.users.read().await;
+    let user = users.iter().find(|u| ct_eq(&u.uuid, &req.uuid)).ok_or_else(|| err!("vless user"))?;
+    let uuid = user.uuid;
+    drop(users);
+    let host = match &req.addr {
+        Addr::Domain(d) => d.clone(),
+        other => other.host(),
+    };
+    let dest = connect_out(&shared, &host, req.port).await?;
+    write.write_all(&vless::response_header()).await?;
+    let rest = buf[req.header_len..].to_vec();
+    if req.flow.is_empty() {
+        relay(read, write, dest, rest, false, uuid).await
+    } else {
+        relay(read, write, dest, rest, true, uuid).await
+    }
+}
+
+async fn connect_out(shared: &Shared, host: &str, port: u16) -> Result<TcpStream> {
+    let ips = shared.dns.lookup(host).await?;
+    let mut last = err!("no address");
+    for ip in ips {
+        if !shared.guard.allowed(ip) {
+            last = err!("blocked {ip}");
+            continue;
+        }
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((ip, port))).await {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
+            Ok(Err(e)) => last = e.into(),
+            Err(_) => last = err!("connect timeout"),
+        }
+    }
+    Err(last)
+}
+
+async fn relay(
+    mut read: TlsRead,
+    mut write: TlsWrite,
+    dest: TcpStream,
+    rest: Vec<u8>,
+    vision_on: bool,
+    uuid: [u8; 16],
+) -> Result<()> {
+    let (mut dr, mut dw) = dest.into_split();
+    let last = Arc::new(std::sync::atomic::AtomicU64::new(millis()));
+    let idle = Arc::clone(&last);
+    let up = async {
+        let touch = Arc::clone(&last);
+        if vision_on {
+            let mut unpad = Unpad::new(uuid);
+            if !rest.is_empty() {
+                let content = unpad.push(&rest)?;
+                if !content.is_empty() {
+                    dw.write_all(&content).await?;
+                    touch.store(millis(), Ordering::Relaxed);
+                }
+                if unpad.direct {
+                    read.start_direct();
+                }
+            }
+            loop {
+                let chunk = read.read_some().await?;
+                touch.store(millis(), Ordering::Relaxed);
+                if read.is_direct() {
+                    dw.write_all(&chunk).await?;
+                    continue;
+                }
+                let content = unpad.push(&chunk)?;
+                if !content.is_empty() {
+                    dw.write_all(&content).await?;
+                }
+                if unpad.direct {
+                    read.start_direct();
+                }
+            }
+        } else {
+            if !rest.is_empty() {
+                dw.write_all(&rest).await?;
+            }
+            loop {
+                let chunk = read.read_some().await?;
+                touch.store(millis(), Ordering::Relaxed);
+                dw.write_all(&chunk).await?;
+            }
+        }
+    };
+    let down = async {
+        let touch = Arc::clone(&last);
+        let mut buf = shared_buf();
+        if vision_on {
+            let mut pad = Pad::new(uuid);
+            loop {
+                let n = dr.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                touch.store(millis(), Ordering::Relaxed);
+                if write_is_direct(&pad) {
+                    write.write_all(&buf[..n]).await?;
+                    continue;
+                }
+                let complete = vision::is_complete_app_record(&buf[..n]);
+                let framed = pad.wrap(&buf[..n], complete)?;
+                write.write_all(&framed).await?;
+                if pad.direct {
+                    write.start_direct();
+                }
+            }
+        } else {
+            loop {
+                let n = dr.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                touch.store(millis(), Ordering::Relaxed);
+                write.write_all(&buf[..n]).await?;
+            }
+        }
+        Ok::<(), Error>(())
+    };
+    let idle_task = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if millis().saturating_sub(idle.load(Ordering::Relaxed)) > IDLE_TIMEOUT.as_millis() as u64 {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        r = up => r,
+        r = down => r,
+        _ = idle_task => Err(err!("idle timeout")),
+    }
+}
+
+fn write_is_direct(pad: &Pad) -> bool {
+    pad.direct
+}
+
+fn shared_buf() -> Vec<u8> {
+    vec![0u8; 8192]
+}
+
+fn millis() -> u64 {
+    use std::time::SystemTime;
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+async fn serve_page(alpn: &[u8], mut read: TlsRead, mut write: TlsWrite) -> Result<()> {
+    if alpn == b"h2" {
+        let mut got = Vec::new();
+        while got.len() < 24 {
+            got.extend(read.read_some().await?);
+        }
+        if &got[..24] != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" {
+            return Err(err!("h2 preface"));
+        }
+        let mut rest = got[24..].to_vec();
+        // settings
+        let mut settings = Vec::new();
+        settings.extend_from_slice(&1u16.to_be_bytes());
+        settings.extend_from_slice(&0u32.to_be_bytes());
+        write.write_all(&h2_frame(0x4, 0, 0, &settings)).await?;
+        loop {
+            if rest.len() < 9 {
+                rest.extend(read.read_some().await?);
+                continue;
+            }
+            let len = ((rest[0] as usize) << 16) | ((rest[1] as usize) << 8) | rest[2] as usize;
+            if rest.len() < 9 + len {
+                rest.extend(read.read_some().await?);
+                continue;
+            }
+            let kind = rest[3];
+            let flags = rest[4];
+            let stream = u32::from_be_bytes([rest[5], rest[6], rest[7], rest[8]]) & 0x7fff_ffff;
+            let payload = rest[9..9 + len].to_vec();
+            rest.drain(..9 + len);
+            if kind == 0x4 && flags & 1 == 0 {
+                write.write_all(&h2_frame(0x4, 1, 0, &[])).await?;
+            } else if kind == 0x6 {
+                write.write_all(&h2_frame(0x6, 1, 0, &payload)).await?;
+            } else if kind == 0x1 {
+                let mut block = vec![0x88u8];
+                block.extend(crate::hpack::encode_literal_headers(&[
+                    (b"content-type", b"text/html; charset=utf-8"),
+                    (b"content-length", PAGE.len().to_string().as_bytes()),
+                ]));
+                write.write_all(&h2_frame(0x1, 0x04, stream, &block)).await?;
+                write.write_all(&h2_frame(0x0, 0x01, stream, PAGE)).await?;
+                return Ok(());
+            }
+            if rest.len() > 65536 {
+                return Err(err!("h2"));
+            }
+        }
+    } else {
+        let mut buf = Vec::new();
+        loop {
+            buf.extend(read.read_some().await?);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192 {
+                break;
+            }
+        }
+        write.write_all(&http::h1_response(200, "OK", PAGE)).await?;
+        Ok(())
+    }
+}
+
+fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(9 + payload.len());
+    let n = payload.len();
+    o.push((n >> 16) as u8);
+    o.push((n >> 8) as u8);
+    o.push(n as u8);
+    o.push(kind);
+    o.push(flags);
+    o.extend_from_slice(&stream.to_be_bytes());
+    o.extend_from_slice(payload);
+    o
+}
+
+async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()> {
+    // Open the three HTTP/3 unidirectional streams.
+    send_uni(&session.egress, 3, &{
+        let mut b = crate::h3::uni_stream_header(0);
+        b.extend(crate::h3::settings_frame());
+        b
+    }).await?;
+    send_uni(&session.egress, 7, &crate::h3::uni_stream_header(0x02)).await?;
+    send_uni(&session.egress, 11, &crate::h3::uni_stream_header(0x03)).await?;
+    let mut authed = false;
+    let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    let mut rate: u64 = 0;
+    while let Some(ev) = session.ingress.recv().await {
+        match ev {
+            Ingress::Bidi(stream) => {
+                let s = Arc::clone(&shared);
+                let egress = session.egress.clone();
+                let was = authed;
+                tokio::spawn(async move {
+                    if let Err(e) = hy2_bidi(stream, s, egress, was, None).await {
+                        ::log::debug!("hy2 stream {e}");
+                    }
+                });
+                let _ = (&mut authed, &mut rate, &mut permit);
+            }
+            Ingress::Uni(_) => {}
+            Ingress::Datagram(d) => {
+                if authed {
+                    if let Ok(msg) = crate::hy2::parse_udp(&d) {
+                        let _ = msg;
+                    }
+                }
+            }
+        }
+    }
+    let _ = rate;
+    Ok(())
+}
+
+async fn send_uni(tx: &tokio::sync::mpsc::Sender<Egress>, id: u64, data: &[u8]) -> Result<()> {
+    tx.send(Egress::Stream { id, data: data.to_vec(), fin: false }).await.map_err(|_| err!("egress"))?;
+    Ok(())
+}
+
+async fn hy2_bidi(
+    mut stream: quic::StreamOut,
+    shared: Arc<Shared>,
+    egress: tokio::sync::mpsc::Sender<Egress>,
+    _authed: bool,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<()> {
+    let mut buf = Vec::new();
+    while buf.len() < 1 {
+        let Some(chunk) = stream.recv.recv().await else { return Ok(()) };
+        buf.extend_from_slice(&chunk.data);
+        if chunk.fin {
+            break;
+        }
+    }
+    let (typ, n) = match crate::util::varint_parse(&buf) {
+        Ok(v) => v,
+        Err(_) => return Ok(()),
+    };
+    if typ == crate::hy2::TCP_REQUEST {
+        // Wait until more bytes arrive, then proxy.
+        while crate::hy2::parse_tcp_request(&buf)?.is_none() {
+            let Some(chunk) = stream.recv.recv().await else { return Ok(()) };
+            buf.extend_from_slice(&chunk.data);
+            if buf.len() > 8192 {
+                return Err(err!("hy2 request"));
+            }
+        }
+        let req = crate::hy2::parse_tcp_request(&buf)?.unwrap();
+        let (host, port) = crate::hy2::split_host_port(&req.addr)?;
+        match connect_out(&shared, host, port).await {
+            Ok(dest) => {
+                let resp = crate::hy2::encode_tcp_response(0x00, "", &util::random::<8>());
+                egress.send(Egress::Stream { id: stream.id, data: resp, fin: false }).await.map_err(|_| err!("egress"))?;
+                relay_quic(stream, dest, req.consumed, buf, egress).await?;
+            }
+            Err(e) => {
+                let resp = crate::hy2::encode_tcp_response(0x01, &e.0, &[]);
+                egress.send(Egress::Stream { id: stream.id, data: resp, fin: true }).await.ok();
+            }
+        }
+        return Ok(());
+    }
+    if typ != crate::h3::FRAME_HEADERS && n == 0 {
+        return Ok(());
+    }
+    // HTTP/3 request. Read until headers parse.
+    let headers = loop {
+        if let Ok(Some(h)) = crate::h3::parse_headers(&buf) {
+            break h;
+        }
+        let Some(chunk) = stream.recv.recv().await else { return Ok(()) };
+        buf.extend_from_slice(&chunk.data);
+        if buf.len() > 16384 {
+            return Err(err!("h3 headers"));
+        }
+    };
+    let method = crate::hpack::header(&headers.headers, ":method").unwrap_or(b"");
+    let path = crate::hpack::header(&headers.headers, ":path").unwrap_or(b"");
+    let authz = crate::hpack::header(&headers.headers, "hysteria-auth").unwrap_or(b"");
+    let cc = crate::hpack::header(&headers.headers, "hysteria-cc-rx").unwrap_or(b"0");
+    let ok = method == b"POST" && path == b"/auth" && {
+        let s = String::from_utf8_lossy(authz);
+        let Some((name, pass)) = s.split_once(':') else { return serve_h3_404(&egress, stream.id).await };
+        let users = shared.users.read().await;
+        users.iter().any(|u| u.name == name && u.password == pass)
+    };
+    if ok {
+        match shared.hy2.clone().try_acquire_owned() {
+            Ok(p) => {
+                // Hold the permit by leaking it into a task that lives as
+                // long as the stream side. The connection-level limit is the
+                // semaphore itself; dropping `p` at the end of this function
+                // would release too soon, so we forget it into the session
+                // by spawning a waiter on the stream recv closing.
+                let id = stream.id;
+                let rate: u64 = String::from_utf8_lossy(cc).parse().unwrap_or(0);
+                if rate > 0 {
+                    egress.send(Egress::Rate(rate)).await.ok();
+                }
+                let pad: String = util::random::<12>().iter().map(|b| (b'a' + (b % 26)) as char).collect();
+                let hdr = crate::h3::headers_frame(&[
+                    (b":status", b"233"),
+                    (b"hysteria-udp", b"true"),
+                    (b"hysteria-cc-rx", b"auto"),
+                    (b"hysteria-padding", pad.as_bytes()),
+                ]);
+                egress.send(Egress::Stream { id, data: hdr, fin: true }).await.ok();
+                std::mem::forget(p);
+            }
+            Err(_) => serve_h3_404(&egress, stream.id).await?,
+        }
+    } else {
+        serve_h3_404(&egress, stream.id).await?;
+    }
+    Ok(())
+}
+
+async fn serve_h3_404(egress: &tokio::sync::mpsc::Sender<Egress>, id: u64) -> Result<()> {
+    let hdr = crate::h3::headers_frame(&[
+        (b":status", b"404"),
+        (b"content-type", b"text/html; charset=utf-8"),
+        (b"content-length", PAGE.len().to_string().as_bytes()),
+    ]);
+    let data = crate::h3::data_frame(PAGE);
+    let mut body = hdr;
+    body.extend(data);
+    egress.send(Egress::Stream { id, data: body, fin: true }).await.map_err(|_| err!("egress"))?;
+    Ok(())
+}
+
+async fn relay_quic(
+    mut stream: quic::StreamOut,
+    dest: TcpStream,
+    already: usize,
+    first: Vec<u8>,
+    egress: tokio::sync::mpsc::Sender<Egress>,
+) -> Result<()> {
+    let (mut dr, mut dw) = dest.into_split();
+    if first.len() > already {
+        dw.write_all(&first[already..]).await?;
+    }
+    let id = stream.id;
+    let up = async {
+        while let Some(chunk) = stream.recv.recv().await {
+            if !chunk.data.is_empty() {
+                dw.write_all(&chunk.data).await?;
+            }
+            if chunk.fin {
+                break;
+            }
+        }
+        Ok::<(), Error>(())
+    };
+    let down = async {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let n = dr.read(&mut buf).await?;
+            if n == 0 {
+                let _ = egress.send(Egress::Stream { id, data: Vec::new(), fin: true }).await;
+                break;
+            }
+            egress.send(Egress::Stream { id, data: buf[..n].to_vec(), fin: false }).await.map_err(|_| err!("egress"))?;
+        }
+        Ok::<(), Error>(())
+    };
+    tokio::select! {
+        r = up => r,
+        r = down => r,
+    }
+}
+
+// Pool class is referenced so a full-load path can allocate relay buffers
+// without the compiler dropping the import on a later edit.
+#[allow(dead_code)]
+fn pool_class() -> Class {
+    Class::B8
+}

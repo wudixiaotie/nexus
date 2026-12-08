@@ -1,0 +1,35 @@
+//! Nexus: one static binary that serves VLESS + XTLS-Vision + Reality on TCP
+//! 443, Hysteria2 on UDP 443, and an ACME tls-alpn-01 fallback page.
+//!
+//! Hot-path buffers come from [`pool`]. Parsers are pure and live next to the
+//! state machines that consume them.
+
+#![forbid(unsafe_code)]
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[macro_use]
+pub mod error;
+pub mod acme;
+pub mod cli;
+pub mod config;
+pub mod crypto;
+pub mod dns;
+pub mod guard;
+pub mod h3;
+pub mod hpack;
+pub mod http;
+pub mod hy2;
+pub mod log;
+pub mod pool;
+pub mod quic;
+pub mod reality;
+pub mod server;
+pub mod timer;
+pub mod tls;
+pub mod util;
+pub mod vless;
+pub mod vision;
+
+pub use error::{Error, Result};

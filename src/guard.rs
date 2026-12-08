@@ -1,0 +1,267 @@
+//! Outbound address filter.
+//!
+//! Every resolved address is unwrapped if it is IPv4-mapped IPv6, then
+//! rejected when it is loopback, private, link-local, CGNAT, multicast,
+//! broadcast, reserved, or equal to a local interface address or the
+//! captured default-route source address.
+//!
+//! `--allow-loopback` permits 127.0.0.0/8 and ::1 only. It does not permit
+//! RFC1918. It is for local interop tests and is off by default.
+
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+
+#[derive(Clone, Debug)]
+pub struct Guard {
+    local: HashSet<IpAddr>,
+    allow_loopback: bool,
+}
+
+impl Guard {
+    pub fn collect(allow_loopback: bool) -> Self {
+        let mut local = HashSet::new();
+        for ip in read_local_v4() {
+            local.insert(IpAddr::V4(ip));
+        }
+        for ip in read_local_v6() {
+            local.insert(IpAddr::V6(ip));
+        }
+        if let Some(ip) = default_source_ip() {
+            local.insert(ip);
+        }
+        Guard {
+            local,
+            allow_loopback,
+        }
+    }
+
+    pub fn allowed(&self, ip: IpAddr) -> bool {
+        let ip = canonical(ip);
+        if self.local.contains(&ip) {
+            return false;
+        }
+        if is_loopback(ip) {
+            return self.allow_loopback;
+        }
+        !is_blocked(ip)
+    }
+}
+
+pub fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+fn is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+pub fn is_blocked(ip: IpAddr) -> bool {
+    match canonical(ip) {
+        IpAddr::V4(v) => blocked_v4(v),
+        IpAddr::V6(v) => blocked_v6(v),
+    }
+}
+
+fn blocked_v4(v: Ipv4Addr) -> bool {
+    let o = v.octets();
+    // 0.0.0.0/8, 10/8, 127/8
+    if o[0] == 0 || o[0] == 10 || o[0] == 127 {
+        return true;
+    }
+    // 100.64.0.0/10 CGNAT
+    if o[0] == 100 && (o[1] & 0xc0) == 64 {
+        return true;
+    }
+    // 169.254.0.0/16 link-local
+    if o[0] == 169 && o[1] == 254 {
+        return true;
+    }
+    // 172.16.0.0/12
+    if o[0] == 172 && (o[1] & 0xf0) == 16 {
+        return true;
+    }
+    // 192.168.0.0/16
+    if o[0] == 192 && o[1] == 168 {
+        return true;
+    }
+    // 192.0.0.0/24, 192.0.2.0/24
+    if o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2) {
+        return true;
+    }
+    // 198.18.0.0/15 benchmarking
+    if o[0] == 198 && (o[1] & 0xfe) == 18 {
+        return true;
+    }
+    // 198.51.100.0/24, 203.0.113.0/24 documentation
+    if (o[0] == 198 && o[1] == 51 && o[2] == 100) || (o[0] == 203 && o[1] == 0 && o[2] == 113) {
+        return true;
+    }
+    // 224/4 multicast, 240/4 reserved, 255.255.255.255
+    if o[0] >= 224 {
+        return true;
+    }
+    false
+}
+
+fn blocked_v6(v: Ipv6Addr) -> bool {
+    if v.is_unspecified() || v.is_loopback() {
+        return true;
+    }
+    // fc00::/7 unique local
+    let o = v.octets();
+    if o[0] & 0xfe == 0xfc {
+        return true;
+    }
+    // fe80::/10 link-local
+    if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 {
+        return true;
+    }
+    // ff00::/8 multicast
+    if o[0] == 0xff {
+        return true;
+    }
+    // 2001:db8::/32 documentation
+    if o[0] == 0x20 && o[1] == 0x01 && o[2] == 0x0d && o[3] == 0xb8 {
+        return true;
+    }
+    false
+}
+
+fn default_source_ip() -> Option<IpAddr> {
+    // UDP connect does not transmit a packet; the kernel fills the source.
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:443").ok()?;
+    match sock.local_addr().ok()? {
+        SocketAddr::V4(a) => Some(IpAddr::V4(*a.ip())),
+        SocketAddr::V6(a) => Some(IpAddr::V6(*a.ip())),
+    }
+}
+
+fn read_local_v4() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    let text = match std::fs::read_to_string("/proc/net/fib_trie") {
+        Ok(t) => t,
+        Err(_) => return out,
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if !line.contains("/32 host LOCAL") {
+            continue;
+        }
+        if i == 0 {
+            continue;
+        }
+        let prev = lines[i - 1].trim();
+        let ip = prev.trim_start_matches('|').trim().trim_start_matches("--").trim();
+        if let Ok(v) = ip.parse::<Ipv4Addr>() {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn read_local_v6() -> Vec<Ipv6Addr> {
+    let mut out = Vec::new();
+    let text = match std::fs::read_to_string("/proc/net/if_inet6") {
+        Ok(t) => t,
+        Err(_) => return out,
+    };
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hexip) = parts.next() else { continue };
+        if hexip.len() != 32 {
+            continue;
+        }
+        let mut octets = [0u8; 16];
+        let bytes = hexip.as_bytes();
+        let mut ok = true;
+        for i in 0..16 {
+            let hi = hex_nibble(bytes[i * 2]);
+            let lo = hex_nibble(bytes[i * 2 + 1]);
+            match (hi, lo) {
+                (Some(h), Some(l)) => octets[i] = (h << 4) | l,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            out.push(Ipv6Addr::from(octets));
+        }
+    }
+    out
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_the_listed_ranges() {
+        let bad = [
+            "0.0.0.0",
+            "10.1.2.3",
+            "127.0.0.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "169.254.1.1",
+            "172.16.0.1",
+            "172.31.255.1",
+            "192.168.1.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ];
+        for s in bad {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(is_blocked(ip), "{s} should be blocked");
+        }
+        let good = ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"];
+        for s in good {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!is_blocked(ip), "{s} should be allowed");
+        }
+    }
+
+    #[test]
+    fn loopback_flag_is_narrow() {
+        let mut g = Guard {
+            local: HashSet::new(),
+            allow_loopback: true,
+        };
+        assert!(g.allowed("127.0.0.1".parse().unwrap()));
+        assert!(!g.allowed("10.0.0.1".parse().unwrap()));
+        g.allow_loopback = false;
+        assert!(!g.allowed("127.0.0.1".parse().unwrap()));
+        g.local.insert("1.2.3.4".parse().unwrap());
+        assert!(!g.allowed("1.2.3.4".parse().unwrap()));
+    }
+}

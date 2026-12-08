@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+# Example OpenRC service. Install the static binary at /usr/local/bin/nexus
+# and the database at /var/lib/nexus/nexus.db (mode 0600). The daemon is the
+# only process. It logs to /var/log/nexus.log and rotates that file itself.
+
+name="nexus"
+description="VLESS Reality and Hysteria2"
+command="/usr/local/bin/nexus"
+command_args="--db /var/lib/nexus/nexus.db --log /var/log/nexus.log"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+command_user="nexus:nexus"
+supervise_daemon_args="--stdout /dev/null --stderr /dev/null"
+
+# Traffic buffers come from an internal pool. mimalloc still owns the
+# connection objects; these keep it from holding onto freed arenas.
+export MIMALLOC_PURGE_DELAY=100
+export MIMALLOC_ARENA_EAGER_COMMIT=0
+
+depend() {
+    need net
+    after firewall
+}

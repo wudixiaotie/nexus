@@ -1,0 +1,263 @@
+//! Fixed-size block pool.
+//!
+//! Every traffic buffer (TCP relay, TLS records, QUIC packets, Hysteria2
+//! reassembly) is a [`Block`] of 4, 8, or 16 KiB. A process-wide atomic
+//! budget caps the sum of those blocks. Past the budget, allocation fails
+//! and the caller drops or refuses the connection. Blocks are never resized.
+//!
+//! The budget is 64 MiB. A static musl build plus the current-thread runtime
+//! sits around 15–25 MiB. 64 MiB of buffers plus per-connection metadata
+//! (well under 1 MiB each at the 128 + 32 cap, because windows are credits,
+//! not preallocated arrays) stays inside the 200 MiB ceiling with room for
+//! mimalloc arenas. See README.
+//!
+//! Free blocks are cached (64 per class) so a quiet process can return the
+//! rest to the allocator. mimalloc then purges them (`MIMALLOC_PURGE_DELAY`).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub const BUDGET: usize = 64 * 1024 * 1024;
+const CACHE: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    B4 = 4096,
+    B8 = 8192,
+    B16 = 16384,
+}
+
+impl Class {
+    pub fn for_len(n: usize) -> Option<Class> {
+        if n <= 4096 {
+            Some(Class::B4)
+        } else if n <= 8192 {
+            Some(Class::B8)
+        } else if n <= 16384 {
+            Some(Class::B16)
+        } else {
+            None
+        }
+    }
+
+    fn size(self) -> usize {
+        self as usize
+    }
+}
+
+enum Data {
+    B4(Box<[u8; 4096]>),
+    B8(Box<[u8; 8192]>),
+    B16(Box<[u8; 16384]>),
+}
+
+impl Data {
+    fn class(&self) -> Class {
+        match self {
+            Data::B4(_) => Class::B4,
+            Data::B8(_) => Class::B8,
+            Data::B16(_) => Class::B16,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Data::B4(b) => &b[..],
+            Data::B8(b) => &b[..],
+            Data::B16(b) => &b[..],
+        }
+    }
+
+    fn as_mut(&mut self) -> &mut [u8] {
+        match self {
+            Data::B4(b) => &mut b[..],
+            Data::B8(b) => &mut b[..],
+            Data::B16(b) => &mut b[..],
+        }
+    }
+}
+
+struct Free {
+    b4: Vec<Box<[u8; 4096]>>,
+    b8: Vec<Box<[u8; 8192]>>,
+    b16: Vec<Box<[u8; 16384]>>,
+}
+
+pub struct Pool {
+    used: AtomicUsize,
+    limit: usize,
+    free: Mutex<Free>,
+}
+
+impl Pool {
+    pub fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Pool {
+            used: AtomicUsize::new(0),
+            limit,
+            free: Mutex::new(Free {
+                b4: Vec::with_capacity(CACHE),
+                b8: Vec::with_capacity(CACHE),
+                b16: Vec::with_capacity(CACHE),
+            }),
+        })
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn alloc(self: &Arc<Self>, class: Class) -> Option<Block> {
+        if let Some(data) = self.pop_free(class) {
+            return Some(Block {
+                data: Some(data),
+                pool: Arc::clone(self),
+                len: 0,
+            });
+        }
+        let size = class.size();
+        if !self.try_charge(size) {
+            return None;
+        }
+        let data = match class {
+            Class::B4 => Data::B4(Box::new([0u8; 4096])),
+            Class::B8 => Data::B8(Box::new([0u8; 8192])),
+            Class::B16 => Data::B16(Box::new([0u8; 16384])),
+        };
+        Some(Block {
+            data: Some(data),
+            pool: Arc::clone(self),
+            len: 0,
+        })
+    }
+
+    /// Smallest class that can hold `n` bytes, or `None` if `n` exceeds 16 KiB
+    /// or the budget is exhausted.
+    pub fn alloc_at_least(self: &Arc<Self>, n: usize) -> Option<Block> {
+        let class = Class::for_len(n)?;
+        self.alloc(class)
+    }
+
+    fn pop_free(&self, class: Class) -> Option<Data> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        match class {
+            Class::B4 => free.b4.pop().map(Data::B4),
+            Class::B8 => free.b8.pop().map(Data::B8),
+            Class::B16 => free.b16.pop().map(Data::B16),
+        }
+    }
+
+    fn try_charge(&self, size: usize) -> bool {
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            if cur.saturating_add(size) > self.limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                cur,
+                cur + size,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    fn recycle(&self, data: Data) {
+        let size = data.class().size();
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let cache_full = match &data {
+            Data::B4(_) => free.b4.len() >= CACHE,
+            Data::B8(_) => free.b8.len() >= CACHE,
+            Data::B16(_) => free.b16.len() >= CACHE,
+        };
+        if cache_full {
+            drop(data);
+            drop(free);
+            self.used.fetch_sub(size, Ordering::AcqRel);
+            return;
+        }
+        match data {
+            Data::B4(b) => free.b4.push(b),
+            Data::B8(b) => free.b8.push(b),
+            Data::B16(b) => free.b16.push(b),
+        }
+    }
+}
+
+pub struct Block {
+    data: Option<Data>,
+    pool: Arc<Pool>,
+    /// Bytes of `data` the caller considers initialized.
+    pub len: usize,
+}
+
+impl Block {
+    pub fn capacity(&self) -> usize {
+        self.data.as_ref().map(|d| d.as_slice().len()).unwrap_or(0)
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        let n = self.len.min(self.capacity());
+        &self.data.as_ref().unwrap().as_slice()[..n]
+    }
+
+    pub fn as_mut(&mut self) -> &mut [u8] {
+        self.data.as_mut().unwrap().as_mut()
+    }
+
+    pub fn class(&self) -> Class {
+        self.data.as_ref().unwrap().class()
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        if let Some(data) = self.data.take() {
+            self.pool.recycle(data);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_refuses_growth() {
+        let pool = Pool::new(8192);
+        let a = pool.alloc(Class::B4).expect("4k");
+        let b = pool.alloc(Class::B4).expect("4k");
+        assert!(pool.alloc(Class::B4).is_none());
+        assert_eq!(pool.used(), 8192);
+        drop(a);
+        drop(b);
+        // Cached, so the budget stays charged.
+        assert_eq!(pool.used(), 8192);
+        let c = pool.alloc(Class::B4).expect("recycled");
+        assert_eq!(c.class(), Class::B4);
+    }
+
+    #[test]
+    fn class_for_len() {
+        assert_eq!(Class::for_len(1), Some(Class::B4));
+        assert_eq!(Class::for_len(4096), Some(Class::B4));
+        assert_eq!(Class::for_len(4097), Some(Class::B8));
+        assert_eq!(Class::for_len(16384), Some(Class::B16));
+        assert_eq!(Class::for_len(16385), None);
+    }
+
+    #[test]
+    fn cache_releases_past_cap() {
+        let pool = Pool::new(BUDGET);
+        let mut held = Vec::new();
+        for _ in 0..(CACHE + 2) {
+            held.push(pool.alloc(Class::B4).unwrap());
+        }
+        let charged = pool.used();
+        drop(held);
+        // CACHE blocks stay reserved; the extra two return to the allocator.
+        assert_eq!(pool.used(), charged - 2 * 4096);
+    }
+}

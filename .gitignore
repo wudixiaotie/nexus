@@ -1,4 +1,7 @@
 /target
 **/*.rs.bk
-*.db
 .DS_Store
+fuzz/target
+fuzz/Cargo.lock
+*.conf
+/tmp
