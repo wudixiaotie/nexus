@@ -16,14 +16,15 @@ use crate::tls::handshake::{self, ServerFlight, ServerIdentity};
 use crate::util::varint_parse;
 use crate::Result;
 
-use super::cc::{Bbr, Brutal};
+use super::bbr::Bbr;
+use super::cc::Brutal;
 use super::crypto_keys::{initial_keys, server_params};
 use super::frame::{encode_frames, parse_frames, Frame};
 use super::packet::{
     open_datagram, peek_dcid, protect_long, protect_short, short_key_phase, Cid, Level, Opened,
 };
 use super::recovery::{
-    detect_lost, is_persistent_congestion, loss_delay, pto_duration, RttEstimate, Sent, Space,
+    detect_lost, loss_delay, pto_duration, RttEstimate, Sent, Space, MAX_ACK_DELAY,
 };
 use super::{Backlog, BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_UNI_CLIENT};
 
@@ -181,6 +182,26 @@ pub struct Conn {
     pub(crate) retry: Option<(Vec<u8>, Vec<u8>)>,
     win_sample_at: Instant,
     win_sample_bytes: u64,
+    /// Peer transport parameters 0x0a and 0x0b.
+    pub(crate) peer_ack_exp: u32,
+    pub(crate) peer_max_ack_delay: Duration,
+    /// Pool charge for STREAM and DATAGRAM bytes held in `sent` until they
+    /// are acknowledged or declared lost (M11).
+    tx_credit: Reservation,
+    /// Test hook: an upper bound on the congestion window.
+    pub(crate) cwnd_cap: Option<usize>,
+}
+
+/// Bytes of application payload a packet holds for retransmission.
+fn held_bytes(frames: &[Frame]) -> usize {
+    frames
+        .iter()
+        .map(|f| match f {
+            Frame::Stream { data, .. } => data.len(),
+            Frame::Datagram(d) => d.len(),
+            _ => 0,
+        })
+        .sum()
 }
 
 pub(crate) enum Hs {
@@ -274,6 +295,18 @@ impl Conn {
             retry: None,
             win_sample_at: Instant::now(),
             win_sample_bytes: 0,
+            peer_ack_exp: 3,
+            peer_max_ack_delay: MAX_ACK_DELAY,
+            tx_credit: pool.reservation(),
+            cwnd_cap: None,
+        }
+    }
+
+    pub(crate) fn cwnd(&self) -> usize {
+        let w = self.cc.cwnd().max(2 * super::cc::MSS);
+        match self.cwnd_cap {
+            Some(c) => w.min(c),
+            None => w,
         }
     }
 
@@ -352,13 +385,14 @@ impl Conn {
         }
     }
 
-    /// min(fair share of the down cap, client-declared rate). Declared 0 is BBR.
+    /// min(fair share of the down cap, client-declared rate) for Brutal, or
+    /// min(fair share, BBR pacing rate) when the client declared nothing.
     /// The result is at least two packets per second, so a zero share or a
     /// zero CC-RX cannot make `time_until_send` infinite.
     fn egress_rate(&self) -> u64 {
         let share = self.bw.down_share().max(2 * super::cc::MSS as u64);
         if self.declared == 0 {
-            share
+            share.min(self.cc.pacing_rate())
         } else {
             share.min(self.declared.max(1))
         }
@@ -377,7 +411,7 @@ impl Conn {
             return false;
         }
         let rate = self.egress_rate();
-        let cwnd = self.cc.cwnd.max(2 * super::cc::MSS);
+        let cwnd = self.cwnd();
         if self.declared > 0 {
             if self.brutal.is_none() {
                 self.brutal = Some(Brutal::new(rate));
@@ -408,17 +442,20 @@ impl Conn {
 
     fn arm_pacer(&mut self, now: Instant, nbytes: usize) {
         let rate = self.egress_rate();
-        if !self.egress_pacer.can_send(rate, nbytes, now) {
-            self.pace_wait = self
-                .egress_pacer
-                .time_until_send(rate, nbytes, now)
-                .map(|wait| wait.min(Duration::from_millis(5)));
-        } else {
-            // Share or the process bucket will allow the packet shortly.
-            // A long sleep here was computed from a denominator that may
-            // already be stale.
-            self.pace_wait = Some(Duration::from_millis(2));
+        if self.in_flight.saturating_add(nbytes) > self.cwnd() && self.declared == 0 {
+            // Window-limited: an ACK, not a timer, opens it.
+            self.pace_wait = None;
+            return;
         }
+        // Wait for whichever is later: our own pacer or the process-wide
+        // bucket's deficit. Capped at 5 ms so a changed share is noticed.
+        let own = self
+            .egress_pacer
+            .time_until_send(rate, nbytes, now)
+            .unwrap_or(Duration::ZERO);
+        let bucket = self.bw.down.time_until(nbytes, now);
+        let wait = own.max(bucket).clamp(Duration::from_millis(1), Duration::from_millis(5));
+        self.pace_wait = Some(wait);
     }
 
     fn sync_down_demand(&mut self) {
@@ -440,6 +477,16 @@ impl Conn {
     pub(crate) async fn input(
         &mut self,
         dgram: &[u8],
+        certs: &RwLock<Option<CertSnap>>,
+    ) -> Result<()> {
+        let from = self.peer;
+        self.input_from(dgram, from, certs).await
+    }
+
+    pub(crate) async fn input_from(
+        &mut self,
+        dgram: &[u8],
+        from: SocketAddr,
         certs: &RwLock<Option<CertSnap>>,
     ) -> Result<()> {
         // Ingress is limited by the receive window and by the Hysteria-CC-RX
@@ -483,9 +530,13 @@ impl Conn {
                 }
             },
         };
+        let now = Instant::now();
         for pkt in opened {
             if pkt.level == Level::Handshake {
                 self.validated = true;
+                // RFC 9001 4.9.1: the server stops sending Initial packets
+                // once it receives a Handshake packet.
+                self.discard_space(Level::Initial);
             }
             if self.peer_cid.is_empty() && !pkt.scid.is_empty() {
                 self.peer_cid = pkt.scid.clone();
@@ -508,8 +559,23 @@ impl Conn {
                     break;
                 }
             };
+            let eliciting = frames
+                .iter()
+                .any(|f| !matches!(f, Frame::Ack { .. } | Frame::Padding | Frame::Close { .. }));
+            let newest = {
+                let sp = &self.spaces[pkt.level as usize];
+                sp.recvd.is_empty() || pkt.pn > sp.largest_recv
+            };
             let space = &mut self.spaces[pkt.level as usize];
-            space.note_recv(pkt.pn);
+            if !space.note_recv(pkt.pn, eliciting, pkt.level != Level::App, now) {
+                // Duplicate (replayed or retransmitted by the network).
+                continue;
+            }
+            // RFC 9000 9.3: the peer moved (NAT rebinding or a new network).
+            // Follow the newest authenticated 1-RTT packet only.
+            if pkt.level == Level::App && newest && from != self.peer {
+                self.migrate(from);
+            }
             self.handle_frames(pkt.level, frames, certs).await?;
         }
         Ok(())
@@ -574,7 +640,7 @@ impl Conn {
                 Frame::Datagram(d) => {
                     let _ = self.app_ingress.try_send(Ingress::Datagram(d));
                 }
-                Frame::Ack { ranges } => self.on_ack(level, &ranges),
+                Frame::Ack { ranges, delay } => self.on_ack(level, &ranges, delay),
                 Frame::MaxData(v) => self.peer_max_data = self.peer_max_data.max(v),
                 Frame::MaxStreamData { id, max } => {
                     if id % 4 == 2 || (id % 4 == 1 && !self.streams.contains_key(&id)) {
@@ -768,6 +834,13 @@ impl Conn {
                 0x05 => self.peer_bidi_local = vint.unwrap_or(0),
                 0x06 => self.peer_bidi_remote = vint.unwrap_or(0),
                 0x07 => self.peer_uni = vint.unwrap_or(0),
+                // Values above 20 / 2^14 ms are a TRANSPORT_PARAMETER_ERROR;
+                // clamp instead of trusting them.
+                0x0a => self.peer_ack_exp = vint.unwrap_or(3).min(20) as u32,
+                0x0b => {
+                    self.peer_max_ack_delay =
+                        Duration::from_millis(vint.unwrap_or(25).min((1 << 14) - 1))
+                }
                 _ => {}
             }
             buf = &buf[start + len..];
@@ -792,6 +865,10 @@ impl Conn {
             // sending uses server_ap_keys.
             self.hs = Hs::Done;
             self.on_established();
+            // The server's handshake is confirmed here (RFC 9001 4.1.2):
+            // stop retransmitting Initial and Handshake data.
+            self.discard_space(Level::Initial);
+            self.discard_space(Level::Handshake);
         } else {
             self.fail(code::DECRYPT_ERROR);
         }
@@ -1233,69 +1310,258 @@ impl Conn {
         }
     }
 
-    pub(crate) fn on_ack(&mut self, level: Level, ranges: &[(u64, u64)]) {
+    /// Process one ACK frame. `ranges` are (low, high), highest first.
+    /// Sent packets and ranges are both ordered, so matching them is one
+    /// pass (two pointers) instead of every packet against every range.
+    pub(crate) fn on_ack(&mut self, level: Level, ranges: &[(u64, u64)], delay: u64) {
         let now = Instant::now();
-        let mut acked_bytes = 0usize;
-        let mut newest: Option<Sent> = None;
-        let mut largest = 0u64;
-        self.spaces[level as usize].sent.retain(|s| {
-            let acked = ranges.iter().any(|(lo, hi)| s.pn >= *lo && s.pn <= *hi);
-            if acked {
-                // Pure ACKs are not in flight. Subtracting them would drive the
-                // counter down for bytes that were never added.
-                if s.eliciting {
-                    acked_bytes += s.size;
-                }
-                if newest.as_ref().map(|n| s.pn > n.pn).unwrap_or(true) {
-                    newest = Some(s.clone());
-                }
-                if s.pn > largest {
-                    largest = s.pn;
-                }
-            }
-            !acked
-        });
-        self.in_flight = self.in_flight.saturating_sub(acked_bytes);
+        let Some(&(_, largest)) = ranges.first() else {
+            return;
+        };
+        // RFC 9000 13.1: acknowledging a packet we never sent.
+        if largest >= self.spaces[level as usize].next_pn {
+            self.fail(code::PROTOCOL);
+            return;
+        }
+        let mut asc: Vec<(u64, u64)> = ranges.to_vec();
+        asc.sort_unstable_by_key(|r| r.0);
+        let prior_in_flight = self.in_flight;
+        let mut acked: Vec<(u64, u64)> = Vec::new();
+        let mut released = 0usize;
+        let mut largest_newly: Option<(u64, Instant, bool)> = None;
+        let mut any_eliciting = false;
+        let mut k = 0usize;
         let space = &mut self.spaces[level as usize];
-        if acked_bytes > 0 && (largest > space.largest_acked || !space.has_ack) {
+        let mut keep = VecDeque::with_capacity(space.sent.len());
+        for s in space.sent.drain(..) {
+            while k < asc.len() && asc[k].1 < s.pn {
+                k += 1;
+            }
+            let hit = k < asc.len() && s.pn >= asc[k].0 && s.pn <= asc[k].1;
+            if !hit {
+                keep.push_back(s);
+                continue;
+            }
+            if s.eliciting {
+                self.in_flight = self.in_flight.saturating_sub(s.size);
+                acked.push((s.pn, s.size as u64));
+                any_eliciting = true;
+            }
+            released += held_bytes(&s.frames);
+            if s.pn == largest {
+                largest_newly = Some((s.pn, s.at, s.eliciting));
+            }
+        }
+        space.sent = keep;
+        self.tx_credit.release(released);
+        if largest_newly.is_none() && acked.is_empty() {
+            return;
+        }
+        if !space.has_ack || largest > space.largest_acked {
             space.largest_acked = largest;
             space.has_ack = true;
         }
-        if let Some(s) = newest {
-            let latest = now.saturating_duration_since(s.at);
-            // A multi-second sample is a stalled ack, not a path RTT. Keeping
-            // it would push the PTO out so far that lost data is never resent.
-            if !latest.is_zero() && latest < Duration::from_secs(2) {
-                self.rtt.update(latest);
+        // RFC 9002 5.1: sample RTT only when the largest acknowledged is
+        // newly acknowledged and something ack-eliciting was acked.
+        if let Some((_, at, _)) = largest_newly {
+            if any_eliciting {
+                let latest = now.saturating_duration_since(at);
+                let ack_delay = if level == Level::App {
+                    Duration::from_micros(delay.saturating_mul(1u64 << self.peer_ack_exp.min(20)))
+                } else {
+                    Duration::ZERO
+                };
+                let cap = matches!(self.hs, Hs::Done).then_some(self.peer_max_ack_delay);
+                if !latest.is_zero() {
+                    self.rtt.update(latest, ack_delay, cap);
+                }
             }
         }
+        // RFC 9002 6.2.1: an ACK resets the backoff (the server has no
+        // address-validation exception to apply here).
         self.pto_count = 0;
-        if acked_bytes > 0 && self.brutal.is_none() {
-            self.cc.on_ack(acked_bytes, now, self.rtt.latest);
+        let lost = self.declare_lost(level, now);
+        if level == Level::App {
+            let min_rtt = self.rtt.has_sample.then_some(self.rtt.min);
+            self.cc
+                .on_congestion_event(prior_in_flight, now, &acked, &lost, min_rtt);
         }
-        self.declare_lost(level, now);
     }
 
-    fn declare_lost(&mut self, level: Level, now: Instant) {
+    /// Declare packets lost by the packet or time threshold and requeue
+    /// their frames. Returns (pn, size) of lost ack-eliciting packets.
+    fn declare_lost(&mut self, level: Level, now: Instant) -> Vec<(u64, u64)> {
         let delay = loss_delay(&self.rtt);
-        let baseline = pto_duration(&self.rtt, 0, Duration::ZERO);
-        let lost = {
+        let (lost, loss_time) = {
             let space = &mut self.spaces[level as usize];
             if !space.has_ack {
-                return;
+                return Vec::new();
             }
             detect_lost(&mut space.sent, space.largest_acked, now, delay)
         };
-        let persistent = is_persistent_congestion(&lost, baseline);
+        self.spaces[level as usize].loss_time = loss_time;
+        let mut out = Vec::new();
         for pkt in lost {
             if pkt.eliciting {
                 self.in_flight = self.in_flight.saturating_sub(pkt.size);
+                out.push((pkt.pn, pkt.size as u64));
             }
+            self.tx_credit.release(held_bytes(&pkt.frames));
             self.requeue(level, pkt.frames);
         }
-        if persistent && self.brutal.is_none() {
-            self.cc.on_persistent_congestion();
+        out
+    }
+
+    /// Stop all loss recovery in a packet number space (keys discarded).
+    pub(crate) fn discard_space(&mut self, level: Level) {
+        let space = &mut self.spaces[level as usize];
+        let mut gone = 0usize;
+        for s in space.sent.drain(..) {
+            if s.eliciting {
+                gone += s.size;
+            }
         }
+        space.loss_time = None;
+        space.last_eliciting_at = None;
+        space.probe_ping = false;
+        space.crypto_off_sent = space.crypto_out.len();
+        self.in_flight = self.in_flight.saturating_sub(gone);
+        // RFC 9002 6.2.1: discarding keys resets the PTO backoff.
+        self.pto_count = 0;
+    }
+
+    /// Follow the peer to a new address. A new IP is a new path: the
+    /// congestion and RTT state of the old one do not apply (RFC 9000 9.4).
+    fn migrate(&mut self, to: SocketAddr) {
+        ::log::debug!("quic peer moved {} -> {to}", self.peer);
+        let new_ip = to.ip() != self.peer.ip();
+        self.peer = to;
+        if new_ip {
+            let now = Instant::now();
+            self.cc = Bbr::new(now);
+            self.rtt = RttEstimate::new();
+            self.egress_pacer = Pacer::new();
+            self.pto_count = 0;
+            // Probe the new path; its PATH_RESPONSE is not required, but it
+            // gives an RTT sample and keeps a NAT binding open.
+            let mut d = [0u8; 8];
+            d.copy_from_slice(&crate::util::random::<8>());
+            self.sendq.push_front(Frame::PathChallenge(d));
+        }
+    }
+
+    /// Earliest PTO deadline and its space (RFC 9002 A.8
+    /// GetPtoTimeAndSpace). The App space waits for the handshake.
+    fn pto_deadline(&self) -> Option<(Instant, Level)> {
+        let mut best: Option<(Instant, Level)> = None;
+        for level in [Level::Initial, Level::Handshake, Level::App] {
+            let space = &self.spaces[level as usize];
+            if level == Level::App && !matches!(self.hs, Hs::Done) {
+                continue;
+            }
+            if !space.has_eliciting_in_flight() {
+                continue;
+            }
+            let Some(at) = space.last_eliciting_at else {
+                continue;
+            };
+            let max_ack = if level == Level::App {
+                self.peer_max_ack_delay
+            } else {
+                Duration::ZERO
+            };
+            let t = at + pto_duration(&self.rtt, self.pto_count, max_ack);
+            if best.map(|b| t < b.0).unwrap_or(true) {
+                best = Some((t, level));
+            }
+        }
+        best
+    }
+
+    fn loss_deadline(&self) -> Option<(Instant, Level)> {
+        let mut best: Option<(Instant, Level)> = None;
+        for level in [Level::Initial, Level::Handshake, Level::App] {
+            if let Some(t) = self.spaces[level as usize].loss_time {
+                if best.map(|b| t < b.0).unwrap_or(true) {
+                    best = Some((t, level));
+                }
+            }
+        }
+        best
+    }
+
+    /// When the connection next needs to run without input: a loss timer,
+    /// a PTO, a delayed ACK, or the end of the closing period.
+    pub(crate) fn next_timeout(&self) -> Option<Instant> {
+        if self.close_code.is_some() {
+            return self.close_until;
+        }
+        let mut t = self
+            .loss_deadline()
+            .map(|l| l.0)
+            .or_else(|| self.pto_deadline().map(|p| p.0));
+        for s in &self.spaces {
+            if let Some(d) = s.ack_deadline {
+                t = Some(t.map_or(d, |x| x.min(d)));
+            }
+        }
+        t
+    }
+
+    /// RFC 9002 6.1.2 / 6.2: run an expired loss timer, else an expired PTO.
+    /// A PTO sends one or two probes carrying the oldest unacknowledged data
+    /// (quic-go QueueProbePacket); the packets stay counted as sent but not
+    /// as lost, so the congestion controller does not react.
+    fn on_timers(&mut self, now: Instant) {
+        for s in &mut self.spaces {
+            s.ack_timer(now);
+        }
+        if let Some((t, level)) = self.loss_deadline() {
+            if now >= t {
+                let prior = self.in_flight;
+                let lost = self.declare_lost(level, now);
+                if level == Level::App && !lost.is_empty() {
+                    let min_rtt = self.rtt.has_sample.then_some(self.rtt.min);
+                    self.cc.on_congestion_event(prior, now, &[], &lost, min_rtt);
+                }
+            }
+            return;
+        }
+        let Some((t, level)) = self.pto_deadline() else {
+            return;
+        };
+        if now < t {
+            return;
+        }
+        self.pto_count = self.pto_count.saturating_add(1);
+        let mut probes = 0;
+        let mut frames_out = Vec::new();
+        {
+            let space = &mut self.spaces[level as usize];
+            let mut keep = VecDeque::with_capacity(space.sent.len());
+            while let Some(pkt) = space.sent.pop_front() {
+                if probes < 2 && pkt.eliciting {
+                    probes += 1;
+                    frames_out.push(pkt);
+                } else {
+                    keep.push_back(pkt);
+                }
+            }
+            space.sent = keep;
+        }
+        for pkt in frames_out {
+            self.in_flight = self.in_flight.saturating_sub(pkt.size);
+            self.tx_credit.release(held_bytes(&pkt.frames));
+            self.requeue(level, pkt.frames);
+        }
+        if level == Level::App {
+            self.sendq.push_front(Frame::Ping);
+            self.pto_probe = true;
+        } else {
+            self.spaces[level as usize].probe_ping = true;
+        }
+        // The deadline restarts from the probe's send time.
+        self.spaces[level as usize].last_eliciting_at = Some(now);
     }
 
     fn requeue(&mut self, level: Level, frames: Vec<Frame>) {
@@ -1315,49 +1581,6 @@ impl Conn {
                 }
                 other => self.sendq.push_front(other),
             }
-        }
-    }
-
-    /// Tail-loss probe. RFC 9002 §6.2. Every ack-eliciting packet older than
-    /// the backed-off PTO is sent again, not only the single oldest one, so a
-    /// lost prefix cannot pin the rest of the queue.
-    fn maybe_pto(&mut self, now: Instant) {
-        let max_ack = if matches!(self.hs, Hs::Done) {
-            Duration::from_millis(25)
-        } else {
-            Duration::ZERO
-        };
-        let timeout =
-            pto_duration(&self.rtt, self.pto_count, max_ack).min(Duration::from_millis(500));
-        let mut fired = false;
-        for level in [Level::Initial, Level::Handshake, Level::App] {
-            let due: Vec<Sent> = {
-                let space = &mut self.spaces[level as usize];
-                let mut keep = VecDeque::new();
-                let mut due = Vec::new();
-                while let Some(pkt) = space.sent.pop_front() {
-                    if pkt.eliciting
-                        && now.saturating_duration_since(pkt.at) >= timeout
-                        && due.len() < 8
-                    {
-                        due.push(pkt);
-                    } else {
-                        keep.push_back(pkt);
-                    }
-                }
-                space.sent = keep;
-                due
-            };
-            for pkt in due {
-                self.in_flight = self.in_flight.saturating_sub(pkt.size);
-                self.requeue(level, pkt.frames);
-                fired = true;
-            }
-        }
-        if fired {
-            self.sendq.push_front(Frame::Ping);
-            self.pto_count = self.pto_count.saturating_add(1);
-            self.pto_probe = true;
         }
     }
 
@@ -1387,19 +1610,19 @@ impl Conn {
                 "sendq {} in_flight {} cwnd {} peer_sent {} pto {} share {} brutal {} bbr_bw {:.0} tokens {:.0} wait_ms {}",
                 self.sendq.len(),
                 self.in_flight,
-                self.cc.cwnd.max(2 * super::cc::MSS),
+                self.cwnd(),
                 self.peer_data_sent,
                 self.pto_count,
                 rate,
                 self.brutal.as_ref().map(|b| b.rate).unwrap_or(0.0),
-                self.cc.pace_bw(),
+                self.cc.bandwidth() as f64,
                 self.egress_pacer.budget(rate, now),
                 wait
             );
         }
         self.pace_wait = None;
         self.reap_streams();
-        self.maybe_pto(now);
+        self.on_timers(now);
         self.emit(Level::Initial, &mut pkts);
         self.emit(Level::Handshake, &mut pkts);
         if matches!(self.hs, Hs::Done) {
@@ -1496,10 +1719,19 @@ impl Conn {
         let scid = self.scid.as_slice().to_vec();
         let mut frames = Vec::new();
         if self.spaces[level as usize].ack_pending {
-            if let Some(ack) = self.spaces[level as usize].ack_frame() {
+            if let Some(ack) = self.spaces[level as usize].ack_frame(now) {
                 frames.push(ack);
-                self.spaces[level as usize].ack_pending = false;
+                self.spaces[level as usize].ack_sent();
             }
+        } else if level == Level::App && self.spaces[2].ack_deadline.is_some() && !self.sendq.is_empty() {
+            // Data is going out anyway: piggyback the delayed ACK.
+            if let Some(ack) = self.spaces[2].ack_frame(now) {
+                frames.push(ack);
+                self.spaces[2].ack_sent();
+            }
+        }
+        if level != Level::App && std::mem::take(&mut self.spaces[level as usize].probe_ping) {
+            frames.push(Frame::Ping);
         }
         // CRYPTO still queued.
         let space_off = self.spaces[level as usize].crypto_off_sent;
@@ -1523,25 +1755,45 @@ impl Conn {
             let mut deferred = Vec::new();
             let mut looked = 0;
             let mut budget = 1100usize;
+            // New connection-level bytes already in this packet.
+            let mut pkt_fresh = 0u64;
             while looked < 32 && budget > 32 {
                 let Some(f) = self.sendq.pop_front() else {
                     break;
                 };
                 looked += 1;
-                if !self.frame_within_window(&f) {
+                if !self.frame_within_window(&f, pkt_fresh) {
                     deferred.push(f);
                     continue;
                 }
+
                 let need = match &f {
                     Frame::Stream { data, .. } => data.len() + 16,
                     Frame::Datagram(d) => d.len() + 8,
                     _ => 8,
                 };
+                // A DATAGRAM cannot be split. One that can never fit the
+                // packet budget is dropped (M8) instead of sealing a packet
+                // larger than the 1350-byte max_udp_payload we advertise.
+                if matches!(f, Frame::Datagram(_)) && need > 1100 {
+                    ::log::debug!("quic drop oversize datagram ({need} bytes)");
+                    continue;
+                }
                 if need > budget && !frames.is_empty() {
                     deferred.push(f);
                     break;
                 }
+                // M11: bytes kept for retransmission are charged to the
+                // pool. Without budget, new data waits (ACKs and control
+                // frames still go) unless nothing is in flight: an empty
+                // pipe always makes progress, uncharged.
+                let hold = held_bytes(std::slice::from_ref(&f));
+                if hold > 0 && !self.tx_credit.grow(hold) && self.in_flight > 0 {
+                    deferred.push(f);
+                    break;
+                }
                 budget = budget.saturating_sub(need);
+                pkt_fresh += self.fresh_bytes(&f);
                 frames.push(f);
             }
             for f in deferred.into_iter().rev() {
@@ -1583,6 +1835,7 @@ impl Conn {
                     other => rest.push(other),
                 }
             }
+            self.tx_credit.release(held_bytes(&rest));
             for f in rest.into_iter().rev() {
                 self.sendq.push_front(f);
             }
@@ -1639,7 +1892,12 @@ impl Conn {
             // RFC 9002: only ack-eliciting packets are bytes in flight.
             // Counting pure ACKs fills cwnd with packets the peer will
             // never acknowledge, and PTO will not clear them.
+            if level == Level::App {
+                self.cc
+                    .on_sent(now, self.in_flight, pn, pkt.len(), eliciting);
+            }
             if eliciting {
+                self.spaces[level as usize].last_eliciting_at = Some(now);
                 self.in_flight += pkt.len();
                 if level == Level::App && !probe {
                     let rate = self.egress_rate();
@@ -1667,6 +1925,7 @@ impl Conn {
     }
 
     fn restore_unsent(&mut self, frames: Vec<Frame>) {
+        self.tx_credit.release(held_bytes(&frames));
         for f in frames.into_iter().rev() {
             match f {
                 Frame::Ack { .. } | Frame::Padding | Frame::Crypto { .. } => {}
@@ -1676,7 +1935,23 @@ impl Conn {
         }
     }
 
-    fn frame_within_window(&self, f: &Frame) -> bool {
+    /// Connection flow-control bytes this frame adds. The peer counts the
+    /// highest offset per stream, so a frame past a gap charges the gap too
+    /// (counting from `offset` let a later frame overtake a deferred one
+    /// and overrun MAX_DATA: hysteria's FLOW_CONTROL_ERROR).
+    fn fresh_bytes(&self, f: &Frame) -> u64 {
+        let Frame::Stream {
+            id, offset, data, ..
+        } = f
+        else {
+            return 0;
+        };
+        let new_end = offset.saturating_add(data.len() as u64);
+        let already = self.streams.get(id).map(|s| s.sent_hi).unwrap_or(0);
+        new_end.saturating_sub(already)
+    }
+
+    fn frame_within_window(&self, f: &Frame, pkt_fresh: u64) -> bool {
         let Frame::Stream {
             id, offset, data, ..
         } = f
@@ -1690,10 +1965,11 @@ impl Conn {
         if self.peer_max_data == 0 {
             return true;
         }
-        let new_end = offset.saturating_add(data.len() as u64);
-        let already = self.streams.get(id).map(|s| s.sent_hi).unwrap_or(0);
-        let fresh = new_end.saturating_sub(already.max(*offset));
-        self.peer_data_sent.saturating_add(fresh) <= self.peer_max_data
+        let fresh = self.fresh_bytes(f);
+        self.peer_data_sent
+            .saturating_add(pkt_fresh)
+            .saturating_add(fresh)
+            <= self.peer_max_data
     }
 
     fn note_stream_progress(&mut self, frames: &[Frame]) {
@@ -1764,14 +2040,14 @@ mod tests {
     fn ack_only_packets_do_not_fill_the_window() {
         let mut conn = app_conn();
         for i in 0..200 {
-            conn.spaces[2].note_recv(i);
+            conn.spaces[2].note_recv(i, true, false, Instant::now());
             let _ = conn.drain_output();
         }
         assert!(
-            conn.in_flight < conn.cc.cwnd / 2,
+            conn.in_flight < conn.cwnd() / 2,
             "pure ACKs filled the window: in_flight {} cwnd {}",
             conn.in_flight,
-            conn.cc.cwnd
+            conn.cwnd()
         );
         conn.enqueue_stream(0, b"response".to_vec(), false);
         let pkts = conn.drain_output();
@@ -1779,10 +2055,10 @@ mod tests {
             !pkts.is_empty(),
             "stream frame stayed queued, in_flight {} cwnd {}",
             conn.in_flight,
-            conn.cc.cwnd
+            conn.cwnd()
         );
         assert!(conn.in_flight > 0);
-        assert!(conn.in_flight <= conn.cc.cwnd);
+        assert!(conn.in_flight <= conn.cwnd());
     }
 
     #[test]
@@ -1797,10 +2073,10 @@ mod tests {
     #[test]
     fn acks_go_out_when_the_congestion_window_is_full() {
         let mut conn = app_conn();
-        conn.cc.cwnd = 100;
+        conn.cwnd_cap = Some(100);
         conn.in_flight = 10_000;
         conn.enqueue_stream(0, b"response-body-that-must-wait".to_vec(), false);
-        conn.spaces[2].note_recv(1);
+        conn.spaces[2].note_recv(1, true, true, Instant::now());
         let before = conn.in_flight;
         let pkts = conn.drain_output();
         assert!(
@@ -1838,7 +2114,7 @@ mod tests {
         // pacer last saw is one byte per second. Nothing is in flight.
         conn.egress_pacer.on_sent(1, 1_000_000, Instant::now());
         conn.in_flight = 0;
-        conn.cc.cwnd = 0;
+        conn.cwnd_cap = Some(0);
         conn.declared = 1;
         conn.brutal = Some(super::super::cc::Brutal::new(0));
         conn.enqueue_stream(4, b"tcp-response".to_vec(), false);
@@ -1892,7 +2168,7 @@ mod tests {
         // Window full, so the send queue stays above the old guard and
         // drain cannot empty it. The peer sends nothing.
         conn.in_flight = 80_000;
-        conn.cc.cwnd = 2400;
+        conn.cwnd_cap = Some(2400);
         for _ in 0..60 {
             conn.enqueue_stream(4, vec![7u8; 80], false);
         }
@@ -1983,7 +2259,7 @@ mod tests {
         conn.max_data_local = 1 << 20;
         conn.ingest_stream(4, 0, b"req".to_vec(), false);
         conn.in_flight = 1_000_000;
-        conn.cc.cwnd = 100;
+        conn.cwnd_cap = Some(100);
         conn.enqueue_stream(4, vec![1u8; 5000], false);
         conn.on_stop_sending(4);
         assert!(!conn
@@ -2166,5 +2442,84 @@ mod tests {
             .sendq
             .iter()
             .any(|f| matches!(f, Frame::PathResponse(d) if *d == [5; 8])));
+    }
+
+    #[test]
+    fn connection_flow_control_counts_the_highest_offset() {
+        let mut conn = app_conn();
+        conn.peer_max_data = 1500;
+        // Stream 0: 1000 bytes then 82. The first does not fit after
+        // stream 4 takes 1000; the small one behind it must not overtake it.
+        conn.enqueue_stream(4, vec![1u8; 1000], false);
+        conn.enqueue_stream(0, vec![2u8; 1000], false);
+        conn.enqueue_stream(0, vec![3u8; 82], false);
+        for _ in 0..4 {
+            let _ = conn.drain_output();
+        }
+        assert!(
+            conn.peer_data_sent <= conn.peer_max_data,
+            "sent {} past MAX_DATA {}",
+            conn.peer_data_sent,
+            conn.peer_max_data
+        );
+    }
+
+    #[test]
+    fn pto_requeues_the_oldest_and_backs_off_without_a_cap_at_500ms() {
+        let mut conn = app_conn();
+        conn.enqueue_stream(4, vec![1u8; 3000], false);
+        let pkts = conn.drain_output();
+        assert!(pkts.len() >= 3);
+        let deadline = conn.next_timeout().expect("PTO armed");
+        // Initial RTT 333 ms: PTO is about 1 s, not clamped to 500 ms.
+        assert!(deadline > Instant::now() + Duration::from_millis(600));
+        conn.on_timers(deadline);
+        assert_eq!(conn.pto_count, 1);
+        assert!(conn.pto_probe);
+        let n = conn
+            .sendq
+            .iter()
+            .filter(|f| matches!(f, Frame::Stream { .. }))
+            .count();
+        assert_eq!(n, 2, "a PTO resends the two oldest packets");
+        let d2 = conn.next_timeout().unwrap();
+        assert!(d2 >= deadline + Duration::from_millis(1500), "backoff doubles");
+    }
+
+    #[test]
+    fn ack_of_an_unsent_packet_closes_the_connection() {
+        let mut conn = app_conn();
+        conn.on_ack(super::Level::App, &[(5, 9)], 0);
+        assert_eq!(conn.close_code, Some(super::code::PROTOCOL));
+    }
+
+    #[test]
+    fn held_retransmission_bytes_are_charged_to_the_pool_and_released_on_ack() {
+        let mut conn = app_conn();
+        let base = conn.pool.used();
+        conn.enqueue_stream(4, vec![1u8; 2000], false);
+        let _ = conn.drain_output();
+        assert!(conn.pool.used() >= base + 2000, "held bytes are not charged");
+        let hi = conn.spaces[2].next_pn - 1;
+        conn.on_ack(super::Level::App, &[(0, hi)], 0);
+        assert_eq!(conn.pool.used(), base, "acked bytes were not released");
+    }
+
+    #[tokio::test]
+    async fn a_new_source_address_moves_the_peer_and_resets_the_path() {
+        let mut conn = app_conn();
+        let certs = no_certs();
+        let pkt = client_1rtt(&conn, 5, &[Frame::Ping]);
+        let to: std::net::SocketAddr = "10.0.0.9:4444".parse().unwrap();
+        conn.rtt.update(Duration::from_millis(5), Duration::ZERO, None);
+        conn.input_from(&pkt, to, &certs).await.unwrap();
+        assert_eq!(conn.peer, to);
+        assert!(!conn.rtt.has_sample, "RTT of the old path was kept");
+        assert!(conn.sendq.iter().any(|f| matches!(f, Frame::PathChallenge(_))));
+        // An older packet from yet another address does not move it back.
+        let old = client_1rtt(&conn, 2, &[Frame::Ping]);
+        let other: std::net::SocketAddr = "10.0.0.7:1".parse().unwrap();
+        conn.input_from(&old, other, &certs).await.unwrap();
+        assert_eq!(conn.peer, to);
     }
 }

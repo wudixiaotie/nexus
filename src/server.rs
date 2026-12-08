@@ -721,10 +721,11 @@ async fn relay(
                 }
             }
             loop {
-                pace(&mut up_pacer, &bw, false, cap).await;
                 let mut inbuf = [0u8; 8192];
                 let n = read.read_into(&mut inbuf[..cap]).await?;
                 touch.store(millis(), Ordering::Relaxed);
+                // Charged after the read, for the bytes actually read (M1).
+                pace(&mut up_pacer, &bw, false, n).await;
                 if read.is_direct() {
                     dw.write_all(&inbuf[..n]).await?;
                     continue;
@@ -744,10 +745,10 @@ async fn relay(
                 dw.write_all(&rest).await?;
             }
             loop {
-                pace(&mut up_pacer, &bw, false, cap).await;
                 let mut inbuf = [0u8; 8192];
                 let n = read.read_into(&mut inbuf[..cap]).await?;
                 touch.store(millis(), Ordering::Relaxed);
+                pace(&mut up_pacer, &bw, false, n).await;
                 dw.write_all(&inbuf[..n]).await?;
             }
         }
@@ -1040,7 +1041,11 @@ impl Hy2Udp {
             })
         };
         if let Some(sock) = sock {
-            let _ = sock.send(&payload).await;
+            // H15: UDP upload is charged to the global up cap. Over the cap
+            // the datagram is dropped, as a congested link would.
+            if self.shared.bw.up.try_take(payload.len()) {
+                let _ = sock.send(&payload).await;
+            }
         }
     }
 
@@ -1083,7 +1088,10 @@ impl Hy2Udp {
             let seen = Arc::clone(&last);
             let owner = Arc::downgrade(self);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 1500];
+                // hysteria's udpBufferSize. Replies above one datagram are
+                // fragmented (M8) instead of producing an oversize packet.
+                let mut buf = vec![0u8; 4096];
+                let mut packet_id: u16 = 0;
                 loop {
                     let n = match tokio::time::timeout(HY2_UDP_IDLE, reader.recv(&mut buf)).await {
                         Ok(Ok(n)) => n,
@@ -1097,19 +1105,16 @@ impl Hy2Udp {
                         }
                     };
                     seen.store(millis(), Ordering::Relaxed);
-                    let msg = crate::hy2::UdpMessage {
-                        session,
-                        packet_id: 0,
-                        frag_id: 0,
-                        frag_count: 1,
-                        addr: addr_owned.clone(),
-                        data: buf[..n].to_vec(),
-                    };
-                    if egress
-                        .send(Egress::Datagram(crate::hy2::encode_udp(&msg)))
-                        .await
-                        .is_err()
-                    {
+                    packet_id = packet_id.wrapping_add(1).max(1);
+                    let parts = crate::hy2::fragment_udp(session, packet_id, &addr_owned, &buf[..n]);
+                    let mut gone = false;
+                    for part in parts {
+                        if egress.send(Egress::Datagram(part)).await.is_err() {
+                            gone = true;
+                            break;
+                        }
+                    }
+                    if gone {
                         // The QUIC connection is gone.
                         break;
                     }
@@ -1242,6 +1247,7 @@ async fn hy2_bidi(
                     buf,
                     egress.clone(),
                     Arc::clone(&shared.quic_pool),
+                    Arc::clone(&shared.bw),
                 )
                 .await;
                 if res.is_err() {
@@ -1310,7 +1316,7 @@ async fn hy2_bidi(
                     .iter()
                     .map(|b| (b'a' + (b % 26)) as char)
                     .collect();
-                let cc_rx = shared.bw.up_share().to_string();
+                let cc_rx = shared.bw.up_share_for_new().to_string();
                 let hdr = crate::h3::headers_frame(&[
                     (b":status", b"233"),
                     (b"hysteria-udp", b"true"),
@@ -1329,7 +1335,7 @@ async fn hy2_bidi(
             Err(_) => {
                 if authed.load(Ordering::Acquire) {
                     let id = stream.id;
-                    let cc_rx = shared.bw.up_share().to_string();
+                    let cc_rx = shared.bw.up_share_for_new().to_string();
                     let hdr = crate::h3::headers_frame(&[
                         (b":status", b"233"),
                         (b"hysteria-udp", b"true"),
@@ -1387,6 +1393,7 @@ async fn relay_quic(
     first: Vec<u8>,
     egress: tokio::sync::mpsc::Sender<Egress>,
     pool: Arc<Pool>,
+    bw: Arc<Bandwidth>,
 ) -> Result<()> {
     let (mut dr, mut dw) = dest.into_split();
     if first.len() > already {
@@ -1397,9 +1404,14 @@ async fn relay_quic(
     let last = std::sync::atomic::AtomicU64::new(millis());
     let up = async {
         let mut nup = 0usize;
+        let mut up_pacer = Pacer::new();
         while let Some(chunk) = stream.recv.recv().await {
             last.store(millis(), Ordering::Relaxed);
             if !chunk.data.is_empty() {
+                // H15: Hy2 upload counts against the global up cap. Holding
+                // the chunk here holds QUIC flow-control credit, which is
+                // what slows the client down.
+                pace(&mut up_pacer, &bw, false, chunk.data.len()).await;
                 dw.write_all(&chunk.data).await?;
                 nup += chunk.data.len();
             }
@@ -1536,6 +1548,7 @@ mod tests {
             Vec::new(),
             etx,
             pool,
+            Bandwidth::new(1 << 30, 1 << 30),
         )
         .await
         .unwrap();
