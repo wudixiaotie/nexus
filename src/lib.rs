@@ -12,6 +12,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[macro_use]
 pub mod error;
 pub mod acme;
+pub mod bw;
 pub mod cli;
 pub mod config;
 pub mod crypto;
@@ -22,6 +23,7 @@ pub mod h3;
 pub mod hpack;
 pub mod http;
 pub mod hy2;
+pub mod limit;
 pub mod log;
 pub mod pool;
 pub mod quic;

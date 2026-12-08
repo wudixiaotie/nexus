@@ -6,18 +6,22 @@ One statically linked binary. It serves VLESS + XTLS-Vision + Reality on TCP 443
 
 There is no text config and no SQLite database. All state lives in one custom binary file, `/var/lib/nexus/nexus.db` (override with `--db`). Mode is `0600`. It is not meant to be edited by hand.
 
-The file starts with the magic `NXDB`, a 16-bit format version (`1`), the body length, and the first 16 bytes of `SHA-256` over the body. The body holds the domain, the Reality private key and 8-byte `short_id`, users (UUID plus Hysteria2 password), the ACME account key, and the current certificate chain and key. Writes go to a temporary file in the same directory, `fsync`, rename, then `fsync` the directory.
+The file starts with the magic `NXDB`, a 16-bit format version (`1`), the body length, and the first 16 bytes of `SHA-256` over the body. The body holds the domain, the Reality private key and 8-byte `short_id`, users (UUID plus Hysteria2 password), the ACME account key, the current certificate chain and key, the VPS bandwidth, and any memory overrides. Writes go to a temporary file in the same directory, `fsync`, rename, then `fsync` the directory.
 
-`nexus config` is the only way to change the domain, the Reality key, and users. The running daemon reads the file at startup and writes it only when the ACME account key or the certificate changes.
+`nexus config` is the only way to change the domain, the Reality key, users, and bandwidth. The running daemon reads the file at startup and writes it only when the ACME account key or the certificate changes. It refuses to start until bandwidth is set.
 
 ```bash
 nexus --db /var/lib/nexus/nexus.db config set domain example.com
+nexus config set bandwidth 100mbit 100mbit   # up, then down; total for every connection
 nexus config gen reality          # prints the client public key and short id
 nexus config gen user alice       # UUID for VLESS, password for Hysteria2
 nexus config rm user alice
+nexus config set limit rtt 250ms  # optional override; see below
 nexus config check
-nexus config show                 # redacts private keys; prints client links
+nexus config show                 # redacts private keys; prints the derived plan
 ```
+
+`UP` is the cap on bytes from clients into nexus. `DOWN` is the cap on bytes from nexus out to clients. A bare integer is bytes per second. `kbit`, `mbit`, and `gbit` (and the `kbps` / `mbps` / `gbps` spellings) are decimal bits per second. The cap is the server's total, split evenly across active VLESS and Hysteria2 connections. Brutal uses `min(that share, the client's Hysteria-CC-RX)`. With no declared rate the sender is BBR, still bounded by the share. The Hysteria auth response reports the server's ingress share as `Hysteria-CC-RX`.
 
 Global flags: `--db`, `--log` (default `/var/log/nexus.log`), `--listen` (default `0.0.0.0:443`), `--acme-directory`, and the test-only `--allow-loopback`. `--allow-loopback` is not stored in the database.
 
@@ -33,17 +37,28 @@ Reality rejects a ClientHello whose timestamp is more than 60 seconds from the s
 
 ## Memory
 
-The 200 MiB ceiling is split like this:
+At startup nexus reads available memory and the configured bandwidth once and logs a single `memory ...` line. Available memory is the cgroup limit when one is set (`memory.max` on cgroup v2, else `memory.limit_in_bytes` on v1), otherwise `MemAvailable` from `/proc/meminfo`. An unset cgroup and the v1 "no limit" sentinel are ignored.
 
-| Piece | Budget |
+The budget is `min(fraction of available memory, ceiling) - baseline`. The fraction defaults to 30%. The ceiling defaults to 200 MiB, so a 700 MiB host and a larger host land on the same budget. The baseline is the process RSS at startup plus 8 MiB for the DNS cache and per-connection objects that are not in the pools.
+
+Buffer need is `max(up, down) x RTT x headroom`. RTT defaults to 250 ms. Headroom defaults to 2, for retransmission and reordering. The need is split 3:1 between QUIC and VLESS. Each pool is `min(its share of the need, the budget)` and at least 1 MiB (VLESS) or 2 MiB (QUIC) when the budget allows. From those sizes nexus derives the QUIC connection and stream windows, the VLESS and Hysteria2 session caps, and the per-connection read cap.
+
+The two pools do not borrow from each other. Every VLESS relay buffer (TLS raw and hold, the seal buffer, the copy loops, and Vision scratch and output) is a block from the VLESS pool. When the pool is spent the relay stops reading that side until a block is returned. QUIC receive windows are reservations against the QUIC pool: a `MAX_DATA` value is advertised only after `reserve` succeeds, and it is never lowered for an existing connection because QUIC flow control only moves forward. Under pressure, new connections are offered a smaller initial window and existing ones are not raised above the window they already have. 64 KiB of the QUIC pool is left for packet scratch.
+
+Any of these knobs can be overridden with `nexus config set limit KEY VALUE`:
+
+| KEY | Meaning |
 |---|---|
-| Process, tokio, mimalloc arenas, certificates | about 40 MiB, not a hard pool |
-| VLESS block pool | 16 MiB |
-| QUIC block pool, including reserved receive windows | 48 MiB |
-| Headroom under 200 MiB | the rest |
+| `fraction` | Percent of available memory, or a fraction `0.30` |
+| `ceiling` | Hard budget cap (`200mib`) |
+| `rtt` | Assumed RTT (`250ms`) |
+| `headroom` | Multiplier (`2`) |
+| `vless-pool`, `quic-pool` | Pool sizes |
+| `sessions` | Total sessions, split 4:1 VLESS:Hysteria2 |
+| `quic-window`, `stream-window` | Flow-control windows |
+| `per-conn` | Bytes one relay reads at a time |
 
-The two pools do not borrow from each other, so a full set of Hysteria2 sessions cannot take the buffers VLESS needs. QUIC's receive window starts at most at 1 MiB per connection and only after `reserve` succeeds against the QUIC pool (64 KiB of that pool is left for packet scratch). QUIC flow-control offsets only increase, so under pressure new connections are offered a smaller window and existing ones are not raised with `MAX_DATA`. Bytes a client was permitted to send are covered by that reservation and are not dropped to save memory.
-
+`nexus config show` prints the inputs and the derived values.
 QUIC `max_idle_timeout` is 30 seconds, the same default Hysteria uses; clients keepalive. A proxied TCP or UDP tunnel still closes after 300 seconds with no payload in either direction.
 
 Client-initiated QUIC unidirectional streams are limited to three: the HTTP/3 control stream and the two QPACK streams. Any other unidirectional stream type is ignored.
@@ -84,10 +99,10 @@ Confirm the binary is static with `file` and `ldd`. An OpenRC example is `deploy
 | `subtle` | Constant-time compares for Finished and Reality auth. |
 | `rustls` + `webpki-roots` (ring, not aws-lc-rs) | Outbound ACME HTTPS only. The server handshake is in-tree, so the musl build does not need cmake. |
 | `log` | The trait the rotating logger implements. |
-| `mimalloc` (`default-features = false`) | Connection objects and header maps are not in the block pools. The VLESS and QUIC pools cap traffic buffers at 16 MiB and 48 MiB; mimalloc returns the rest to the OS when the purge env vars are set. |
+| `mimalloc` (`default-features = false`) | Connection objects and header maps are not in the block pools. The VLESS and QUIC pools cap traffic buffers at the sizes derived at startup; mimalloc returns the rest to the OS when the purge env vars are set. |
 
 ## Layout
 
-`config` (binary database and `nexus config`), `cli`, `log`, `pool` (separate 16 MiB VLESS and 48 MiB QUIC budgets), `timer`, `dns`, `guard`, `crypto`, `tls` (handshake, records, DER), `reality`, `vless`, `vision`, `quic`, `h3`, `hy2`, `http`, `acme`, `server`.
+`config` (binary database and `nexus config`), `cli`, `log`, `limit` (startup memory plan), `bw` (token bucket and fair share), `pool` (separate VLESS and QUIC budgets), `timer`, `dns`, `guard`, `crypto`, `tls` (handshake, records, DER), `reality`, `vless`, `vision`, `quic`, `h3`, `hy2`, `http`, `acme`, `server`.
 
 Handshake slots are 32, VLESS sessions 128, Hysteria2 sessions 32. Reality's encrypted handshake records are padded out to the same lengths as the fallback flight for the current certificate. Before a certificate exists, that target is 3072 bytes of handshake messages.

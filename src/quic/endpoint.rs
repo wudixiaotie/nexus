@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, RwLock};
 
+use crate::bw::Bandwidth;
 use crate::pool::Pool;
 use crate::util;
 use crate::Result;
@@ -22,6 +23,7 @@ pub async fn endpoint(
     sock: Arc<UdpSocket>,
     certs: Arc<RwLock<Option<CertSnap>>>,
     quic_pool: Arc<Pool>,
+    bw: Arc<Bandwidth>,
     session_tx: mpsc::Sender<QuicSession>,
 ) -> Result<()> {
     let mut routes: HashMap<Cid, mpsc::Sender<Vec<u8>>> = HashMap::new();
@@ -66,9 +68,10 @@ pub async fn endpoint(
                 let _ = tx.try_send(pkt);
                 let certs_c = Arc::clone(&certs);
                 let pool_c = Arc::clone(&quic_pool);
+                let bw_c = Arc::clone(&bw);
                 let out = out_tx.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = drive_conn(peer, scid, rx, ingress_tx, egress_rx, certs_c, pool_c, out).await {
+                    if let Err(e) = drive_conn(peer, scid, rx, ingress_tx, egress_rx, certs_c, pool_c, bw_c, out).await {
                         ::log::info!("quic conn: {e}");
                     }
                 });
@@ -90,10 +93,11 @@ pub(crate) async fn drive_conn(
     mut egress: mpsc::Receiver<Egress>,
     certs: Arc<RwLock<Option<CertSnap>>>,
     pool: Arc<Pool>,
+    bw: Arc<Bandwidth>,
     out: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> Result<()> {
     // The original DCID is learned from the first packet inside `input`.
-    let mut conn = Conn::new(peer, scid, Vec::new(), ingress, pool);
+    let mut conn = Conn::new(peer, scid, Vec::new(), ingress, pool, bw);
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     loop {
         tokio::select! {

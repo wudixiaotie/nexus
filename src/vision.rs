@@ -12,6 +12,7 @@
 //! Command 0 continues, 1 ends padding but stays inside TLS, 2 ends padding
 //! and switches the record layer to direct copy.
 
+use crate::pool::Block;
 use crate::util;
 use crate::Result;
 
@@ -35,7 +36,10 @@ enum Phase {
 pub struct Unpad {
     uuid: [u8; 16],
     phase: Phase,
-    scratch: Vec<u8>,
+    /// Heap scratch for tests. The relay passes a pool block instead.
+    heap: Vec<u8>,
+    block: Option<Block>,
+    len: usize,
     pos: usize,
     command: u8,
     content_need: usize,
@@ -45,10 +49,22 @@ pub struct Unpad {
 
 impl Unpad {
     pub fn new(uuid: [u8; 16]) -> Self {
+        Self::make(uuid, None)
+    }
+
+    /// Scratch lives in `block`. Extending past the block is an error, so the
+    /// caller stops reading instead of allocating.
+    pub fn with_block(uuid: [u8; 16], block: Block) -> Self {
+        Self::make(uuid, Some(block))
+    }
+
+    fn make(uuid: [u8; 16], block: Option<Block>) -> Self {
         Unpad {
             uuid,
             phase: Phase::Start,
-            scratch: Vec::new(),
+            heap: Vec::new(),
+            block,
+            len: 0,
             pos: 0,
             command: 0,
             content_need: 0,
@@ -58,37 +74,106 @@ impl Unpad {
     }
 
     fn avail(&self) -> usize {
-        self.scratch.len().saturating_sub(self.pos)
+        self.len.saturating_sub(self.pos)
+    }
+
+    fn copy_from(&self, start: usize, dst: &mut [u8]) {
+        let n = dst.len();
+        if let Some(b) = &self.block {
+            dst.copy_from_slice(&b.buf()[start..start + n]);
+        } else {
+            dst.copy_from_slice(&self.heap[start..start + n]);
+        }
+    }
+
+    fn extend_in(&mut self, input: &[u8]) -> Result<()> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        let need = self.len + input.len();
+        if let Some(b) = &mut self.block {
+            if need > b.capacity() {
+                return Err(err!("vision buffer"));
+            }
+            b.buf_mut()[self.len..need].copy_from_slice(input);
+            self.len = need;
+            return Ok(());
+        }
+        if need > 1024 * 1024 {
+            return Err(err!("vision buffer"));
+        }
+        self.heap.extend_from_slice(input);
+        self.len = self.heap.len();
+        Ok(())
     }
 
     fn compact(&mut self) {
-        if self.pos > 0 {
-            self.scratch.drain(..self.pos);
-            self.pos = 0;
+        if self.pos == 0 {
+            return;
         }
+        let pos = self.pos;
+        let len = self.len;
+        if let Some(b) = &mut self.block {
+            b.buf_mut().copy_within(pos..len, 0);
+        } else {
+            self.heap.drain(..pos);
+        }
+        self.len = len - pos;
+        self.pos = 0;
     }
 
-    /// Append `input` and return the unpadded content. Sets `direct` when the
-    /// peer sends CommandPaddingDirect. Bytes after that command are content.
-    pub fn push(&mut self, input: &[u8]) -> Result<Vec<u8>> {
-        if self.phase == Phase::Raw {
-            return Ok(input.to_vec());
+    fn clear_scratch(&mut self) {
+        self.heap.clear();
+        self.len = 0;
+        self.pos = 0;
+    }
+
+    fn emit(&self, start: usize, n: usize, out: &mut [u8], at: &mut usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
         }
-        self.scratch.extend_from_slice(input);
-        let mut out = Vec::new();
+        if *at + n > out.len() {
+            return Err(err!("vision buffer"));
+        }
+        self.copy_from(start, &mut out[*at..*at + n]);
+        *at += n;
+        Ok(())
+    }
+
+    /// Append `input` and return the unpadded content.
+    pub fn push(&mut self, input: &[u8]) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; input.len() + self.len + 32];
+        let n = self.push_into(input, &mut out)?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// Same as [`Unpad::push`], writing into `out` from the pool.
+    pub fn push_into(&mut self, input: &[u8], out: &mut [u8]) -> Result<usize> {
+        if self.phase == Phase::Raw {
+            if input.len() > out.len() {
+                return Err(err!("vision buffer"));
+            }
+            out[..input.len()].copy_from_slice(input);
+            return Ok(input.len());
+        }
+        self.extend_in(input)?;
+        let mut at = 0usize;
         if self.phase == Phase::Start {
             if self.avail() < 21 {
-                return Ok(out);
+                return Ok(0);
             }
-            if self.scratch[self.pos..self.pos + 16] == self.uuid {
+            let mut id = [0u8; 16];
+            self.copy_from(self.pos, &mut id);
+            if id == self.uuid {
                 self.pos += 16;
                 self.phase = Phase::Header;
             } else {
-                let all = self.scratch[self.pos..].to_vec();
-                self.scratch.clear();
-                self.pos = 0;
+                let n = self.len - self.pos;
+                self.emit(self.pos, n, out, &mut at)?;
+                self.clear_scratch();
                 self.phase = Phase::Raw;
-                return Ok(all);
+                return Ok(at);
             }
         }
         loop {
@@ -97,7 +182,8 @@ impl Unpad {
                     if self.avail() < 5 {
                         break;
                     }
-                    let h = &self.scratch[self.pos..self.pos + 5];
+                    let mut h = [0u8; 5];
+                    self.copy_from(self.pos, &mut h);
                     self.command = h[0];
                     if self.command > CMD_DIRECT {
                         return Err(err!("vision command"));
@@ -109,7 +195,7 @@ impl Unpad {
                 }
                 Phase::Content => {
                     let n = self.content_need.min(self.avail());
-                    out.extend_from_slice(&self.scratch[self.pos..self.pos + n]);
+                    self.emit(self.pos, n, out, &mut at)?;
                     self.pos += n;
                     self.content_need -= n;
                     if self.content_need == 0 {
@@ -128,16 +214,16 @@ impl Unpad {
                     match self.command {
                         CMD_CONTINUE => self.phase = Phase::Header,
                         CMD_END => {
-                            out.extend_from_slice(&self.scratch[self.pos..]);
-                            self.scratch.clear();
-                            self.pos = 0;
+                            let n = self.len - self.pos;
+                            self.emit(self.pos, n, out, &mut at)?;
+                            self.clear_scratch();
                             self.phase = Phase::Raw;
                             break;
                         }
                         CMD_DIRECT => {
-                            out.extend_from_slice(&self.scratch[self.pos..]);
-                            self.scratch.clear();
-                            self.pos = 0;
+                            let n = self.len - self.pos;
+                            self.emit(self.pos, n, out, &mut at)?;
+                            self.clear_scratch();
                             self.phase = Phase::Raw;
                             self.direct = true;
                             break;
@@ -149,7 +235,7 @@ impl Unpad {
             }
         }
         self.compact();
-        Ok(out)
+        Ok(at)
     }
 }
 
@@ -231,11 +317,25 @@ impl Pad {
     /// Wrap one chunk. `complete_tls_app` is true when `content` is one or
     /// more whole TLS application-data records (the direct-copy trigger).
     pub fn wrap(&mut self, content: &[u8], complete_tls_app: bool) -> Result<Vec<u8>> {
-        if self.direct {
-            return Ok(content.to_vec());
-        }
-        if !self.padding {
-            return Ok(content.to_vec());
+        let mut out = vec![0u8; 21 + content.len() + 2048];
+        let n = self.wrap_into(content, complete_tls_app, &mut out)?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// Same as [`Pad::wrap`], writing into a caller buffer.
+    pub fn wrap_into(
+        &mut self,
+        content: &[u8],
+        complete_tls_app: bool,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        if self.direct || !self.padding {
+            if content.len() > out.len() {
+                return Err(err!("vision buffer"));
+            }
+            out[..content.len()].copy_from_slice(content);
+            return Ok(content.len());
         }
         self.observe(content);
         let mut command = CMD_CONTINUE;
@@ -255,10 +355,25 @@ impl Pad {
             command = CMD_END;
             self.padding = false;
         }
-        Ok(self.frame(command, content, long))
+        self.frame_into(command, content, long, out)
     }
 
     fn frame(&mut self, command: u8, content: &[u8], long_padding: bool) -> Vec<u8> {
+        let mut out = vec![0u8; 21 + content.len() + 2048];
+        let n = self
+            .frame_into(command, content, long_padding, &mut out)
+            .expect("frame");
+        out.truncate(n);
+        out
+    }
+
+    fn frame_into(
+        &mut self,
+        command: u8,
+        content: &[u8],
+        long_padding: bool,
+        out: &mut [u8],
+    ) -> Result<usize> {
         let content_len = content.len() as u32;
         let mut padding_len: u32 = if (content_len as usize) < 900 && long_padding {
             let r = (util::random::<1>()[0] as u32) % 500;
@@ -271,30 +386,28 @@ impl Pad {
         if padding_len > cap {
             padding_len = cap;
         }
-        let mut out = Vec::with_capacity(21 + content.len() + padding_len as usize);
-        if let Some(uuid) = self.uuid.take() {
-            out.extend_from_slice(&uuid);
+        let uuid_len = if self.uuid.is_some() { 16 } else { 0 };
+        let total = uuid_len + 5 + content.len() + padding_len as usize;
+        if out.len() < total {
+            return Err(err!("vision buffer"));
         }
-        out.push(command);
-        out.extend_from_slice(&(content_len as u16).to_be_bytes());
-        out.extend_from_slice(&(padding_len as u16).to_be_bytes());
-        out.extend_from_slice(content);
-        let pad = vec![0u8; padding_len as usize];
-        // Padding bytes are unspecified. Fill from the system RNG in chunks.
         let mut i = 0;
-        while i < pad.len() {
-            let b = util::random::<32>();
-            let n = (pad.len() - i).min(32);
-            // overwrite via a second buffer
-            let _ = b;
-            i += n;
+        if let Some(uuid) = self.uuid.take() {
+            out[..16].copy_from_slice(&uuid);
+            i = 16;
         }
-        let mut rnd = vec![0u8; padding_len as usize];
-        if !rnd.is_empty() {
-            getrandom::getrandom(&mut rnd).ok();
+        out[i] = command;
+        out[i + 1..i + 3].copy_from_slice(&(content_len as u16).to_be_bytes());
+        out[i + 3..i + 5].copy_from_slice(&(padding_len as u16).to_be_bytes());
+        i += 5;
+        out[i..i + content.len()].copy_from_slice(content);
+        i += content.len();
+        if padding_len > 0 {
+            let end = i + padding_len as usize;
+            getrandom::getrandom(&mut out[i..end]).ok();
+            i = end;
         }
-        out.extend_from_slice(&rnd);
-        out
+        Ok(i)
     }
 }
 

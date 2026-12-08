@@ -31,6 +31,33 @@ pub fn seal_record(
     seal_record_padded(keys, seq, content_type, plain, 0, out)
 }
 
+/// Seal one record into `out`. Returns the number of bytes written.
+pub fn seal_record_into(
+    keys: &TrafficKeys,
+    seq: u64,
+    content_type: u8,
+    plain: &[u8],
+    out: &mut [u8],
+) -> Result<usize> {
+    if plain.len() > 16384 {
+        return Err(err!("record plaintext too large"));
+    }
+    let body = plain.len() + 1;
+    let total = 5 + body + 16;
+    if out.len() < total {
+        return Err(err!("seal buffer"));
+    }
+    out[5..5 + plain.len()].copy_from_slice(plain);
+    out[5 + plain.len()] = content_type;
+    let ct_len = (body + 16) as u16;
+    let header = [0x17, 0x03, 0x03, (ct_len >> 8) as u8, ct_len as u8];
+    let nonce = crypto::traffic_nonce(&keys.iv, seq);
+    let tag = crypto::aes128_seal_detached(&keys.key, &nonce, &header, &mut out[5..5 + body])?;
+    out[..5].copy_from_slice(&header);
+    out[5 + body..total].copy_from_slice(&tag);
+    Ok(total)
+}
+
 pub fn seal_record_padded(
     keys: &TrafficKeys,
     seq: u64,
@@ -144,13 +171,22 @@ pub struct TlsRead {
     keys: TrafficKeys,
     seq: u64,
     direct: bool,
-    /// Decrypted bytes waiting for the caller.
-    plain: Vec<u8>,
-    plain_pos: usize,
-    /// Socket bytes not yet consumed as a record.
-    raw: Vec<u8>,
+    /// Handshake splitter remainder. Not used on the bulk relay path.
+    pending: Vec<u8>,
+    /// Ciphertext assembled from the socket. One 16 KiB block.
+    raw_block: Option<Block>,
+    raw_len: usize,
+    /// Bytes of a record that do not fit in `raw_block` (a max TLS record is
+    /// 261 bytes over 16 KiB).
+    spill: [u8; 512],
+    spill_len: usize,
+    /// Leftover plaintext when the caller buffer is shorter than the record.
+    hold: Option<Block>,
+    hold_len: usize,
+    hold_pos: usize,
+    /// ClientHello tail, copied into the raw block on first use.
+    prefix: Vec<u8>,
     pool: std::sync::Arc<Pool>,
-    _block: Option<Block>,
 }
 
 pub struct TlsWrite {
@@ -158,6 +194,8 @@ pub struct TlsWrite {
     keys: TrafficKeys,
     seq: u64,
     direct: bool,
+    pool: std::sync::Arc<Pool>,
+    seal: Option<Block>,
 }
 
 impl TlsRead {
@@ -172,11 +210,16 @@ impl TlsRead {
             keys,
             seq: 0,
             direct: false,
-            plain: Vec::new(),
-            plain_pos: 0,
-            raw: prefix,
+            pending: Vec::new(),
+            raw_block: None,
+            raw_len: 0,
+            spill: [0u8; 512],
+            spill_len: 0,
+            hold: None,
+            hold_len: 0,
+            hold_pos: 0,
+            prefix,
             pool,
-            _block: None,
         }
     }
 
@@ -194,90 +237,259 @@ impl TlsRead {
     }
 
     /// Read one decrypted application-data buffer, or raw bytes in direct mode.
+    /// Handshake callers copy the result out; the relay uses [`TlsRead::read_into`].
     pub async fn read_some(&mut self) -> Result<Vec<u8>> {
-        if self.plain_pos < self.plain.len() {
-            let out = self.plain[self.plain_pos..].to_vec();
-            self.plain.clear();
-            self.plain_pos = 0;
-            return Ok(out);
+        if !self.pending.is_empty() {
+            return Ok(std::mem::take(&mut self.pending));
         }
+        let mut block = self.pool.alloc_wait(Class::B16).await;
+        let n = self.read_into(block.buf_mut()).await?;
+        Ok(block.buf_mut()[..n].to_vec())
+    }
+
+    /// Copy the next plaintext (or direct-mode bytes) into `dst`. The only
+    /// buffers are pool blocks. A short `dst` leaves the rest in `hold`.
+    pub async fn read_into(&mut self, dst: &mut [u8]) -> Result<usize> {
+        if dst.is_empty() {
+            return Err(err!("empty buffer"));
+        }
+        if !self.pending.is_empty() {
+            let n = self.pending.len().min(dst.len());
+            dst[..n].copy_from_slice(&self.pending[..n]);
+            self.pending.drain(..n);
+            return Ok(n);
+        }
+        if self.hold_pos < self.hold_len {
+            let n = (self.hold_len - self.hold_pos).min(dst.len());
+            let start = self.hold_pos;
+            dst[..n].copy_from_slice(&self.hold.as_ref().unwrap().buf()[start..start + n]);
+            self.hold_pos += n;
+            if self.hold_pos == self.hold_len {
+                self.hold_pos = 0;
+                self.hold_len = 0;
+            }
+            return Ok(n);
+        }
+        self.ensure_blocks().await?;
         if self.direct {
-            let mut buf = self
-                .pool
-                .alloc(Class::B8)
-                .ok_or_else(|| err!("pool exhausted"))?;
-            let n = if !self.raw.is_empty() {
-                let n = self.raw.len().min(buf.capacity());
-                buf.as_mut()[..n].copy_from_slice(&self.raw[..n]);
-                self.raw.drain(..n);
-                n
-            } else {
-                let n = self.sock.read(buf.as_mut()).await?;
-                if n == 0 {
-                    return Err(err!("eof"));
-                }
-                n
-            };
-            return Ok(buf.as_mut()[..n].to_vec());
+            if self.buffered() > 0 {
+                return Ok(self.copy_buffered(dst));
+            }
+            let n = self.sock.read(dst).await?;
+            if n == 0 {
+                return Err(err!("eof"));
+            }
+            return Ok(n);
         }
         loop {
-            while self.raw.len() < 5 {
-                let mut tmp = [0u8; 4096];
-                let n = self.sock.read(&mut tmp).await?;
-                if n == 0 {
-                    return Err(err!("eof"));
-                }
-                self.raw.extend_from_slice(&tmp[..n]);
-            }
-            let rec_type = self.raw[0];
-            let len = u16::from_be_bytes([self.raw[3], self.raw[4]]) as usize;
+            self.fill_to(5).await?;
+            let (rec_type, len) = self.header()?;
             if len > 16640 {
                 return Err(err!("record too large"));
             }
+            let total = 5 + len;
             // TLS 1.3 middlebox compatibility: a plaintext ChangeCipherSpec
             // sits between ClientHello and the encrypted handshake.
             if rec_type == 0x14 {
-                while self.raw.len() < 5 + len {
-                    let mut tmp = [0u8; 4096];
-                    let n = self.sock.read(&mut tmp).await?;
-                    if n == 0 {
-                        return Err(err!("eof"));
-                    }
-                    self.raw.extend_from_slice(&tmp[..n]);
-                }
-                self.raw.drain(..5 + len);
+                self.fill_to(total).await?;
+                self.consume(total);
                 continue;
             }
-            while self.raw.len() < 5 + len {
-                let mut tmp = [0u8; 4096];
-                let n = self.sock.read(&mut tmp).await?;
-                if n == 0 {
-                    return Err(err!("eof"));
-                }
-                self.raw.extend_from_slice(&tmp[..n]);
+            self.fill_to(total).await?;
+            if self.hold.is_none() {
+                self.hold = Some(self.pool.alloc_wait(Class::B16).await);
             }
-            let mut record = self.raw[..5 + len].to_vec();
-            self.raw.drain(..5 + len);
-            let (ctype, plain) = open_record(&self.keys, self.seq, &mut record)?;
+            let keys = TrafficKeys {
+                secret: self.keys.secret,
+                key: self.keys.key,
+                iv: self.keys.iv,
+                hp: self.keys.hp,
+            };
+            let seq = self.seq;
+            let raw_block = self.raw_block.take().unwrap();
+            let mut hold = self.hold.take().unwrap();
+            let opened = decrypt_record(
+                &keys,
+                seq,
+                raw_block.buf(),
+                &self.spill,
+                total,
+                dst,
+                hold.buf_mut(),
+            );
+            self.raw_block = Some(raw_block);
+            self.hold = Some(hold);
+            let opened = opened?;
             self.seq += 1;
-            if ctype == 0x15 {
+            self.consume(total);
+            if opened.ctype == 0x15 {
                 return Err(err!("alert"));
             }
-            if plain.is_empty() {
+            self.hold_len = opened.hold;
+            self.hold_pos = 0;
+            if opened.dst == 0 {
                 continue;
             }
-            return Ok(plain.to_vec());
+            return Ok(opened.dst);
         }
+    }
+
+    async fn ensure_blocks(&mut self) -> Result<()> {
+        if self.raw_block.is_none() {
+            let mut block = self.pool.alloc_wait(Class::B16).await;
+            if !self.prefix.is_empty() {
+                let n = self.prefix.len().min(block.capacity());
+                block.buf_mut()[..n].copy_from_slice(&self.prefix[..n]);
+                self.raw_len = n;
+                if self.prefix.len() > n {
+                    let rest = &self.prefix[n..];
+                    if rest.len() > self.spill.len() {
+                        return Err(err!("record too large"));
+                    }
+                    self.spill[..rest.len()].copy_from_slice(rest);
+                    self.spill_len = rest.len();
+                }
+                self.prefix.clear();
+            }
+            self.raw_block = Some(block);
+        }
+        Ok(())
+    }
+
+    fn buffered(&self) -> usize {
+        self.raw_len + self.spill_len
+    }
+
+    fn header(&self) -> Result<(u8, usize)> {
+        if self.raw_len < 5 {
+            return Err(err!("record short"));
+        }
+        let b = self.raw_block.as_ref().unwrap().buf();
+        let len = u16::from_be_bytes([b[3], b[4]]) as usize;
+        Ok((b[0], len))
+    }
+
+    fn copy_buffered(&mut self, dst: &mut [u8]) -> usize {
+        let n = self.buffered().min(dst.len());
+        let from_raw = n.min(self.raw_len);
+        if from_raw > 0 {
+            dst[..from_raw].copy_from_slice(&self.raw_block.as_ref().unwrap().buf()[..from_raw]);
+        }
+        if n > from_raw {
+            let m = n - from_raw;
+            dst[from_raw..n].copy_from_slice(&self.spill[..m]);
+        }
+        self.consume(n);
+        n
+    }
+
+    async fn fill_to(&mut self, total: usize) -> Result<()> {
+        while self.buffered() < total {
+            let need = total - self.buffered();
+            let mut tmp = [0u8; 4096];
+            let want = need.min(tmp.len());
+            let n = self.sock.read(&mut tmp[..want]).await?;
+            if n == 0 {
+                return Err(err!("eof"));
+            }
+            self.append(&tmp[..n])?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        let cap = self.raw_block.as_ref().unwrap().capacity();
+        let mut i = 0;
+        if self.raw_len < cap {
+            let n = (cap - self.raw_len).min(data.len());
+            self.raw_block.as_mut().unwrap().buf_mut()[self.raw_len..self.raw_len + n]
+                .copy_from_slice(&data[..n]);
+            self.raw_len += n;
+            i = n;
+        }
+        if i < data.len() {
+            let rest = &data[i..];
+            if self.spill_len + rest.len() > self.spill.len() {
+                return Err(err!("record too large"));
+            }
+            self.spill[self.spill_len..self.spill_len + rest.len()].copy_from_slice(rest);
+            self.spill_len += rest.len();
+        }
+        Ok(())
+    }
+
+    fn consume(&mut self, total: usize) {
+        if total < self.raw_len {
+            if let Some(b) = &mut self.raw_block {
+                b.buf_mut().copy_within(total..self.raw_len, 0);
+            }
+            self.raw_len -= total;
+            return;
+        }
+        let skip_spill = total - self.raw_len;
+        let left = self.spill_len.saturating_sub(skip_spill);
+        if left > 0 {
+            if let Some(b) = &mut self.raw_block {
+                b.buf_mut()[..left].copy_from_slice(&self.spill[skip_spill..skip_spill + left]);
+            }
+        }
+        self.raw_len = left;
+        self.spill_len = 0;
     }
 }
 
+struct Opened {
+    ctype: u8,
+    dst: usize,
+    hold: usize,
+}
+
+fn decrypt_record(
+    keys: &TrafficKeys,
+    seq: u64,
+    raw: &[u8],
+    spill: &[u8],
+    total: usize,
+    dst: &mut [u8],
+    hold: &mut [u8],
+) -> Result<Opened> {
+    if !(21..=16645).contains(&total) {
+        return Err(err!("record short"));
+    }
+    let mut rec = [0u8; 16645];
+    let from_raw = total.min(raw.len());
+    rec[..from_raw].copy_from_slice(&raw[..from_raw]);
+    if from_raw < total {
+        let n = total - from_raw;
+        if spill.len() < n {
+            return Err(err!("record short"));
+        }
+        rec[from_raw..total].copy_from_slice(&spill[..n]);
+    }
+    let (ctype, plain) = open_record(keys, seq, &mut rec[..total])?;
+    let n = plain.len().min(dst.len());
+    dst[..n].copy_from_slice(&plain[..n]);
+    let rest = plain.len() - n;
+    if rest > hold.len() {
+        return Err(err!("record plaintext too large"));
+    }
+    hold[..rest].copy_from_slice(&plain[n..]);
+    Ok(Opened {
+        ctype,
+        dst: n,
+        hold: rest,
+    })
+}
+
 impl TlsWrite {
-    pub fn new(sock: OwnedWriteHalf, keys: TrafficKeys) -> Self {
+    pub fn new(sock: OwnedWriteHalf, keys: TrafficKeys, pool: std::sync::Arc<Pool>) -> Self {
         TlsWrite {
             sock,
             keys,
             seq: 0,
             direct: false,
+            pool,
+            seal: None,
         }
     }
 
@@ -295,13 +507,26 @@ impl TlsWrite {
             self.sock.write_all(data).await?;
             return Ok(());
         }
+        if self.seal.is_none() {
+            self.seal = Some(self.pool.alloc_wait(Class::B16).await);
+        }
         let mut off = 0;
         while off < data.len() {
             let n = (data.len() - off).min(MAX_PLAIN);
-            let mut rec = Vec::new();
-            seal_record(&self.keys, self.seq, 0x17, &data[off..off + n], &mut rec)?;
+            let keys = TrafficKeys {
+                secret: self.keys.secret,
+                key: self.keys.key,
+                iv: self.keys.iv,
+                hp: self.keys.hp,
+            };
+            let seq = self.seq;
+            let mut seal = self.seal.take().unwrap();
+            let rec_len = seal_record_into(&keys, seq, 0x17, &data[off..off + n], seal.buf_mut());
+            self.seal = Some(seal);
+            let rec_len = rec_len?;
             self.seq += 1;
-            self.sock.write_all(&rec).await?;
+            let seal = self.seal.as_ref().unwrap();
+            self.sock.write_all(&seal.buf()[..rec_len]).await?;
             off += n;
         }
         Ok(())
@@ -342,8 +567,7 @@ pub async fn read_handshake_message(r: &mut TlsRead) -> Result<Vec<u8>> {
                 let rest = buf[total..].to_vec();
                 buf.truncate(total);
                 if !rest.is_empty() {
-                    r.plain = rest;
-                    r.plain_pos = 0;
+                    r.pending = rest;
                 }
                 return Ok(buf);
             }

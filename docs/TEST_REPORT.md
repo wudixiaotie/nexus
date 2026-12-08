@@ -9,7 +9,10 @@ Musl release binary: stripped static-pie ELF, 2.7 MiB.
 | --- | --- | --- |
 | Hy2 32/32 | done, tested | On the release server, five back-to-back runs of 32 concurrent Hysteria TCP curls were 32/32, 32/32, 32/32, 32/32, 32/32. |
 | QUIC loss recovery and congestion | done, tested | RFC 9002 packet threshold, time threshold, PTO with backoff, and persistent congestion are unit tested. Default sender is BBR. A positive `Hysteria-CC-RX` selects Brutal. Throughput under loss is below. |
-| Bulk soak | done, tested | 128 VLESS + 32 Hy2 sessions each downloaded 50 MiB. 160/160 finished. No error log, process stayed up. RSS below. |
+| Bulk soak | done, tested | 128 VLESS + 32 Hy2 sessions each downloaded 50 MiB. 160/160 finished on the previous build. The derived-budget rerun is below. |
+| VLESS pool backpressure | done, tested | Relay buffers come from the VLESS pool. Exhaustion waits. Unit test `exhaustion_waits_instead_of_allocating`. |
+| Bandwidth cap | done, tested | `nexus config set bandwidth`. 4 VLESS + 4 Hy2 at a 50 Mbit/s cap. Aggregate 48.71 Mbit/s (97% of the cap). |
+| Derived memory | done, tested | Sizing unit tests for 700 MB/100 Mbit, 700 MB/1 Gbit, 2 GB/1 Gbit, a 256 MB cgroup, and an unset cgroup. Soak used the 1 Gbit plan, which matches the 700 MB case because the 200 MiB ceiling binds. |
 | libFuzzer | done, tested | Seven `cargo fuzz` targets, each for 180 seconds, exit 0, no crash. Counts below. |
 | Earlier interop and ACME | done, tested | Xray Reality+Vision curl, Hysteria TCP and UDP, HTTP/1.1 and HTTP/2 fallback, HTTP/3 404, Pebble issuance and renewal. Unchanged from the previous report. |
 
@@ -63,43 +66,87 @@ QUIC pool high-water during the run was 32 MiB of the 48 MiB budget. The VLESS p
 
 The short deterministic pass over every parser remains in `cargo test` (`fuzz::tests::short_random_runs_do_not_panic`).
 
+## Bandwidth cap and derived memory
+
+`cargo test --lib`: 75 passed.
+
+The relay (TLS read, TLS seal, Vision scratch and output, both copy directions) borrows blocks from the VLESS pool. `Pool::alloc_wait` sleeps until a block is free. The unit test holds the only 8 KiB block, checks that a second wait does not finish and that `used()` stays at the limit, then drops the block and the wait completes.
+
+Bandwidth is required. The daemon logs `VPS bandwidth is not set (nexus config set bandwidth UP DOWN)` and exits if it is missing. UP is client to nexus, DOWN is nexus to client, both bytes/s for the whole process. Each active connection's pacer runs at `rate / n` (rounded down). Brutal uses `min(that share, Hysteria-CC-RX)`. No declared rate keeps BBR, still limited to the share. The Hy2 auth response sends that ingress share as `Hysteria-CC-RX`.
+
+Cap check, release binary, 50 Mbit/s both ways, 4 VLESS and 4 Hy2, 20 MiB each, all 8 finished:
+
+| | |
+| --- | ---: |
+| Bytes | 167,772,160 |
+| Wall time | 27.55 s |
+| Aggregate goodput | 48.71 Mbit/s |
+| Cap | 50 Mbit/s |
+| Ratio | 0.974 |
+
+Startup reads cgroup v2 `memory.max` (this pod's limit is 15,707,242,496 bytes), else v1 `memory.limit_in_bytes`, else `MemAvailable`. Budget is `min(30% of that, 200 MiB) - (RSS + 8 MiB)`. Need is `max(up, down) × 250 ms × 2`, split 3:1 QUIC:VLESS. The 1 Gbit plan on this host:
+
+```
+memory available=15707242496 cgroup=1 bw_up=125000000 bw_down=125000000 fraction_ppm=300000 ceiling=209715200 baseline=18145280 budget=191569920 need=62500000 vless_pool=15625000 quic_pool=46875000 quic_window=175561 stream_window=43890 vless_sessions=136 hy2_sessions=178 per_conn=49152 rtt_ms=250 headroom_x100=200
+```
+
+That is the same pool split as the 700 MB / 1 Gbit unit test (need 62,500,000; VLESS 15,625,000; QUIC 46,875,000). A 700 MB host at 30% is already over the 200 MiB ceiling, so the ceiling is what makes the two configurations match. `nexus config show` prints the same line.
+
+Soak with that plan, 128 VLESS + 32 Hy2 × 50 MiB:
+
+| Measurement | KiB | MiB |
+| --- | ---: | ---: |
+| Peak RSS (sample) | 48868 | 47.7 |
+| Peak RSS (VmHWM) | 48804 | 47.7 |
+| RSS when the transfers finished | 17636 | 17.2 |
+| RSS one minute later | 17572 | 17.2 |
+
+| Pool | Peak bytes | Budget bytes |
+| --- | ---: | ---: |
+| VLESS | 14,688,256 | 15,625,000 |
+| QUIC | 5,880,096 | 46,875,000 |
+
+156 of 160 finished. Four Hy2 flows never got past the auth response (`peer_sent` stayed at 116, one frame left on the send queue) and the curls hit the 180 s timeout. No `ERROR` line. Both pools stayed inside the derived budgets. The earlier soak, before relay bytes were charged to the pool, peaked at 157.6 MiB with the VLESS pool under 16 KiB.
+
 ## Lines
 
 | Module | Lines |
 | --- | ---: |
-| `src/server.rs` | 1166 |
-| `src/quic/conn.rs` | 1007 |
+| `src/server.rs` | 1221 |
+| `src/quic/conn.rs` | 1078 |
 | `src/acme.rs` | 804 |
-| `src/config.rs` | 570 |
+| `src/config.rs` | 791 |
+| `src/tls/record.rs` | 633 |
 | `src/tls/clienthello.rs` | 564 |
 | `src/hpack.rs` | 552 |
+| `src/limit.rs` | 527 |
+| `src/vision.rs` | 496 |
 | `src/quic/packet.rs` | 452 |
-| `src/tls/record.rs` | 409 |
+| `src/pool.rs` | 447 |
 | `src/tls/handshake.rs` | 390 |
-| `src/vision.rs` | 383 |
-| `src/pool.rs` | 373 |
 | `src/util.rs` | 339 |
 | `src/tls/der.rs` | 335 |
 | `src/dns.rs` | 307 |
 | `src/hy2.rs` | 306 |
 | `src/guard.rs` | 297 |
 | `src/quic/frame.rs` | 297 |
-| `src/crypto.rs` | 276 |
-| `src/quic/recovery.rs` | 281 |
+| `src/crypto.rs` | 291 |
+| `src/quic/recovery.rs` | 277 |
+| `src/bw.rs` | 238 |
 | `src/quic/cc.rs` | 230 |
 | `src/reality.rs` | 197 |
+| `src/cli.rs` | 195 |
 | `src/vless.rs` | 193 |
 | `src/http.rs` | 191 |
 | `src/log.rs` | 174 |
-| `src/cli.rs` | 169 |
 | `src/h3.rs` | 132 |
-| `src/quic/endpoint.rs` | 128 |
+| `src/quic/endpoint.rs` | 132 |
 | `src/fuzz.rs` | 113 |
 | `src/quic/mod.rs` | 87 |
 | `src/timer.rs` | 82 |
 | `src/quic/crypto_keys.rs` | 74 |
-| `src/main.rs` | 62 |
+| `src/main.rs` | 64 |
 | `src/error.rs` | 40 |
-| `src/lib.rs` | 36 |
+| `src/lib.rs` | 38 |
 | `src/tls/mod.rs` | 14 |
-| **total** | **11030** |
+| **total** | **12598** |

@@ -30,8 +30,8 @@ pub(crate) fn put_var_param(p: &mut Vec<u8>, id: u64, v: u64) {
     put_param(p, id, &tmp[..n]);
 }
 
-pub(crate) fn server_params(odcid: &[u8], scid: &[u8], max_data: u64) -> Vec<u8> {
-    let stream = max_data.min(MAX_STREAM_DATA);
+pub(crate) fn server_params(odcid: &[u8], scid: &[u8], max_data: u64, stream_cap: u64) -> Vec<u8> {
+    let stream = max_data.min(stream_cap);
     let mut p = Vec::new();
     put_param(&mut p, 0x00, odcid);
     put_var_param(&mut p, 0x01, QUIC_IDLE_MS);
@@ -55,7 +55,7 @@ mod tests {
 
     #[test]
     fn idle_timeout_is_thirty_seconds() {
-        let params = server_params(&[1, 2, 3, 4], &[5, 6, 7, 8], 1024 * 1024);
+        let params = server_params(&[1, 2, 3, 4], &[5, 6, 7, 8], 1024 * 1024, MAX_STREAM_DATA);
         let mut i = 0;
         let mut found = false;
         while i < params.len() {

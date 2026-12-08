@@ -5,20 +5,27 @@
 //! budget caps the sum of those blocks. Past the budget, allocation fails
 //! and the caller drops or refuses the connection. Blocks are never resized.
 //!
-//! Two budgets, not one. VLESS (TCP) gets 16 MiB and QUIC/Hysteria2 gets
-//! 48 MiB, 64 MiB together. A full VLESS load cannot spend the QUIC budget
-//! and the reverse is also true. QUIC receive windows are reservations
-//! against the QUIC budget: a `MAX_DATA` value is advertised only after
-//! `reserve` succeeds, and it is never lowered for an existing connection
-//! because QUIC flow control only moves forward. Under pressure, new
-//! connections are offered a smaller initial window and existing ones do
-//! not grow. See the README for the arithmetic against the 200 MiB ceiling.
+//! Two budgets, not one. The sizes are chosen at startup from available
+//! memory and the configured bandwidth (see [`crate::limit`]); the constants
+//! below are only the historical 16/48 MiB split used by unit tests.
+//! A full VLESS load cannot spend the QUIC budget and the reverse is also
+//! true. QUIC receive windows are reservations against the QUIC budget: a
+//! `MAX_DATA` value is advertised only after `reserve` succeeds, and it is
+//! never lowered for an existing connection because QUIC flow control only
+//! moves forward. Under pressure, new connections are offered a smaller
+//! initial window and existing ones do not grow. Past the budget,
+//! [`Pool::alloc_wait`] sleeps until a block is returned.
 //!
 //! Free blocks are cached (64 per class) so a quiet process can return the
 //! rest to the allocator. mimalloc then purges them (`MIMALLOC_PURGE_DELAY`).
+//! [`Pool::alloc`] still returns `None` when the budget is spent.
+//! [`Pool::alloc_wait`] is what the relay uses: it sleeps until a block
+//! comes back instead of allocating a fresh buffer.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
 
 /// TCP relay, TLS records, and the ClientHello buffer.
 pub const VLESS_BUDGET: usize = 16 * 1024 * 1024;
@@ -97,19 +104,31 @@ struct Free {
 pub struct Pool {
     used: AtomicUsize,
     limit: usize,
+    /// Largest connection receive window this pool will advertise.
+    window_cap: u64,
+    /// Largest stream receive window this pool will advertise.
+    stream_cap: u64,
     free: Mutex<Free>,
+    notify: Notify,
 }
 
 impl Pool {
     pub fn new(limit: usize) -> Arc<Self> {
+        Self::with_windows(limit, 1024 * 1024, 256 * 1024)
+    }
+
+    pub fn with_windows(limit: usize, window_cap: u64, stream_cap: u64) -> Arc<Self> {
         Arc::new(Pool {
             used: AtomicUsize::new(0),
             limit,
+            window_cap,
+            stream_cap,
             free: Mutex::new(Free {
                 b4: Vec::with_capacity(CACHE),
                 b8: Vec::with_capacity(CACHE),
                 b16: Vec::with_capacity(CACHE),
             }),
+            notify: Notify::new(),
         })
     }
 
@@ -137,11 +156,19 @@ impl Pool {
         })
     }
 
-    /// Initial QUIC receive window, capped at 1 MiB and shrunk when the
-    /// QUIC budget is tight. Zero means the handshake should be refused.
+    /// Initial QUIC receive window. Capped at the derived max and shrunk
+    /// when the QUIC budget is tight. Zero means the handshake should be refused.
     pub fn quic_recv_window(&self) -> u64 {
         let room = self.remaining().saturating_sub(QUIC_SCRATCH);
-        room.min(1024 * 1024) as u64
+        room.min(self.window_cap as usize) as u64
+    }
+
+    pub fn stream_cap(&self) -> u64 {
+        self.stream_cap
+    }
+
+    pub fn window_cap(&self) -> u64 {
+        self.window_cap
     }
 
     pub fn alloc(self: &Arc<Self>, class: Class) -> Option<Block> {
@@ -173,6 +200,17 @@ impl Pool {
     pub fn alloc_at_least(self: &Arc<Self>, n: usize) -> Option<Block> {
         let class = Class::for_len(n)?;
         self.alloc(class)
+    }
+
+    /// Block until `class` can be charged. Does not allocate outside the pool.
+    pub async fn alloc_wait(self: &Arc<Self>, class: Class) -> Block {
+        loop {
+            let wait = self.notify.notified();
+            if let Some(b) = self.alloc(class) {
+                return b;
+            }
+            wait.await;
+        }
     }
 
     fn pop_free(&self, class: Class) -> Option<Data> {
@@ -214,6 +252,7 @@ impl Pool {
             drop(data);
             drop(free);
             self.used.fetch_sub(size, Ordering::AcqRel);
+            self.notify.notify_waiters();
             return;
         }
         match data {
@@ -221,6 +260,8 @@ impl Pool {
             Data::B8(b) => free.b8.push(b),
             Data::B16(b) => free.b16.push(b),
         }
+        drop(free);
+        self.notify.notify_waiters();
     }
 }
 
@@ -247,6 +288,15 @@ impl Block {
 
     pub fn class(&self) -> Class {
         self.data.as_ref().unwrap().class()
+    }
+
+    /// Full capacity, including bytes past [`Block::len`].
+    pub fn buf(&self) -> &[u8] {
+        self.data.as_ref().unwrap().as_slice()
+    }
+
+    pub fn buf_mut(&mut self) -> &mut [u8] {
+        self.data.as_mut().unwrap().as_mut()
     }
 }
 
@@ -282,6 +332,7 @@ impl Reservation {
                 Ok(_) => {
                     if take > 0 {
                         self.pool.used.fetch_sub(take, Ordering::AcqRel);
+                        self.pool.notify.notify_waiters();
                     }
                     return;
                 }
@@ -308,6 +359,7 @@ impl Drop for Reservation {
         let n = *self.bytes.get_mut();
         if n > 0 {
             self.pool.used.fetch_sub(n, Ordering::AcqRel);
+            self.pool.notify.notify_waiters();
         }
     }
 }
@@ -356,6 +408,28 @@ mod tests {
         assert_eq!(quic.quic_recv_window(), 32 * 1024);
         let _all = quic.reserve(quic.remaining()).unwrap();
         assert_eq!(quic.quic_recv_window(), 0);
+    }
+
+    #[tokio::test]
+    async fn exhaustion_waits_instead_of_allocating() {
+        let pool = Pool::new(8192);
+        let held = pool.alloc(Class::B8).unwrap();
+        assert!(pool.alloc(Class::B8).is_none());
+        assert_eq!(pool.used(), 8192);
+        let pool2 = Arc::clone(&pool);
+        let task = tokio::spawn(async move { pool2.alloc_wait(Class::B8).await });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(!task.is_finished());
+        assert!(pool.used() <= pool.limit());
+        drop(held);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("timed out")
+            .expect("task");
+        assert_eq!(got.class(), Class::B8);
+        assert!(pool.used() <= 8192);
+        drop(got);
+        assert!(pool.used() <= 8192);
     }
 
     #[test]

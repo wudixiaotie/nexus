@@ -13,7 +13,8 @@
 //! 26..    body
 //! ```
 //! Body: domain, optional Reality key and short_id, users, optional ACME
-//! account key, certificate chain, certificate key, optional validity window.
+//! account key, certificate chain, certificate key, optional validity window,
+//! optional bandwidth (up and down, bytes/s), optional memory overrides.
 //!
 //! Writes are atomic: temp file in the same directory, fsync, rename, fsync
 //! the directory. Mode is 0600.
@@ -24,6 +25,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::crypto::{self, x25519_public};
+use crate::limit::{self, Input, Plan};
 use crate::util::{self, hex_encode, uuid_format};
 use crate::{Error, Result};
 
@@ -39,6 +41,25 @@ pub struct User {
     pub password: String,
 }
 
+/// Manual overrides. `None` means "derive it".
+#[derive(Clone, Debug, Default)]
+pub struct Limits {
+    /// Client → nexus, bytes/s. Required before the daemon will start.
+    pub bw_up: Option<u64>,
+    /// Nexus → client, bytes/s.
+    pub bw_down: Option<u64>,
+    pub fraction_ppm: Option<u32>,
+    pub ceiling: Option<u64>,
+    pub rtt_ms: Option<u32>,
+    pub headroom_x100: Option<u32>,
+    pub vless_pool: Option<u64>,
+    pub quic_pool: Option<u64>,
+    pub sessions: Option<u32>,
+    pub quic_window: Option<u64>,
+    pub stream_window: Option<u64>,
+    pub per_conn_cap: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub domain: String,
@@ -51,6 +72,7 @@ pub struct Config {
     pub cert_key_pkcs8: Option<Vec<u8>>,
     pub cert_not_before: Option<u64>,
     pub cert_not_after: Option<u64>,
+    pub limits: Limits,
 }
 
 impl Default for Config {
@@ -65,6 +87,7 @@ impl Default for Config {
             cert_key_pkcs8: None,
             cert_not_before: None,
             cert_not_after: None,
+            limits: Limits::default(),
         }
     }
 }
@@ -135,6 +158,12 @@ impl Config {
         if self.cert_not_before.is_some() && self.cert_not_after.is_some() {
             flags |= 0x08;
         }
+        if self.limits.bw_up.is_some() && self.limits.bw_down.is_some() {
+            flags |= 0x10;
+        }
+        if self.limits.has_override() {
+            flags |= 0x20;
+        }
         body.push(flags);
         if let Some(sk) = &self.reality_sk {
             body.extend_from_slice(sk);
@@ -168,6 +197,22 @@ impl Config {
         if flags & 0x08 != 0 {
             body.extend_from_slice(&self.cert_not_before.unwrap_or(0).to_be_bytes());
             body.extend_from_slice(&self.cert_not_after.unwrap_or(0).to_be_bytes());
+        }
+        if flags & 0x10 != 0 {
+            body.extend_from_slice(&self.limits.bw_up.unwrap_or(0).to_be_bytes());
+            body.extend_from_slice(&self.limits.bw_down.unwrap_or(0).to_be_bytes());
+        }
+        if flags & 0x20 != 0 {
+            put_u32(&mut body, self.limits.fraction_ppm.unwrap_or(0));
+            body.extend_from_slice(&self.limits.ceiling.unwrap_or(0).to_be_bytes());
+            put_u32(&mut body, self.limits.rtt_ms.unwrap_or(0));
+            put_u32(&mut body, self.limits.headroom_x100.unwrap_or(0));
+            body.extend_from_slice(&self.limits.vless_pool.unwrap_or(0).to_be_bytes());
+            body.extend_from_slice(&self.limits.quic_pool.unwrap_or(0).to_be_bytes());
+            put_u32(&mut body, self.limits.sessions.unwrap_or(0));
+            body.extend_from_slice(&self.limits.quic_window.unwrap_or(0).to_be_bytes());
+            body.extend_from_slice(&self.limits.stream_window.unwrap_or(0).to_be_bytes());
+            body.extend_from_slice(&self.limits.per_conn_cap.unwrap_or(0).to_be_bytes());
         }
         Ok(body)
     }
@@ -206,6 +251,22 @@ impl Config {
             cfg.cert_not_before = Some(take_u64(&mut body)?);
             cfg.cert_not_after = Some(take_u64(&mut body)?);
         }
+        if flags & 0x10 != 0 {
+            cfg.limits.bw_up = Some(take_u64(&mut body)?);
+            cfg.limits.bw_down = Some(take_u64(&mut body)?);
+        }
+        if flags & 0x20 != 0 {
+            cfg.limits.fraction_ppm = opt_u32(take_u32(&mut body)?);
+            cfg.limits.ceiling = opt_u64(take_u64(&mut body)?);
+            cfg.limits.rtt_ms = opt_u32(take_u32(&mut body)?);
+            cfg.limits.headroom_x100 = opt_u32(take_u32(&mut body)?);
+            cfg.limits.vless_pool = opt_u64(take_u64(&mut body)?);
+            cfg.limits.quic_pool = opt_u64(take_u64(&mut body)?);
+            cfg.limits.sessions = opt_u32(take_u32(&mut body)?);
+            cfg.limits.quic_window = opt_u64(take_u64(&mut body)?);
+            cfg.limits.stream_window = opt_u64(take_u64(&mut body)?);
+            cfg.limits.per_conn_cap = opt_u64(take_u64(&mut body)?);
+        }
         if !body.is_empty() {
             return Err(err!("database trailing bytes"));
         }
@@ -234,7 +295,39 @@ impl Config {
                 "at least one user is required (nexus config gen user <name>)"
             ));
         }
+        self.require_bandwidth()?;
         Ok(())
+    }
+
+    pub fn require_bandwidth(&self) -> Result<(u64, u64)> {
+        match (self.limits.bw_up, self.limits.bw_down) {
+            (Some(up), Some(down)) if up > 0 && down > 0 => Ok((up, down)),
+            _ => Err(err!(
+                "VPS bandwidth is not set (nexus config set bandwidth UP DOWN)"
+            )),
+        }
+    }
+
+    pub fn memory_plan(&self) -> Plan {
+        let (up, down) = self.require_bandwidth().unwrap_or((0, 0));
+        let host = limit::host_memory();
+        limit::size(&Input {
+            mem_available: host.mem_available,
+            cgroup_limit: host.cgroup_limit,
+            bw_up: up,
+            bw_down: down,
+            fraction_ppm: self.limits.fraction_ppm,
+            ceiling: self.limits.ceiling,
+            rtt_ms: self.limits.rtt_ms,
+            headroom_x100: self.limits.headroom_x100,
+            baseline: limit::measure_baseline(),
+            vless_pool: self.limits.vless_pool,
+            quic_pool: self.limits.quic_pool,
+            sessions: self.limits.sessions,
+            quic_window: self.limits.quic_window,
+            stream_window: self.limits.stream_window,
+            per_conn_cap: self.limits.per_conn_cap,
+        })
     }
 
     pub fn reality_public(&self) -> Option<[u8; 32]> {
@@ -274,6 +367,41 @@ impl Config {
             (None, None) => true,
             _ => true,
         }
+    }
+}
+
+impl Limits {
+    fn has_override(&self) -> bool {
+        self.fraction_ppm.is_some()
+            || self.ceiling.is_some()
+            || self.rtt_ms.is_some()
+            || self.headroom_x100.is_some()
+            || self.vless_pool.is_some()
+            || self.quic_pool.is_some()
+            || self.sessions.is_some()
+            || self.quic_window.is_some()
+            || self.stream_window.is_some()
+            || self.per_conn_cap.is_some()
+    }
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn opt_u32(v: u32) -> Option<u32> {
+    if v == 0 {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+fn opt_u64(v: u64) -> Option<u64> {
+    if v == 0 {
+        None
+    } else {
+        Some(v)
     }
 }
 
@@ -451,6 +579,52 @@ pub fn cmd_rm_user(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn cmd_set_bandwidth(path: &Path, up: &str, down: &str) -> Result<()> {
+    let up = limit::parse_rate(up)?;
+    let down = limit::parse_rate(down)?;
+    if up == 0 || down == 0 {
+        return Err(err!("bandwidth must be non-zero"));
+    }
+    let mut cfg = load_or_empty(path)?;
+    cfg.limits.bw_up = Some(up);
+    cfg.limits.bw_down = Some(down);
+    cfg.store(path)?;
+    println!("bandwidth up {up} down {down}");
+    Ok(())
+}
+
+pub fn cmd_set_limit(path: &Path, key: &str, value: &str) -> Result<()> {
+    let mut cfg = load_or_empty(path)?;
+    match key {
+        "fraction" => cfg.limits.fraction_ppm = Some(limit::parse_fraction(value)?),
+        "ceiling" => cfg.limits.ceiling = Some(limit::parse_bytes(value)?),
+        "rtt" => cfg.limits.rtt_ms = Some(limit::parse_rtt(value)?),
+        "headroom" => cfg.limits.headroom_x100 = Some(limit::parse_headroom(value)?),
+        "vless-pool" => cfg.limits.vless_pool = Some(limit::parse_bytes(value)?),
+        "quic-pool" => cfg.limits.quic_pool = Some(limit::parse_bytes(value)?),
+        "sessions" => {
+            let n: u32 = value
+                .parse()
+                .map_err(|_| err!("bad sessions {value}"))?;
+            if n == 0 {
+                return Err(err!("sessions must be non-zero"));
+            }
+            cfg.limits.sessions = Some(n);
+        }
+        "quic-window" => cfg.limits.quic_window = Some(limit::parse_bytes(value)?),
+        "stream-window" => cfg.limits.stream_window = Some(limit::parse_bytes(value)?),
+        "per-conn" => cfg.limits.per_conn_cap = Some(limit::parse_bytes(value)?),
+        _ => {
+            return Err(err!(
+                "unknown limit {key} (fraction, ceiling, rtt, headroom, vless-pool, quic-pool, sessions, quic-window, stream-window, per-conn)"
+            ))
+        }
+    }
+    cfg.store(path)?;
+    println!("limit {key} {value}");
+    Ok(())
+}
+
 pub fn cmd_check(path: &Path) -> Result<()> {
     let cfg = Config::load(path)?;
     cfg.integrity()?;
@@ -493,6 +667,45 @@ pub fn cmd_show(path: &Path) -> Result<()> {
     }
     println!("reality_private redacted");
     println!("cert_private redacted");
+    match (cfg.limits.bw_up, cfg.limits.bw_down) {
+        (Some(up), Some(down)) => {
+            println!("bandwidth_up {up}");
+            println!("bandwidth_down {down}");
+            let plan = cfg.memory_plan();
+            println!("{}", plan.line());
+        }
+        _ => println!("bandwidth unset"),
+    }
+    if let Some(v) = cfg.limits.fraction_ppm {
+        println!("override fraction_ppm {v}");
+    }
+    if let Some(v) = cfg.limits.ceiling {
+        println!("override ceiling {v}");
+    }
+    if let Some(v) = cfg.limits.rtt_ms {
+        println!("override rtt_ms {v}");
+    }
+    if let Some(v) = cfg.limits.headroom_x100 {
+        println!("override headroom_x100 {v}");
+    }
+    if let Some(v) = cfg.limits.vless_pool {
+        println!("override vless_pool {v}");
+    }
+    if let Some(v) = cfg.limits.quic_pool {
+        println!("override quic_pool {v}");
+    }
+    if let Some(v) = cfg.limits.sessions {
+        println!("override sessions {v}");
+    }
+    if let Some(v) = cfg.limits.quic_window {
+        println!("override quic_window {v}");
+    }
+    if let Some(v) = cfg.limits.stream_window {
+        println!("override stream_window {v}");
+    }
+    if let Some(v) = cfg.limits.per_conn_cap {
+        println!("override per_conn {v}");
+    }
     for u in &cfg.users {
         println!("user {} uuid {}", u.name, uuid_format(&u.uuid));
         if !cfg.domain.is_empty() {
@@ -538,8 +751,16 @@ mod tests {
         cmd_set_domain(&path, "example.com").unwrap();
         cmd_gen_reality(&path).unwrap();
         cmd_gen_user(&path, "alice").unwrap();
+        assert!(Config::load(&path).unwrap().integrity().is_err());
+        cmd_set_bandwidth(&path, "100mbit", "100mbit").unwrap();
+        cmd_set_limit(&path, "rtt", "250ms").unwrap();
         let cfg = Config::load(&path).unwrap();
         cfg.integrity().unwrap();
+        assert_eq!(cfg.limits.bw_up, Some(12_500_000));
+        assert_eq!(cfg.limits.bw_down, Some(12_500_000));
+        assert_eq!(cfg.limits.rtt_ms, Some(250));
+        let plan = cfg.memory_plan();
+        assert!(plan.vless_pool > 0 && plan.quic_pool > 0);
         assert_eq!(cfg.domain, "example.com");
         assert!(cfg.reality_public().is_some());
         assert_eq!(cfg.users.len(), 1);

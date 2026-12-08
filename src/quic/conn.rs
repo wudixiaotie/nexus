@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, RwLock};
 
+use crate::bw::{Bandwidth, Pacer};
 use crate::crypto::{self, TrafficKeys};
 use crate::pool::{Pool, Reservation};
 use crate::tls::clienthello::ClientHello;
@@ -23,7 +24,7 @@ use super::packet::{
 use super::recovery::{
     detect_lost, is_persistent_congestion, loss_delay, pto_duration, RttEstimate, Sent, Space,
 };
-use super::{BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_STREAM_DATA, MAX_UNI_CLIENT};
+use super::{BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_UNI_CLIENT};
 
 pub(crate) struct StreamState {
     pub(crate) recv_off: u64,
@@ -34,12 +35,14 @@ pub(crate) struct StreamState {
     pub(crate) fin_sent: bool,
     /// Highest stream offset handed to the peer, for connection flow control.
     pub(crate) sent_hi: u64,
+    /// Absolute receive offset the peer has been told it may send.
+    pub(crate) recv_max: u64,
     pub(crate) uni_checked: bool,
     pub(crate) uni_ignore: bool,
     pub(crate) uni_prefix: Vec<u8>,
 }
 
-pub(crate) fn fresh_stream(send_max: u64) -> StreamState {
+pub(crate) fn fresh_stream(send_max: u64, recv_max: u64) -> StreamState {
     StreamState {
         recv_off: 0,
         recv_buf: Vec::new(),
@@ -48,6 +51,7 @@ pub(crate) fn fresh_stream(send_max: u64) -> StreamState {
         fin_recv: false,
         fin_sent: false,
         sent_hi: 0,
+        recv_max,
         uni_checked: false,
         uni_ignore: false,
         uni_prefix: Vec::new(),
@@ -77,6 +81,13 @@ pub struct Conn {
     pub(crate) closed: bool,
     pub(crate) handshake_done_sent: bool,
     pub(crate) brutal: Option<Brutal>,
+    pub(crate) bw: Arc<Bandwidth>,
+    /// Client-declared receive rate from Hysteria-CC-RX. Zero keeps BBR.
+    pub(crate) declared: u64,
+    pub(crate) egress_pacer: Pacer,
+    pub(crate) ingress_pacer: Pacer,
+    pub(crate) window_cap: u64,
+    pub(crate) stream_cap: u64,
     pub(crate) cc: Bbr,
     pub(crate) rtt: RttEstimate,
     pub(crate) pto_count: u32,
@@ -117,6 +128,7 @@ impl Conn {
         odcid: Vec<u8>,
         ingress: mpsc::Sender<Ingress>,
         pool: Arc<Pool>,
+        bw: Arc<Bandwidth>,
     ) -> Self {
         let mut spaces = [Space::new(), Space::new(), Space::new()];
         let mut server_in_keys = None;
@@ -150,6 +162,12 @@ impl Conn {
             closed: false,
             handshake_done_sent: false,
             brutal: None,
+            bw,
+            declared: 0,
+            egress_pacer: Pacer::new(),
+            ingress_pacer: Pacer::new(),
+            window_cap: pool.window_cap(),
+            stream_cap: pool.stream_cap(),
             cc: Bbr::new(Instant::now()),
             rtt: RttEstimate::new(),
             pto_count: 0,
@@ -187,7 +205,7 @@ impl Conn {
         let st = self
             .streams
             .entry(id)
-            .or_insert_with(|| fresh_stream(send_max));
+            .or_insert_with(|| fresh_stream(send_max, self.stream_cap));
         if data.is_empty() {
             self.sendq.push_back(Frame::Stream {
                 id,
@@ -219,41 +237,59 @@ impl Conn {
     }
 
     pub(crate) fn set_rate(&mut self, rate: u64) {
+        self.declared = rate;
         if rate == 0 {
             self.brutal = None;
+            return;
+        }
+        let share = self.egress_rate();
+        if let Some(b) = &mut self.brutal {
+            b.rate = share as f64;
         } else {
-            self.brutal = Some(Brutal {
-                rate: rate as f64,
-                tokens: rate as f64 / 20.0,
-                last: Instant::now(),
-            });
+            self.brutal = Some(Brutal::new(share));
+        }
+    }
+
+    /// min(fair share of the down cap, client-declared rate). Declared 0 is BBR.
+    fn egress_rate(&self) -> u64 {
+        let share = self.bw.down_share();
+        if self.declared == 0 {
+            share
+        } else {
+            share.min(self.declared)
         }
     }
 
     pub(crate) fn can_send(&mut self, now: Instant, nbytes: usize) -> bool {
-        if let Some(b) = &mut self.brutal {
-            // Cap in-flight so a high declared rate cannot dump a megabyte
-            // into a socket buffer before the first ACK, which drops the
-            // second packet and leaves the stream gapped.
-            let cap = if self.rtt.has_sample {
-                let bdp = (b.rate * self.rtt.smoothed.as_secs_f64() * 2.0) as usize;
-                bdp.clamp(64 * super::cc::MSS, 2 * 1024 * 1024)
+        let rate = self.egress_rate();
+        if self.declared > 0 {
+            if self.brutal.is_none() {
+                self.brutal = Some(Brutal::new(rate));
+            }
+            if let Some(b) = &mut self.brutal {
+                b.rate = rate as f64;
+                // Cap in-flight so a high declared rate cannot dump a megabyte
+                // into a socket buffer before the first ACK.
+                let cap = if self.rtt.has_sample {
+                    let bdp = (b.rate * self.rtt.smoothed.as_secs_f64() * 2.0) as usize;
+                    bdp.clamp(64 * super::cc::MSS, 2 * 1024 * 1024)
+                } else {
+                    64 * super::cc::MSS
+                };
+                if self.in_flight.saturating_add(nbytes) > cap && !self.pto_probe {
+                    return false;
+                }
+                b.allow(now, nbytes)
             } else {
-                64 * super::cc::MSS
-            };
-            if self.in_flight.saturating_add(nbytes) > cap && !self.pto_probe {
+                false
+            }
+        } else {
+            self.brutal = None;
+            if self.in_flight + nbytes > self.cc.cwnd {
                 return false;
             }
-            let dt = now.saturating_duration_since(b.last).as_secs_f64();
-            b.last = now;
-            b.tokens = (b.tokens + dt * b.rate).min(b.rate / 10.0 + 1200.0);
-            if b.tokens < nbytes as f64 {
-                return false;
-            }
-            b.tokens -= nbytes as f64;
-            return true;
+            self.egress_pacer.allow(rate, nbytes, now)
         }
-        self.in_flight + nbytes <= self.cc.cwnd
     }
 }
 
@@ -263,6 +299,8 @@ impl Conn {
         dgram: &[u8],
         certs: &RwLock<Option<CertSnap>>,
     ) -> Result<()> {
+        // Ingress is limited by the receive window and by the Hysteria-CC-RX
+        // value told to the client. Pacing here would delay ACKs.
         self.bytes_rx += dgram.len();
         self.last_rx = Instant::now();
         if self.odcid.is_empty() {
@@ -457,7 +495,12 @@ impl Conn {
             self.closed = true;
             return Ok(());
         }
-        let params = server_params(&self.odcid, self.scid.as_slice(), self.max_data_local);
+        let params = server_params(
+            &self.odcid,
+            self.scid.as_slice(),
+            self.max_data_local,
+            self.stream_cap,
+        );
         let alpn = if hello.offers_alpn(b"h3") {
             Some(&b"h3"[..])
         } else {
@@ -568,9 +611,13 @@ impl Conn {
                 return;
             }
         }
-        let stream_cap = self.max_data_local.min(MAX_STREAM_DATA);
+        let stream_limit = self
+            .streams
+            .get(&id)
+            .map(|s| s.recv_max)
+            .unwrap_or(self.stream_cap);
         if self.max_data_local == 0
-            || offset.saturating_add(data.len() as u64) > stream_cap
+            || offset.saturating_add(data.len() as u64) > stream_limit
             || self.data_recvd.saturating_add(data.len() as u64) > self.max_data_local
         {
             // The peer sent more than we reserved. Close instead of dropping
@@ -581,7 +628,7 @@ impl Conn {
         let st = self
             .streams
             .entry(id)
-            .or_insert_with(|| fresh_stream(self.peer_bidi_local));
+            .or_insert_with(|| fresh_stream(self.peer_bidi_local, self.stream_cap));
         self.data_recvd += data.len() as u64;
         st.recv_buf.push((offset, data, fin));
         // Deliver contiguous prefix.
@@ -624,6 +671,7 @@ impl Conn {
             };
             if ignore {
                 self.note_delivered(deliver.len() as u64);
+                self.slide_stream(id);
                 return;
             }
         }
@@ -659,6 +707,26 @@ impl Conn {
             }
         }
         self.note_delivered(deliver.len() as u64);
+        self.slide_stream(id);
+    }
+
+    fn slide_stream(&mut self, id: u64) {
+        let Some(st) = self.streams.get_mut(&id) else {
+            return;
+        };
+        let want = st.recv_off.saturating_add(self.stream_cap);
+        if want > st.recv_max {
+            st.recv_max = want;
+            self.sendq.push_back(Frame::MaxStreamData { id, max: want });
+        }
+    }
+
+    async fn pace_ingress(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let rate = self.bw.up_share();
+        self.ingress_pacer.take(rate, n).await;
     }
 
     pub(crate) fn note_delivered(&mut self, n: u64) {
@@ -670,8 +738,11 @@ impl Conn {
             return;
         };
         credit.release(n as usize);
-        if credit.grow(n as usize) {
-            self.max_data_local = self.max_data_local.saturating_add(n);
+        // Slide the window, but never reserve more than the derived max.
+        let room = (self.window_cap as usize).saturating_sub(credit.bytes());
+        let add = (n as usize).min(room);
+        if add > 0 && credit.grow(add) {
+            self.max_data_local = self.max_data_local.saturating_add(add as u64);
             self.sendq.push_back(Frame::MaxData(self.max_data_local));
         }
     }

@@ -52,6 +52,8 @@ fn main() -> ExitCode {
 fn dispatch_config(opts: &Opts) -> nexus::Result<()> {
     match &opts.cmd {
         Command::SetDomain(d) => config::cmd_set_domain(&opts.db, d),
+        Command::SetBandwidth(up, down) => config::cmd_set_bandwidth(&opts.db, up, down),
+        Command::SetLimit(k, v) => config::cmd_set_limit(&opts.db, k, v),
         Command::GenReality => config::cmd_gen_reality(&opts.db),
         Command::GenUser(n) => config::cmd_gen_user(&opts.db, n),
         Command::RmUser(n) => config::cmd_rm_user(&opts.db, n),

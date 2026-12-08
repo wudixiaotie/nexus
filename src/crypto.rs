@@ -143,6 +143,21 @@ pub fn aes128_seal(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], buf: &mut Vec<u
     Ok(())
 }
 
+pub fn aes128_seal_detached(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+) -> Result<[u8; 16]> {
+    let cipher = Aes128Gcm::new_from_slice(key).map_err(|_| err!("aes key"))?;
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, buf)
+        .map_err(|_| err!("aes seal"))?;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(tag.as_slice());
+    Ok(out)
+}
+
 pub fn aes128_open(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<usize> {
     if buf.len() < 16 {
         return Err(err!("ciphertext short"));

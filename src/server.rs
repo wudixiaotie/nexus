@@ -15,6 +15,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
 use crate::acme::{self, ChallengeCert, Issued};
+use crate::bw::{self, Bandwidth, Pacer};
 use crate::cli::Opts;
 use crate::config::Config;
 use crate::dns::Resolver;
@@ -43,6 +44,8 @@ pub struct Shared {
     pub replay: Mutex<Replay>,
     pub vless_pool: Arc<Pool>,
     pub quic_pool: Arc<Pool>,
+    pub bw: Arc<Bandwidth>,
+    pub per_conn: usize,
     pub hs: Arc<Semaphore>,
     pub vless: Arc<Semaphore>,
     pub hy2: Arc<Semaphore>,
@@ -56,12 +59,14 @@ pub struct Shared {
     pub acme_lock: Mutex<()>,
     pub udp_started: AtomicBool,
     pub udp_addr: SocketAddr,
+    plan_line: String,
 }
 
 pub async fn serve(opts: Opts) -> Result<()> {
     let cfg = Config::load(&opts.db)?;
     cfg.integrity()?;
     let shared = Arc::new(Shared::from_config(opts, cfg)?);
+    ::log::info!("{}", shared.plan_line);
     if crate::timer::clock_looks_wrong(util::now_unix()) {
         ::log::warn!(
             "system clock is before this binary was built; Reality's ±60s check and ACME need NTP (chrony)"
@@ -117,6 +122,8 @@ pub async fn serve(opts: Opts) -> Result<()> {
 
 impl Shared {
     fn from_config(opts: Opts, cfg: Config) -> Result<Self> {
+        cfg.require_bandwidth()?;
+        let plan = cfg.memory_plan();
         let reality_sk = cfg.reality_sk.ok_or_else(|| err!("reality key"))?;
         let short_id = cfg.short_id.ok_or_else(|| err!("short id"))?;
         let cert = if cfg.cert_valid(util::now_unix()) {
@@ -140,11 +147,21 @@ impl Shared {
             users: RwLock::new(cfg.users),
             reality: Identity::generate(),
             replay: Mutex::new(Replay::new()),
-            vless_pool: Pool::new(crate::pool::VLESS_BUDGET),
-            quic_pool: Pool::new(crate::pool::QUIC_BUDGET),
-            hs: Arc::new(Semaphore::new(32)),
-            vless: Arc::new(Semaphore::new(128)),
-            hy2: Arc::new(Semaphore::new(32)),
+            vless_pool: Pool::with_windows(
+                plan.vless_pool as usize,
+                plan.quic_window,
+                plan.stream_window,
+            ),
+            quic_pool: Pool::with_windows(
+                plan.quic_pool as usize,
+                plan.quic_window,
+                plan.stream_window,
+            ),
+            bw: Bandwidth::new(plan.bw_up, plan.bw_down),
+            per_conn: plan.per_conn as usize,
+            hs: Arc::new(Semaphore::new(plan.vless_sessions.max(8) as usize)),
+            vless: Arc::new(Semaphore::new(plan.vless_sessions as usize)),
+            hy2: Arc::new(Semaphore::new(plan.hy2_sessions as usize)),
             allow_loopback: opts.allow_loopback,
             acme_directory: opts.acme_directory,
             guard: Guard::collect(opts.allow_loopback),
@@ -154,6 +171,7 @@ impl Shared {
             challenge: Arc::new(Mutex::new(None)),
             acme_lock: Mutex::new(()),
             udp_started: AtomicBool::new(false),
+            plan_line: plan.line(),
         })
     }
 
@@ -171,9 +189,10 @@ async fn spawn_udp(shared: Arc<Shared>, addr: SocketAddr) {
             ::log::info!("udp {addr}");
             let certs = certs_view(Arc::clone(&shared)).await;
             let quic_pool = Arc::clone(&shared.quic_pool);
+            let bw = Arc::clone(&shared.bw);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<QuicSession>(64);
             tokio::spawn(async move {
-                if let Err(e) = quic::endpoint(Arc::new(sock), certs, quic_pool, tx).await {
+                if let Err(e) = quic::endpoint(Arc::new(sock), certs, quic_pool, bw, tx).await {
                     ::log::error!("udp endpoint: {e}");
                 }
             });
@@ -460,7 +479,7 @@ async fn finish_tls(
         .max(flight.handshake_flight.len());
     let (rh, mut wh) = sock.into_split();
     write_plain(&mut wh, &flight.server_hello).await?;
-    let mut w = TlsWrite::new(wh, flight.server_hs);
+    let mut w = TlsWrite::new(wh, flight.server_hs, Arc::clone(&pool));
     w.write_handshake_flight_padded(&flight.handshake_flight, target)
         .await?;
     let mut r = TlsRead::new(rh, flight.client_hs, prefix, pool);
@@ -523,9 +542,9 @@ async fn vless_session(mut read: TlsRead, mut write: TlsWrite, shared: Arc<Share
     write.write_all(&vless::response_header()).await?;
     let rest = buf[req.header_len..].to_vec();
     if req.flow.is_empty() {
-        relay(read, write, dest, rest, false, uuid).await
+        relay(read, write, dest, rest, false, uuid, &shared).await
     } else {
-        relay(read, write, dest, rest, true, uuid).await
+        relay(read, write, dest, rest, true, uuid, &shared).await
     }
 }
 
@@ -556,18 +575,29 @@ async fn relay(
     rest: Vec<u8>,
     vision_on: bool,
     uuid: [u8; 16],
+    shared: &Shared,
 ) -> Result<()> {
+    let _share = shared.bw.join();
+    let pool = &shared.vless_pool;
+    let read_cap = shared.per_conn.clamp(1024, 8192);
     let (mut dr, mut dw) = dest.into_split();
     let last = Arc::new(std::sync::atomic::AtomicU64::new(millis()));
     let idle = Arc::clone(&last);
+    let bw = Arc::clone(&shared.bw);
     let up = async {
         let touch = Arc::clone(&last);
+        let bw = Arc::clone(&bw);
+        let mut inbuf = pool.alloc_wait(Class::B8).await;
+        let mut outbuf = pool.alloc_wait(Class::B16).await;
+        let mut up_pacer = Pacer::new();
+        let cap = read_cap.min(inbuf.capacity());
         if vision_on {
-            let mut unpad = Unpad::new(uuid);
+            let scratch = pool.alloc_wait(Class::B16).await;
+            let mut unpad = Unpad::with_block(uuid, scratch);
             if !rest.is_empty() {
-                let content = unpad.push(&rest)?;
-                if !content.is_empty() {
-                    dw.write_all(&content).await?;
+                let n = unpad.push_into(&rest, outbuf.buf_mut())?;
+                if n > 0 {
+                    dw.write_all(&outbuf.buf()[..n]).await?;
                     touch.store(millis(), Ordering::Relaxed);
                 }
                 if unpad.direct {
@@ -575,15 +605,16 @@ async fn relay(
                 }
             }
             loop {
-                let chunk = read.read_some().await?;
+                pace(&mut up_pacer, bw.up_share(), cap).await;
+                let n = read.read_into(&mut inbuf.buf_mut()[..cap]).await?;
                 touch.store(millis(), Ordering::Relaxed);
                 if read.is_direct() {
-                    dw.write_all(&chunk).await?;
+                    dw.write_all(&inbuf.buf()[..n]).await?;
                     continue;
                 }
-                let content = unpad.push(&chunk)?;
-                if !content.is_empty() {
-                    dw.write_all(&content).await?;
+                let m = unpad.push_into(&inbuf.buf()[..n], outbuf.buf_mut())?;
+                if m > 0 {
+                    dw.write_all(&outbuf.buf()[..m]).await?;
                 }
                 if unpad.direct {
                     read.start_direct();
@@ -594,42 +625,49 @@ async fn relay(
                 dw.write_all(&rest).await?;
             }
             loop {
-                let chunk = read.read_some().await?;
+                pace(&mut up_pacer, bw.up_share(), cap).await;
+                let n = read.read_into(&mut inbuf.buf_mut()[..cap]).await?;
                 touch.store(millis(), Ordering::Relaxed);
-                dw.write_all(&chunk).await?;
+                dw.write_all(&inbuf.buf()[..n]).await?;
             }
         }
     };
     let down = async {
         let touch = Arc::clone(&last);
-        let mut buf = shared_buf();
+        let bw = Arc::clone(&bw);
+        let mut buf = pool.alloc_wait(Class::B8).await;
+        let mut framed = pool.alloc_wait(Class::B16).await;
+        let mut down_pacer = Pacer::new();
+        let cap = read_cap.min(buf.capacity());
         if vision_on {
             let mut pad = Pad::new(uuid);
             loop {
-                let n = dr.read(&mut buf).await?;
+                let n = dr.read(&mut buf.buf_mut()[..cap]).await?;
                 if n == 0 {
                     break;
                 }
                 touch.store(millis(), Ordering::Relaxed);
+                pace(&mut down_pacer, bw.down_share(), n).await;
                 if write_is_direct(&pad) {
-                    write.write_all(&buf[..n]).await?;
+                    write.write_all(&buf.buf()[..n]).await?;
                     continue;
                 }
-                let complete = vision::is_complete_app_record(&buf[..n]);
-                let framed = pad.wrap(&buf[..n], complete)?;
-                write.write_all(&framed).await?;
+                let complete = vision::is_complete_app_record(&buf.buf()[..n]);
+                let m = pad.wrap_into(&buf.buf()[..n], complete, framed.buf_mut())?;
+                write.write_all(&framed.buf()[..m]).await?;
                 if pad.direct {
                     write.start_direct();
                 }
             }
         } else {
             loop {
-                let n = dr.read(&mut buf).await?;
+                let n = dr.read(&mut buf.buf_mut()[..cap]).await?;
                 if n == 0 {
                     break;
                 }
                 touch.store(millis(), Ordering::Relaxed);
-                write.write_all(&buf[..n]).await?;
+                pace(&mut down_pacer, bw.down_share(), n).await;
+                write.write_all(&buf.buf()[..n]).await?;
             }
         }
         Ok::<(), Error>(())
@@ -655,8 +693,13 @@ fn write_is_direct(pad: &Pad) -> bool {
     pad.direct
 }
 
-fn shared_buf() -> Vec<u8> {
-    vec![0u8; 8192]
+async fn pace(pacer: &mut Pacer, rate: u64, n: usize) {
+    let mut left = n;
+    while left > 0 {
+        let c = left.min(4096);
+        pacer.take(rate, c).await;
+        left -= c;
+    }
 }
 
 fn millis() -> u64 {
@@ -786,6 +829,7 @@ struct Hy2Udp {
     shared: Arc<Shared>,
     inner: Mutex<Hy2UdpInner>,
     permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    share: Mutex<Option<bw::Share>>,
 }
 
 struct Hy2UdpInner {
@@ -808,6 +852,7 @@ impl Hy2Udp {
                 socks: std::collections::HashMap::new(),
             }),
             permit: Mutex::new(None),
+            share: Mutex::new(None),
         }
     }
 
@@ -979,7 +1024,15 @@ async fn hy2_bidi(
                     })
                     .await
                     .map_err(|_| err!("egress"))?;
-                relay_quic(stream, dest, req.consumed, buf, egress).await?;
+                relay_quic(
+                    stream,
+                    dest,
+                    req.consumed,
+                    buf,
+                    egress,
+                    Arc::clone(&shared.quic_pool),
+                )
+                .await?;
             }
             Err(e) => {
                 let resp = crate::hy2::encode_tcp_response(0x01, &e.0, &[]);
@@ -1031,20 +1084,20 @@ async fn hy2_bidi(
                 // on the same connection see the flag already set.
                 if !authed.swap(true, Ordering::AcqRel) {
                     *udp.permit.lock().await = Some(p);
+                    *udp.share.lock().await = Some(shared.bw.join());
                 }
                 let id = stream.id;
-                let rate: u64 = String::from_utf8_lossy(cc).parse().unwrap_or(0);
-                if rate > 0 {
-                    egress.send(Egress::Rate(rate)).await.ok();
-                }
+                let declared: u64 = String::from_utf8_lossy(cc).parse().unwrap_or(0);
+                egress.send(Egress::Rate(declared)).await.ok();
                 let pad: String = util::random::<12>()
                     .iter()
                     .map(|b| (b'a' + (b % 26)) as char)
                     .collect();
+                let cc_rx = shared.bw.up_share().to_string();
                 let hdr = crate::h3::headers_frame(&[
                     (b":status", b"233"),
                     (b"hysteria-udp", b"true"),
-                    (b"hysteria-cc-rx", b"auto"),
+                    (b"hysteria-cc-rx", cc_rx.as_bytes()),
                     (b"hysteria-padding", pad.as_bytes()),
                 ]);
                 egress
@@ -1059,10 +1112,11 @@ async fn hy2_bidi(
             Err(_) => {
                 if authed.load(Ordering::Acquire) {
                     let id = stream.id;
+                    let cc_rx = shared.bw.up_share().to_string();
                     let hdr = crate::h3::headers_frame(&[
                         (b":status", b"233"),
                         (b"hysteria-udp", b"true"),
-                        (b"hysteria-cc-rx", b"auto"),
+                        (b"hysteria-cc-rx", cc_rx.as_bytes()),
                         (b"hysteria-padding", b"x"),
                     ]);
                     egress
@@ -1110,6 +1164,7 @@ async fn relay_quic(
     already: usize,
     first: Vec<u8>,
     egress: tokio::sync::mpsc::Sender<Egress>,
+    pool: Arc<Pool>,
 ) -> Result<()> {
     let (mut dr, mut dw) = dest.into_split();
     if first.len() > already {
@@ -1128,9 +1183,9 @@ async fn relay_quic(
         Ok::<(), Error>(())
     };
     let down = async {
-        let mut buf = vec![0u8; 8192];
+        let mut buf = pool.alloc_wait(Class::B8).await;
         loop {
-            let n = dr.read(&mut buf).await?;
+            let n = dr.read(buf.buf_mut()).await?;
             if n == 0 {
                 let _ = egress
                     .send(Egress::Stream {
@@ -1144,7 +1199,7 @@ async fn relay_quic(
             egress
                 .send(Egress::Stream {
                     id,
-                    data: buf[..n].to_vec(),
+                    data: buf.buf()[..n].to_vec(),
                     fin: false,
                 })
                 .await
