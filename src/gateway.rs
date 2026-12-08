@@ -11,8 +11,6 @@ use axum::http::{Request, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use instant_acme::{
@@ -27,7 +25,6 @@ use rustls::ServerConfig;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
-use x25519_dalek::{PublicKey, StaticSecret};
 
 const ACME_ALPN: &[u8] = b"acme-tls/1";
 const CAMOUFLAGE: &str = "<html><body><h1>Service is running.</h1></body></html>";
@@ -54,20 +51,6 @@ async fn fallback(uri: Uri) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
     Html(CAMOUFLAGE).into_response()
-}
-
-pub fn reality_keypair() -> (String, String) {
-    let mut bytes = [0u8; 32];
-    rustls::crypto::aws_lc_rs::default_provider()
-        .secure_random
-        .fill(&mut bytes)
-        .expect("system random");
-    let secret = StaticSecret::from(bytes);
-    let public = PublicKey::from(&secret);
-    (
-        URL_SAFE_NO_PAD.encode(secret.to_bytes()),
-        URL_SAFE_NO_PAD.encode(public.to_bytes()),
-    )
 }
 
 fn needs_renewal(not_after: i64, now: i64) -> bool {
@@ -151,7 +134,7 @@ fn write_cert_pair(dir: &Path, domain: &str, cert_pem: &str, key_pem: &str) -> R
     set_mode(dir, 0o750);
     let crt = dir.join(format!("{domain}.crt"));
     let key = dir.join(format!("{domain}.key"));
-    atomic_write(&key, key_pem.as_bytes(), 0o640)?;
+    atomic_write(&key, key_pem.as_bytes(), 0o600)?;
     atomic_write(&crt, cert_pem.as_bytes(), 0o644)?;
     Ok(())
 }
@@ -469,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn cert_files_are_group_readable() {
+    fn cert_files_are_private() {
         let dir = std::env::temp_dir().join(format!("nexus-certs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (pem, key) = acme_challenge_cert("files.example", &[3u8; 32]).unwrap();
@@ -480,18 +463,11 @@ mod tests {
             let crt = std::fs::metadata(dir.join("files.example.crt")).unwrap().permissions().mode() & 0o777;
             let key_mode = std::fs::metadata(dir.join("files.example.key")).unwrap().permissions().mode() & 0o777;
             assert_eq!(crt, 0o644);
-            assert_eq!(key_mode, 0o640);
+            assert_eq!(key_mode, 0o600);
         }
         let loaded = load_fresh(&dir, "files.example").unwrap();
         assert!(loaded.is_some());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reality_keypair_is_raw_x25519() {
-        let (private_key, public_key) = reality_keypair();
-        assert_eq!(URL_SAFE_NO_PAD.decode(private_key).unwrap().len(), 32);
-        assert_eq!(URL_SAFE_NO_PAD.decode(public_key).unwrap().len(), 32);
     }
 
     #[test]

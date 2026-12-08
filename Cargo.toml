@@ -35,9 +35,6 @@ hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 arc-swap = "1"
 x509-parser = "0.16"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-base64 = "0.22"
-sha2 = "0.10"
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]

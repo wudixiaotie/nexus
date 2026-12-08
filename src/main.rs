@@ -40,15 +40,13 @@ enum Commands {
         /// ACME directory URL
         #[arg(long, env = "NEXUS_ACME_DIRECTORY", default_value = "https://acme-v02.api.letsencrypt.org/directory")]
         acme_directory: String,
-        /// PEM certificate directory shared with shoes
+        /// PEM certificate directory
         #[arg(long, env = "NEXUS_CERT_DIR", default_value = "/var/lib/nexus/certs")]
         cert_dir: std::path::PathBuf,
         /// Force plaintext HTTP even when a domain is set
         #[arg(long)]
         http: bool,
     },
-    /// Print an X25519 Reality keypair (base64url, no padding)
-    RealityKey,
     /// Manage users
     User {
         #[command(subcommand)]
@@ -153,11 +151,6 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!("HTTPS on {addr} for {domain}");
                 gateway::serve_tls(addr, domain, acme_directory, cert_dir, app).await?;
             }
-        }
-        Commands::RealityKey => {
-            let (private_key, public_key) = gateway::reality_keypair();
-            println!("private_key={private_key}");
-            println!("public_key={public_key}");
         }
         Commands::User { action } => handle_user_cmd(&conn, action)?,
         Commands::Provider { action } => handle_provider_cmd(&conn, action).await?,
