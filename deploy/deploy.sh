@@ -260,18 +260,15 @@ echo "   [通过] Swap 已启用"
 echo "-> [6/11] 配置内核参数 (swappiness=20, fq, BBR)..."
 # 去掉的项：
 # - 禁用 IPv6。证书申请和域名解析可能用到 IPv6，协议栈保持打开，防火墙只放行邻居发现。
-# - 额外的 UDP 缓冲。Hysteria2 用进程自己的套接字，旧脚本也没有改这些项。
-sed -i '/vm.swappiness/d;/net.core.default_qdisc/d;/net.ipv4.tcp_congestion_control/d;/net.ipv4.tcp_rmem/d;/net.ipv4.tcp_wmem/d;/disable_ipv6/d;/net.core.rmem_max/d;/net.core.wmem_max/d' /etc/sysctl.conf
+# - 不把 net.core.rmem_max / wmem_max 写进 sysctl。正确性不依赖内核调参。
+#   进程自己申请约 7 MiB 的 UDP 缓冲；内核拒绝时打一条警告，和 quic-go 一样。
+sed -i '/vm.swappiness/d;/net.core.default_qdisc/d;/net.ipv4.tcp_congestion_control/d;/net.ipv4.tcp_rmem/d;/net.ipv4.tcp_wmem/d;/disable_ipv6/d' /etc/sysctl.conf
 cat << 'SYSCTL' >> /etc/sysctl.conf
 vm.swappiness = 20
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.tcp_rmem = 4096 87380 4194304
 net.ipv4.tcp_wmem = 4096 65536 4194304
-# 所有 Hy2 连接共用一个 UDP 套接字。默认约 208 KiB，几十条流就会把接收缓冲打满，
-# 内核丢包。丢掉的 TCP 响应会让客户端一直等，服务端也等不到请求。
-net.core.rmem_max = 4194304
-net.core.wmem_max = 4194304
 SYSCTL
 modprobe tcp_bbr 2>/dev/null || true
 modprobe sch_fq 2>/dev/null || true
@@ -290,8 +287,6 @@ check_sysctl net.core.default_qdisc fq
 check_sysctl net.ipv4.tcp_congestion_control bbr
 check_sysctl net.ipv4.tcp_rmem "4096 87380 4194304"
 check_sysctl net.ipv4.tcp_wmem "4096 65536 4194304"
-check_sysctl net.core.rmem_max 4194304
-check_sysctl net.core.wmem_max 4194304
 
 # 7. 常用命令别名
 echo "-> [7/11] 配置常用命令别名..."
@@ -343,6 +338,22 @@ else
 fi
 chmod 755 /etc/init.d/nexus
 grep -q '/usr/local/bin/nexus' /etc/init.d/nexus || die "OpenRC 服务文件不对"
+# Alpine 3.19+ OpenRC 会读 capabilities=。更老的版本没有这个变量，改给二进制 setcap。
+OPENRC_SH=""
+for f in /lib/rc/sh/openrc-run.sh /usr/libexec/rc/sh/openrc-run.sh /usr/share/openrc/support/sh/openrc-run.sh; do
+    if [ -f "$f" ]; then
+        OPENRC_SH="$f"
+        break
+    fi
+done
+if [ -n "$OPENRC_SH" ] && grep -q 'capabilities' "$OPENRC_SH"; then
+    echo "   [通过] OpenRC 支持 capabilities，SO_RCVBUFFORCE 由服务环境授予"
+else
+    echo "   OpenRC 未声明 capabilities，改用 setcap"
+    apk add -q libcap
+    setcap cap_net_admin,cap_net_bind_service+ep "$NEXUS" || die "setcap 失败"
+    echo "   [通过] setcap cap_net_admin,cap_net_bind_service"
+fi
 
 # 9. 只通过 nexus config 写入配置
 echo "-> [9/11] 写入域名、带宽、ACME 与用户..."
