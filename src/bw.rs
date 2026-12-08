@@ -8,14 +8,21 @@
 //! pacing sleep is capped at 5 ms, so a deadline computed while many flows
 //! were active does not keep the last flow slow after the others leave.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 pub struct TokenBucket {
     rate: f64,
     burst: f64,
     state: Mutex<BucketState>,
+    /// Waiters for an empty bucket, served first come first served.
+    queue: Mutex<VecDeque<u64>>,
+    next_id: AtomicU64,
+    turn: Notify,
 }
 
 struct BucketState {
@@ -36,6 +43,59 @@ impl TokenBucket {
                 tokens: burst,
                 last: Instant::now(),
             }),
+            queue: Mutex::new(VecDeque::new()),
+            next_id: AtomicU64::new(0),
+            turn: Notify::new(),
+        }
+    }
+
+    /// How long until `n` tokens are available: the deficit over the rate.
+    pub fn time_until(&self, n: usize, now: Instant) -> Duration {
+        if self.rate <= 0.0 {
+            return Duration::from_millis(50);
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dt = now.saturating_duration_since(st.last).as_secs_f64();
+        let tokens = (st.tokens + dt * self.rate).min(self.burst);
+        let need = (n as f64).min(self.burst) - tokens;
+        if need <= 0.0 {
+            return Duration::ZERO;
+        }
+        Duration::from_secs_f64(need / self.rate)
+    }
+
+    /// Wait for `n` tokens behind everyone already waiting (FIFO). The head
+    /// of the queue sleeps for exactly its deficit instead of polling.
+    pub async fn take_fifo(&self, n: usize) {
+        let n = n.min(self.burst as usize).max(1);
+        let empty = self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if empty && self.try_take(n) {
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(id);
+        // Leaves the queue on return or cancellation and wakes the next.
+        let _ticket = Ticket { bucket: self, id };
+        loop {
+            let turn = self.turn.notified();
+            tokio::pin!(turn);
+            turn.as_mut().enable();
+            let head = self.queue.lock().unwrap_or_else(|e| e.into_inner()).front() == Some(&id);
+            if head {
+                let now = Instant::now();
+                if self.try_take_at(n, now) {
+                    return;
+                }
+                let wait = self
+                    .time_until(n, now)
+                    .clamp(Duration::from_millis(1), Duration::from_millis(50));
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            turn.await;
         }
     }
 
@@ -79,15 +139,25 @@ impl TokenBucket {
         let mut left = n;
         while left > 0 {
             let chunk = left.min(4096);
-            loop {
-                if self.try_take(chunk) {
-                    break;
-                }
-                let wait = ((chunk as f64) / self.rate.max(1.0)).clamp(0.001, 0.02);
-                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
-            }
+            self.take_fifo(chunk).await;
             left -= chunk;
         }
+    }
+}
+
+struct Ticket<'a> {
+    bucket: &'a TokenBucket,
+    id: u64,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        let mut q = self.bucket.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = q.iter().position(|&x| x == self.id) {
+            q.remove(pos);
+        }
+        drop(q);
+        self.bucket.turn.notify_waiters();
     }
 }
 
@@ -193,9 +263,11 @@ impl Pacer {
         }
     }
 
-    /// Pace `n` bytes at a share that is re-read every chunk, then wait for
-    /// the process-wide bucket. The 5 ms cap is what lets a flow notice that
-    /// it is now alone.
+    /// Pace `n` bytes at a share that is re-read every chunk, then wait in
+    /// line for the process-wide bucket. The flow's own wait is its exact
+    /// pacer deficit, capped at 5 ms so a flow notices that it is now alone;
+    /// the bucket wait is FIFO and sized from the bucket's deficit, so an
+    /// empty bucket no longer means a 1 ms poll per waiter.
     pub async fn take_fair(&mut self, rate_of: impl Fn() -> u64, bucket: &TokenBucket, n: usize) {
         let mut left = n;
         while left > 0 {
@@ -203,8 +275,7 @@ impl Pacer {
             loop {
                 let rate = rate_of();
                 let now = Instant::now();
-                if bucket.can_fit_at(chunk, now) && self.allow(rate, chunk, now) {
-                    let _ = bucket.try_take_at(chunk, now);
+                if self.allow(rate, chunk, now) {
                     break;
                 }
                 let wait = self
@@ -213,6 +284,7 @@ impl Pacer {
                     .min(Duration::from_millis(5));
                 tokio::time::sleep(wait).await;
             }
+            bucket.take_fifo(chunk).await;
             left -= chunk;
         }
     }
@@ -275,6 +347,14 @@ impl Bandwidth {
     /// Bytes/s one flow that is actually receiving may use.
     pub fn up_share(&self) -> u64 {
         share(self.up_rate, self.up_demand.load(Ordering::Relaxed))
+    }
+
+    /// The rate told to a new Hy2 client as Hysteria-CC-RX: a share that
+    /// already counts the newcomer, so an idle server does not promise the
+    /// whole cap to every client that connects (H15). Uploads are paced
+    /// against `up` on the server side regardless.
+    pub fn up_share_for_new(&self) -> u64 {
+        share(self.up_rate, self.up_demand.load(Ordering::Relaxed) + 1)
     }
 }
 
@@ -363,5 +443,60 @@ mod tests {
         assert!(!b.try_take_at(1, t1));
         let t2 = t1 + Duration::from_millis(500);
         assert!(b.try_take_at(500, t2));
+    }
+
+    #[tokio::test]
+    async fn empty_bucket_waiters_are_served_in_arrival_order() {
+        let b = Arc::new(TokenBucket::new(100_000));
+        // Drain the burst so every waiter has to wait for refill.
+        while b.try_take(1000) {}
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for i in 0..5 {
+            let b = Arc::clone(&b);
+            let order = Arc::clone(&order);
+            tasks.push(tokio::spawn(async move {
+                b.take_fifo(2000).await;
+                order.lock().unwrap().push(i);
+            }));
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_waiter_does_not_block_the_queue() {
+        let b = Arc::new(TokenBucket::new(100_000));
+        while b.try_take(1000) {}
+        let b2 = Arc::clone(&b);
+        let first = tokio::spawn(async move { b2.take_fifo(8000).await });
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        first.abort();
+        let _ = first.await;
+        let t = Instant::now();
+        tokio::time::timeout(Duration::from_millis(500), b.take_fifo(1000))
+            .await
+            .expect("queue stuck behind a cancelled waiter");
+        assert!(t.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn time_until_is_the_deficit_over_the_rate() {
+        let b = TokenBucket::new(10_000);
+        let t0 = Instant::now();
+        while b.try_take_at(100, t0) {}
+        let w = b.time_until(1_000, t0);
+        assert!(w >= Duration::from_millis(90) && w <= Duration::from_millis(101), "{w:?}");
+    }
+
+    #[test]
+    fn cc_rx_for_a_new_client_counts_it_among_the_uploaders() {
+        let bw = Bandwidth::new(1_000_000, 1_000_000);
+        assert_eq!(bw.up_share_for_new(), 1_000_000);
+        let _a = bw.want_up();
+        assert_eq!(bw.up_share_for_new(), 500_000);
     }
 }
