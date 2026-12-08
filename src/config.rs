@@ -21,7 +21,8 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::crypto::{self, x25519_public};
@@ -512,6 +513,43 @@ fn take_blob(buf: &mut &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Exclusive lock on `<db>.lock`, held across a read-modify-write of the
+/// DB so the CLI and the daemon's ACME renewal cannot lose each other's
+/// changes (M12). Released on drop.
+pub struct DbLock {
+    _file: File,
+}
+
+impl DbLock {
+    pub fn acquire(path: &Path) -> Result<DbLock> {
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(dir)?;
+            }
+        }
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".lock");
+        let lock_path = path.with_file_name(name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)?;
+        // Same owner as the DB, so a root CLI run does not lock the daemon out.
+        if let Ok(meta) = fs::metadata(path) {
+            let _ = std::os::unix::fs::fchown(&file, Some(meta.uid()), Some(meta.gid()));
+        }
+        udpbuf::flock_exclusive(file.as_raw_fd())?;
+        Ok(DbLock { _file: file })
+    }
+}
+
+/// Write `data` to `path` atomically: a uniquely named temp file (O_EXCL)
+/// in the same directory, fsync, rename, fsync the directory. An existing
+/// file's owner and group are kept (H14): a root `nexus config ...` must
+/// not leave the daemon's DB as root:root 0600.
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
@@ -519,18 +557,34 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
     }
+    let owner = fs::metadata(path).ok().map(|m| (m.uid(), m.gid()));
     let tmp = tmp_path(path);
-    {
+    let written = (|| -> Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
+        if let Some((uid, gid)) = owner {
+            let me = f.metadata()?;
+            if me.uid() != uid || me.gid() != gid {
+                std::os::unix::fs::fchown(&f, Some(uid), Some(gid)).map_err(|e| {
+                    err!("cannot keep the database owner {uid}:{gid} ({e}); run as that user")
+                })?;
+            }
+        }
         f.write_all(data)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
@@ -542,12 +596,18 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        hex_encode(&util::random::<6>())
+    ));
     path.with_file_name(name)
 }
 
 pub fn cmd_set_domain(path: &Path, domain: &str) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     if !util::valid_domain(domain) {
         return Err(err!("invalid domain"));
     }
@@ -559,6 +619,7 @@ pub fn cmd_set_domain(path: &Path, domain: &str) -> Result<()> {
 }
 
 pub fn cmd_gen_reality(path: &Path, force: bool) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     let mut cfg = load_or_empty(path)?;
     if cfg.reality_sk.is_some() && !force {
         println!("reality already set");
@@ -581,6 +642,7 @@ pub fn cmd_gen_reality(path: &Path, force: bool) -> Result<()> {
 }
 
 pub fn cmd_gen_user(path: &Path, name: &str, force: bool) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     if !util::valid_name(name) {
         return Err(err!("invalid user name"));
     }
@@ -604,6 +666,7 @@ pub fn cmd_gen_user(path: &Path, name: &str, force: bool) -> Result<()> {
 }
 
 pub fn cmd_rm_user(path: &Path, name: &str) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     let mut cfg = Config::load(path)?;
     let before = cfg.users.len();
     cfg.users.retain(|u| u.name != name);
@@ -616,6 +679,7 @@ pub fn cmd_rm_user(path: &Path, name: &str) -> Result<()> {
 }
 
 pub fn cmd_set_bandwidth(path: &Path, up: &str, down: &str) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     let up = limit::parse_rate(up)?;
     let down = limit::parse_rate(down)?;
     if up == 0 || down == 0 {
@@ -630,6 +694,7 @@ pub fn cmd_set_bandwidth(path: &Path, up: &str, down: &str) -> Result<()> {
 }
 
 pub fn cmd_set_limit(path: &Path, key: &str, value: &str) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     let mut cfg = load_or_empty(path)?;
     match key {
         "fraction" => cfg.limits.fraction_ppm = Some(limit::parse_fraction(value)?),
@@ -669,6 +734,7 @@ pub fn cmd_check(path: &Path) -> Result<()> {
 }
 
 pub fn cmd_set_acme_email(path: &Path, email: &str) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     if !email.contains('@') || email.contains(['"', '\\', ' ']) {
         return Err(err!("invalid acme email"));
     }
@@ -680,6 +746,7 @@ pub fn cmd_set_acme_email(path: &Path, email: &str) -> Result<()> {
 }
 
 pub fn cmd_set_acme_directory(path: &Path, url: &str) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     if !url.starts_with("https://") {
         return Err(err!("acme directory must be an https URL"));
     }
@@ -691,6 +758,7 @@ pub fn cmd_set_acme_directory(path: &Path, url: &str) -> Result<()> {
 }
 
 pub fn cmd_del_acme_email(path: &Path) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     let mut cfg = Config::load(path)?;
     cfg.acme_email = None;
     cfg.store(path)?;
@@ -699,6 +767,7 @@ pub fn cmd_del_acme_email(path: &Path) -> Result<()> {
 }
 
 pub fn cmd_del_acme_directory(path: &Path) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     let mut cfg = Config::load(path)?;
     cfg.acme_directory = None;
     cfg.store(path)?;
@@ -707,6 +776,7 @@ pub fn cmd_del_acme_directory(path: &Path) -> Result<()> {
 }
 
 pub fn cmd_del_limit(path: &Path, key: &str) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
     let mut cfg = Config::load(path)?;
     match key {
         "fraction" => cfg.limits.fraction_ppm = None,
@@ -929,4 +999,24 @@ mod tests {
         assert!(cfg.cert_needs_renewal(70)); // 20 left, 60 < 90
         assert!(cfg.cert_needs_renewal(90));
     }
+
+    #[test]
+    fn db_lock_serializes_writers() {
+        let dir = std::env::temp_dir().join(format!("nexus-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("nexus.db");
+        let held = super::DbLock::acquire(&db).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let db2 = db.clone();
+        let t = std::thread::spawn(move || {
+            let _l = super::DbLock::acquire(&db2).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "second writer got in");
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("lock released");
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

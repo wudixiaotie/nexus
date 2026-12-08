@@ -1,4 +1,4 @@
-//! Linux socket-buffer helper.
+//! Linux syscall helpers: socket buffers and file locks.
 //!
 //! `SO_RCVBUFFORCE` / `SO_SNDBUFFORCE` have no safe wrapper. They live here so
 //! the nexus crate can keep `forbid(unsafe_code)`.
@@ -58,5 +58,20 @@ fn get_int(fd: RawFd, opt: libc::c_int) -> io::Result<i32> {
         Ok(val)
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+/// Block until this process holds an exclusive `flock` on `fd`. Released
+/// when the file is closed. Used to serialise writers of the config DB.
+pub fn flock_exclusive(fd: RawFd) -> io::Result<()> {
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
     }
 }

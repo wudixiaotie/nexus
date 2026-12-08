@@ -43,7 +43,9 @@ mimalloc = { version = "0.1", default-features = false }
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# unwind, not abort (H13): a panic in one connection task is caught by tokio
+# and ends that task only, instead of taking every session down with it.
+panic = "unwind"
 strip = true
 
 [profile.dev]

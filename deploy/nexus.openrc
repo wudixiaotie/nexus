@@ -18,6 +18,11 @@ command_user="nexus:nexus"
 supervisor=supervise-daemon
 capabilities="^cap_net_admin,^cap_net_bind_service"
 supervise_daemon_args="--stdout /dev/null --stderr /dev/null"
+# Restart after a crash, backing off, and never give up (C9/C10).
+respawn_delay=2
+respawn_max=0
+# One fd per TCP client, outbound socket and Hy2 UDP session.
+rc_ulimit="-n 65536"
 
 # Traffic buffers come from an internal pool. mimalloc still owns the
 # connection objects; these keep it from holding onto freed arenas.
