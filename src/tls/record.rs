@@ -16,13 +16,30 @@ use crate::{Error, Result};
 
 const MAX_PLAIN: usize = 8192;
 
+/// Handshake-message length used to size Reality records before a Let's
+/// Encrypt chain exists. It covers a typical P-384 leaf, one intermediate,
+/// encrypted extensions, CertificateVerify, and Finished.
+pub const FALLBACK_FLIGHT_TARGET: usize = 3072;
+
 pub fn seal_record(keys: &TrafficKeys, seq: u64, content_type: u8, plain: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    if plain.len() > MAX_PLAIN {
+    seal_record_padded(keys, seq, content_type, plain, 0, out)
+}
+
+pub fn seal_record_padded(
+    keys: &TrafficKeys,
+    seq: u64,
+    content_type: u8,
+    plain: &[u8],
+    pad: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if plain.len() + pad > 16384 {
         return Err(err!("record plaintext too large"));
     }
-    let mut inner = Vec::with_capacity(plain.len() + 1);
+    let mut inner = Vec::with_capacity(plain.len() + 1 + pad);
     inner.extend_from_slice(plain);
     inner.push(content_type);
+    inner.resize(inner.len() + pad, 0);
     let nonce = crypto::traffic_nonce(&keys.iv, seq);
     let ct_len = (inner.len() + 16) as u16;
     let header = [0x17, 0x03, 0x03, (ct_len >> 8) as u8, ct_len as u8];
@@ -60,20 +77,47 @@ pub fn open_record<'a>(keys: &TrafficKeys, seq: u64, record: &'a mut [u8]) -> Re
 
 /// Encrypt `messages` as one or more handshake records.
 pub fn seal_records(keys: &TrafficKeys, seq0: u64, content_type: u8, messages: &[u8]) -> Result<(Vec<u8>, u64)> {
+    seal_records_padded(keys, seq0, content_type, messages, messages.len())
+}
+
+/// Seal `messages`, padding TLS inner plaintext so the on-wire record lengths
+/// match a flight whose handshake messages are `target_plain` bytes long.
+pub fn seal_records_padded(
+    keys: &TrafficKeys,
+    seq0: u64,
+    content_type: u8,
+    messages: &[u8],
+    target_plain: usize,
+) -> Result<(Vec<u8>, u64)> {
+    let target = target_plain.max(messages.len()).max(1);
     let mut out = Vec::new();
     let mut seq = seq0;
     let mut off = 0;
-    if messages.is_empty() {
-        seal_record(keys, seq, content_type, &[], &mut out)?;
-        return Ok((out, seq + 1));
-    }
-    while off < messages.len() {
-        let n = (messages.len() - off).min(MAX_PLAIN);
-        seal_record(keys, seq, content_type, &messages[off..off + n], &mut out)?;
+    while off < target {
+        let chunk = (target - off).min(MAX_PLAIN);
+        let start = off.min(messages.len());
+        let end = (off + chunk).min(messages.len());
+        let content = if start < end { &messages[start..end] } else { &[] };
+        let pad = chunk - content.len();
+        seal_record_padded(keys, seq, content_type, content, pad, &mut out)?;
         seq += 1;
-        off += n;
+        off += chunk;
     }
     Ok((out, seq))
+}
+
+pub fn record_lengths(wire: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 5 <= wire.len() {
+        let n = 5 + u16::from_be_bytes([wire[i + 3], wire[i + 4]]) as usize;
+        if i + n > wire.len() {
+            break;
+        }
+        out.push(n);
+        i += n;
+    }
+    out
 }
 
 pub struct TlsRead {
@@ -225,7 +269,11 @@ impl TlsWrite {
     }
 
     pub async fn write_handshake_flight(&mut self, messages: &[u8]) -> Result<()> {
-        let (bytes, seq) = seal_records(&self.keys, self.seq, 0x16, messages)?;
+        self.write_handshake_flight_padded(messages, messages.len()).await
+    }
+
+    pub async fn write_handshake_flight_padded(&mut self, messages: &[u8], target: usize) -> Result<()> {
+        let (bytes, seq) = seal_records_padded(&self.keys, self.seq, 0x16, messages, target)?;
         self.seq = seq;
         self.sock.write_all(&bytes).await?;
         Ok(())
@@ -291,6 +339,19 @@ mod tests {
         let (ct, pt) = open_record(&keys, 7, &mut a).unwrap();
         assert_eq!(ct, 0x17);
         assert_eq!(pt, b"vision");
+    }
+
+    #[test]
+    fn padded_flights_share_record_lengths() {
+        let keys = TrafficKeys::from_secret([9u8; 32], false).unwrap();
+        let short = seal_records_padded(&keys, 0, 0x16, b"reality-cert", FALLBACK_FLIGHT_TARGET).unwrap();
+        let long = vec![7u8; FALLBACK_FLIGHT_TARGET];
+        let full = seal_records_padded(&keys, 0, 0x16, &long, FALLBACK_FLIGHT_TARGET).unwrap();
+        assert_eq!(record_lengths(&short.0), record_lengths(&full.0));
+        let mut wire = short.0.clone();
+        let (ct, pt) = open_record(&keys, 0, &mut wire).unwrap();
+        assert_eq!(ct, 0x16);
+        assert_eq!(pt, b"reality-cert");
     }
 
     fn wire_len_first(w: &[u8]) -> usize {

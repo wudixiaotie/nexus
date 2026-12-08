@@ -41,7 +41,8 @@ pub struct Shared {
     pub users: RwLock<Vec<crate::config::User>>,
     pub reality: Identity,
     pub replay: Mutex<Replay>,
-    pub pool: Arc<Pool>,
+    pub vless_pool: Arc<Pool>,
+    pub quic_pool: Arc<Pool>,
     pub hs: Arc<Semaphore>,
     pub vless: Arc<Semaphore>,
     pub hy2: Arc<Semaphore>,
@@ -61,6 +62,21 @@ pub async fn serve(opts: Opts) -> Result<()> {
     let cfg = Config::load(&opts.db)?;
     cfg.integrity()?;
     let shared = Arc::new(Shared::from_config(opts, cfg)?);
+    if crate::timer::clock_looks_wrong(util::now_unix()) {
+        ::log::warn!(
+            "system clock is before this binary was built; Reality's ±60s check and ACME need NTP (chrony)"
+        );
+    }
+    let refresh = Arc::clone(&shared);
+    tokio::spawn(async move {
+        loop {
+            match refresh.dns.lookup(&refresh.domain).await {
+                Ok(ips) => refresh.guard.set_domain_ips(ips),
+                Err(e) => ::log::debug!("domain resolve: {e}"),
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
     let tcp = TcpListener::bind(shared.listen).await?;
     let bound = tcp.local_addr()?;
     // UDP uses the port the kernel actually assigned (tests pass port 0).
@@ -111,7 +127,8 @@ impl Shared {
             users: RwLock::new(cfg.users),
             reality: Identity::generate(),
             replay: Mutex::new(Replay::new()),
-            pool: Pool::new(crate::pool::BUDGET),
+            vless_pool: Pool::new(crate::pool::VLESS_BUDGET),
+            quic_pool: Pool::new(crate::pool::QUIC_BUDGET),
             hs: Arc::new(Semaphore::new(32)),
             vless: Arc::new(Semaphore::new(128)),
             hy2: Arc::new(Semaphore::new(32)),
@@ -140,9 +157,10 @@ async fn spawn_udp(shared: Arc<Shared>, addr: SocketAddr) {
         Ok(sock) => {
             ::log::info!("udp {addr}");
             let certs = certs_view(Arc::clone(&shared));
+            let quic_pool = Arc::clone(&shared.quic_pool);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<QuicSession>(8);
             tokio::spawn(async move {
-                if let Err(e) = quic::endpoint(Arc::new(sock), certs, None, tx).await {
+                if let Err(e) = quic::endpoint(Arc::new(sock), certs, quic_pool, tx).await {
                     ::log::error!("udp endpoint: {e}");
                 }
             });
@@ -251,7 +269,7 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
     };
     let incoming = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        clienthello::take_hello(sock, peer, &shared.pool),
+        clienthello::take_hello(sock, peer, &shared.vless_pool),
     )
     .await
     {
@@ -267,7 +285,7 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
             if ch.domain.eq_ignore_ascii_case(&shared.domain) {
                 let key = handshake::p384_from_pkcs8(&ch.key_pkcs8)?;
                 let id = ServerIdentity::P384 { key, chain: vec![ch.cert] };
-                let _ = finish_tls(incoming.sock, incoming.prefix, &hello, &id, Some(b"acme-tls/1"), Arc::clone(&shared.pool)).await?;
+                let _ = finish_tls(incoming.sock, incoming.prefix, &hello, &id, Some(b"acme-tls/1"), Arc::clone(&shared.vless_pool), None).await?;
                 drop(permit);
                 return Ok(());
             }
@@ -295,7 +313,8 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
                 key: shared.reality.signing_key().clone(),
                 cert,
             };
-            let (r, w) = finish_tls(incoming.sock, incoming.prefix, &hello, &id, None, Arc::clone(&shared.pool)).await?;
+            let target = fallback_flight_len(&shared, &hello).await.max(flight_len_of_reality(&hello, &shared).await);
+            let (r, w) = finish_tls(incoming.sock, incoming.prefix, &hello, &id, None, Arc::clone(&shared.vless_pool), Some(target)).await?;
             let res = vless_session(r, w, Arc::clone(&shared)).await;
             drop(vpermit);
             return res;
@@ -310,11 +329,38 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
         let id = ServerIdentity::P384 { key, chain: snap.chain.clone() };
         let alpn: &[u8] = if hello.offers_alpn(b"h2") { b"h2" } else { b"http/1.1" };
         let chosen = if hello.alpn.is_empty() { None } else { Some(alpn) };
-        let (r, w) = finish_tls(incoming.sock, incoming.prefix, &hello, &id, chosen, Arc::clone(&shared.pool)).await?;
+        let target = fallback_flight_len(&shared, &hello).await.max(flight_len_of_reality(&hello, &shared).await);
+        let (r, w) = finish_tls(incoming.sock, incoming.prefix, &hello, &id, chosen, Arc::clone(&shared.vless_pool), Some(target)).await?;
         let speak = if hello.offers_alpn(b"h2") { b"h2".as_slice() } else { b"http/1.1".as_slice() };
         return serve_page(speak, r, w).await;
     }
     Ok(())
+}
+
+async fn fallback_flight_len(shared: &Shared, hello: &ClientHello) -> usize {
+    let Some(snap) = shared.cert.read().await.clone() else {
+        return crate::tls::FALLBACK_FLIGHT_TARGET;
+    };
+    let Ok(key) = handshake::p384_from_pkcs8(&snap.key_pkcs8) else {
+        return crate::tls::FALLBACK_FLIGHT_TARGET;
+    };
+    let id = ServerIdentity::P384 { key, chain: snap.chain.clone() };
+    let alpn: &[u8] = if hello.offers_alpn(b"h2") { b"h2" } else { b"http/1.1" };
+    let chosen = if hello.alpn.is_empty() { None } else { Some(alpn) };
+    handshake::accept(hello, &id, chosen, None)
+        .map(|f| f.handshake_flight.len())
+        .unwrap_or(crate::tls::FALLBACK_FLIGHT_TARGET)
+}
+
+async fn flight_len_of_reality(hello: &ClientHello, shared: &Shared) -> usize {
+    let cert = shared.reality.cert_for(&[0u8; 32]);
+    let id = ServerIdentity::Ed25519 {
+        key: shared.reality.signing_key().clone(),
+        cert,
+    };
+    handshake::accept(hello, &id, None, None)
+        .map(|f| f.handshake_flight.len())
+        .unwrap_or(0)
 }
 
 async fn finish_tls(
@@ -324,12 +370,14 @@ async fn finish_tls(
     id: &ServerIdentity,
     alpn: Option<&[u8]>,
     pool: Arc<Pool>,
+    pad_to: Option<usize>,
 ) -> Result<(TlsRead, TlsWrite)> {
     let flight = handshake::accept(hello, id, alpn, None)?;
+    let target = pad_to.unwrap_or(flight.handshake_flight.len()).max(flight.handshake_flight.len());
     let (rh, mut wh) = sock.into_split();
     write_plain(&mut wh, &flight.server_hello).await?;
     let mut w = TlsWrite::new(wh, flight.server_hs);
-    w.write_handshake_flight(&flight.handshake_flight).await?;
+    w.write_handshake_flight_padded(&flight.handshake_flight, target).await?;
     let mut r = TlsRead::new(rh, flight.client_hs, prefix, pool);
     let fin = read_handshake_message(&mut r).await?;
     handshake::verify_client_finished(&flight.client_hs.secret, &flight.transcript_hash, &fin)?;
@@ -600,7 +648,9 @@ fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()> {
-    // Open the three HTTP/3 unidirectional streams.
+    // HTTP/3 requires a control stream and the two QPACK streams. The client
+    // is allowed exactly those three unidirectional streams (ids 2, 6, 10);
+    // anything further is rejected by the QUIC layer.
     send_uni(&session.egress, 3, &{
         let mut b = crate::h3::uni_stream_header(0);
         b.extend(crate::h3::settings_frame());
@@ -608,34 +658,150 @@ async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()
     }).await?;
     send_uni(&session.egress, 7, &crate::h3::uni_stream_header(0x02)).await?;
     send_uni(&session.egress, 11, &crate::h3::uni_stream_header(0x03)).await?;
-    let mut authed = false;
-    let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
-    let mut rate: u64 = 0;
+    let authed = Arc::new(AtomicBool::new(false));
+    let udp = Arc::new(Hy2Udp::new(session.egress.clone(), Arc::clone(&shared)));
     while let Some(ev) = session.ingress.recv().await {
         match ev {
             Ingress::Bidi(stream) => {
                 let s = Arc::clone(&shared);
                 let egress = session.egress.clone();
-                let was = authed;
+                let flag = Arc::clone(&authed);
+                let udp = Arc::clone(&udp);
                 tokio::spawn(async move {
-                    if let Err(e) = hy2_bidi(stream, s, egress, was, None).await {
+                    if let Err(e) = hy2_bidi(stream, s, egress, flag, udp).await {
                         ::log::debug!("hy2 stream {e}");
                     }
                 });
-                let _ = (&mut authed, &mut rate, &mut permit);
             }
             Ingress::Uni(_) => {}
             Ingress::Datagram(d) => {
-                if authed {
-                    if let Ok(msg) = crate::hy2::parse_udp(&d) {
-                        let _ = msg;
-                    }
+                if authed.load(Ordering::Acquire) {
+                    udp.push_client(d).await;
                 }
             }
         }
     }
-    let _ = rate;
     Ok(())
+}
+
+struct Hy2Udp {
+    egress: tokio::sync::mpsc::Sender<Egress>,
+    shared: Arc<Shared>,
+    inner: Mutex<Hy2UdpInner>,
+    permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+struct Hy2UdpInner {
+    reassembly: crate::hy2::Reassembly,
+    socks: std::collections::HashMap<u32, UdpSession>,
+}
+
+struct UdpSession {
+    sock: Arc<tokio::net::UdpSocket>,
+    addr: String,
+}
+
+impl Hy2Udp {
+    fn new(egress: tokio::sync::mpsc::Sender<Egress>, shared: Arc<Shared>) -> Self {
+        Hy2Udp {
+            egress,
+            shared,
+            inner: Mutex::new(Hy2UdpInner {
+                reassembly: crate::hy2::Reassembly::new(),
+                socks: std::collections::HashMap::new(),
+            }),
+            permit: Mutex::new(None),
+        }
+    }
+
+    async fn push_client(&self, raw: Vec<u8>) {
+        let msg = match crate::hy2::parse_udp(&raw) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let session = msg.session;
+        let assembled = {
+            let mut g = self.inner.lock().await;
+            match g.reassembly.push(msg, std::time::Instant::now()) {
+                Ok(v) => v,
+                Err(_) => return,
+            }
+        };
+        let Some((addr, payload)) = assembled else { return };
+        if self.ensure_socket(session, &addr).await.is_err() {
+            return;
+        }
+        let sock = {
+            let g = self.inner.lock().await;
+            g.socks.get(&session).map(|s| s.sock.clone())
+        };
+        if let Some(sock) = sock {
+            let _ = sock.send(&payload).await;
+        }
+    }
+
+    async fn ensure_socket(&self, session: u32, addr: &str) -> Result<()> {
+        {
+            let g = self.inner.lock().await;
+            if let Some(existing) = g.socks.get(&session) {
+                if existing.addr == addr {
+                    return Ok(());
+                }
+            }
+        }
+        let (host, port) = crate::hy2::split_host_port(addr)?;
+        let ips = self.shared.dns.lookup(host).await?;
+        let mut last = err!("udp no address");
+        for ip in ips {
+            if !self.shared.guard.allowed(ip) {
+                last = err!("blocked {ip}");
+                continue;
+            }
+            let bind = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+            let sock = match tokio::net::UdpSocket::bind(bind).await {
+                Ok(s) => s,
+                Err(e) => {
+                    last = e.into();
+                    continue;
+                }
+            };
+            if let Err(e) = sock.connect((ip, port)).await {
+                last = e.into();
+                continue;
+            }
+            let sock = Arc::new(sock);
+            let reader = Arc::clone(&sock);
+            let egress = self.egress.clone();
+            let addr_owned = addr.to_string();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 1500];
+                loop {
+                    let Ok(n) = reader.recv(&mut buf).await else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    let msg = crate::hy2::UdpMessage {
+                        session,
+                        packet_id: 0,
+                        frag_id: 0,
+                        frag_count: 1,
+                        addr: addr_owned.clone(),
+                        data: buf[..n].to_vec(),
+                    };
+                    let _ = egress.send(Egress::Datagram(crate::hy2::encode_udp(&msg))).await;
+                }
+            });
+            self.inner.lock().await.socks.insert(
+                session,
+                UdpSession {
+                    sock,
+                    addr: addr.to_string(),
+                },
+            );
+            return Ok(());
+        }
+        Err(last)
+    }
 }
 
 async fn send_uni(tx: &tokio::sync::mpsc::Sender<Egress>, id: u64, data: &[u8]) -> Result<()> {
@@ -647,8 +813,8 @@ async fn hy2_bidi(
     mut stream: quic::StreamOut,
     shared: Arc<Shared>,
     egress: tokio::sync::mpsc::Sender<Egress>,
-    _authed: bool,
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    authed: Arc<AtomicBool>,
+    udp: Arc<Hy2Udp>,
 ) -> Result<()> {
     let mut buf = Vec::new();
     while buf.len() < 1 {
@@ -663,6 +829,15 @@ async fn hy2_bidi(
         Err(_) => return Ok(()),
     };
     if typ == crate::hy2::TCP_REQUEST {
+        let start = std::time::Instant::now();
+        while !authed.load(Ordering::Acquire) {
+            if start.elapsed() > Duration::from_secs(5) {
+                let resp = crate::hy2::encode_tcp_response(0x01, "unauthorized", &[]);
+                egress.send(Egress::Stream { id: stream.id, data: resp, fin: true }).await.ok();
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         // Wait until more bytes arrive, then proxy.
         while crate::hy2::parse_tcp_request(&buf)?.is_none() {
             let Some(chunk) = stream.recv.recv().await else { return Ok(()) };
@@ -713,11 +888,12 @@ async fn hy2_bidi(
     if ok {
         match shared.hy2.clone().try_acquire_owned() {
             Ok(p) => {
-                // Hold the permit by leaking it into a task that lives as
-                // long as the stream side. The connection-level limit is the
-                // semaphore itself; dropping `p` at the end of this function
-                // would release too soon, so we forget it into the session
-                // by spawning a waiter on the stream recv closing.
+                // One permit per QUIC connection, held until this session
+                // task drops the Arc that owns it. Subsequent /auth retries
+                // on the same connection see the flag already set.
+                if !authed.swap(true, Ordering::AcqRel) {
+                    *udp.permit.lock().await = Some(p);
+                }
                 let id = stream.id;
                 let rate: u64 = String::from_utf8_lossy(cc).parse().unwrap_or(0);
                 if rate > 0 {
@@ -731,9 +907,21 @@ async fn hy2_bidi(
                     (b"hysteria-padding", pad.as_bytes()),
                 ]);
                 egress.send(Egress::Stream { id, data: hdr, fin: true }).await.ok();
-                std::mem::forget(p);
             }
-            Err(_) => serve_h3_404(&egress, stream.id).await?,
+            Err(_) => {
+                if authed.load(Ordering::Acquire) {
+                    let id = stream.id;
+                    let hdr = crate::h3::headers_frame(&[
+                        (b":status", b"233"),
+                        (b"hysteria-udp", b"true"),
+                        (b"hysteria-cc-rx", b"auto"),
+                        (b"hysteria-padding", b"x"),
+                    ]);
+                    egress.send(Egress::Stream { id, data: hdr, fin: true }).await.ok();
+                } else {
+                    serve_h3_404(&egress, stream.id).await?;
+                }
+            }
         }
     } else {
         serve_h3_404(&egress, stream.id).await?;

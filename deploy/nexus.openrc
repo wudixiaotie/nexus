@@ -17,7 +17,9 @@ supervise_daemon_args="--stdout /dev/null --stderr /dev/null"
 export MIMALLOC_PURGE_DELAY=100
 export MIMALLOC_ARENA_EAGER_COMMIT=0
 
+# Reality's ±60s timestamp check and ACME both require a correct clock.
+# Install and enable chrony (or another NTP client) before this service.
 depend() {
     need net
-    after firewall
+    after firewall chronyd
 }

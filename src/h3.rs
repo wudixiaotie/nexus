@@ -77,6 +77,13 @@ pub fn frame(typ: u64, payload: &[u8]) -> Vec<u8> {
     o
 }
 
+/// Client-initiated unidirectional streams the server accepts: HTTP/3
+/// control (0), QPACK encoder (2), and QPACK decoder (3). Any other type
+/// is ignored. The QUIC transport parameter allows exactly three of them.
+pub fn uni_type_ok(stream_type: u64) -> bool {
+    matches!(stream_type, 0x00 | 0x02 | 0x03)
+}
+
 /// Stream type prefixes the control stream. 0x00 control, 0x02 encoder, 0x03 decoder.
 pub fn uni_stream_header(stream_type: u64) -> Vec<u8> {
     let mut o = Vec::new();
@@ -87,6 +94,15 @@ pub fn uni_stream_header(stream_type: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uni_types_are_the_h3_trio() {
+        assert!(uni_type_ok(0x00));
+        assert!(uni_type_ok(0x02));
+        assert!(uni_type_ok(0x03));
+        assert!(!uni_type_ok(0x01));
+        assert!(!uni_type_ok(0x21));
+    }
 
     #[test]
     fn headers_roundtrip_shape() {

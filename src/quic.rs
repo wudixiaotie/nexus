@@ -18,6 +18,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, RwLock};
 
 use crate::crypto::{self, TrafficKeys};
+use crate::pool::{Pool, Reservation};
+use crate::timer::QUIC_IDLE_MS;
 use crate::tls::clienthello::ClientHello;
 use crate::tls::handshake::{self, ServerFlight, ServerIdentity};
 use crate::util::{self, varint_parse, varint_write};
@@ -195,16 +197,26 @@ struct Opened {
     key_phase: bool,
 }
 
-fn open_datagram(buf: &[u8], spaces: &[Option<TrafficKeys>; 3], dcid_len_hint: usize) -> Result<Vec<Opened>> {
+fn open_datagram(
+    buf: &[u8],
+    spaces: &[Option<TrafficKeys>; 3],
+    expected: &[u64; 3],
+    dcid_len_hint: usize,
+) -> Result<Vec<Opened>> {
     let mut out = Vec::new();
     let mut off = 0;
     while off < buf.len() {
         if buf[off] & 0x80 != 0 {
-            let (pkt, n) = open_long(&buf[off..], spaces)?;
+            let (pkt, n) = open_long(&buf[off..], spaces, expected)?;
             off += n;
             out.push(pkt);
         } else {
-            let pkt = open_short(&buf[off..], dcid_len_hint, spaces[2].as_ref().ok_or_else(|| err!("no app keys"))?)?;
+            let pkt = open_short(
+                &buf[off..],
+                dcid_len_hint,
+                spaces[2].as_ref().ok_or_else(|| err!("no app keys"))?,
+                expected[2],
+            )?;
             out.push(pkt);
             break;
         }
@@ -212,7 +224,7 @@ fn open_datagram(buf: &[u8], spaces: &[Option<TrafficKeys>; 3], dcid_len_hint: u
     Ok(out)
 }
 
-fn open_long(buf: &[u8], spaces: &[Option<TrafficKeys>; 3]) -> Result<(Opened, usize)> {
+fn open_long(buf: &[u8], spaces: &[Option<TrafficKeys>; 3], expected: &[u64; 3]) -> Result<(Opened, usize)> {
     if buf.len() < 6 {
         return Err(err!("long header short"));
     }
@@ -265,7 +277,7 @@ fn open_long(buf: &[u8], spaces: &[Option<TrafficKeys>; 3]) -> Result<(Opened, u
         return Err(err!("packet length"));
     }
     let keys = spaces[level as usize].as_ref().ok_or_else(|| err!("missing keys"))?;
-    let (pn, pn_len, payload) = decrypt_body(buf, pn_off, total, keys, true, 0)?;
+    let (pn, pn_len, payload) = decrypt_body(buf, pn_off, total, keys, true, expected[level as usize])?;
     Ok((
         Opened {
             level,
@@ -281,12 +293,12 @@ fn open_long(buf: &[u8], spaces: &[Option<TrafficKeys>; 3]) -> Result<(Opened, u
     ))
 }
 
-fn open_short(buf: &[u8], dcid_len: usize, keys: &TrafficKeys) -> Result<Opened> {
+fn open_short(buf: &[u8], dcid_len: usize, keys: &TrafficKeys, expected_pn: u64) -> Result<Opened> {
     if buf.len() < 1 + dcid_len + 20 {
         return Err(err!("short header short"));
     }
     let pn_off = 1 + dcid_len;
-    let (pn, _pn_len, payload) = decrypt_body(buf, pn_off, buf.len(), keys, false, 0)?;
+    let (pn, _pn_len, payload) = decrypt_body(buf, pn_off, buf.len(), keys, false, expected_pn)?;
     // key phase is bit 2 of the unprotected first byte. decrypt_body unmasks in a copy.
     Ok(Opened {
         level: Level::App,
@@ -467,11 +479,53 @@ fn parse_frames(mut buf: &[u8]) -> Result<Vec<Frame>> {
             out.push(Frame::Close { code: 0 });
             break;
         }
-        // Skip frames we do not act on but must consume: a conservative
-        // failure is better than desynchronising the packet.
-        return Err(err!("unsupported frame {b}"));
+        // Consume frames we do not act on so a NEW_CONNECTION_ID or
+        // PATH_CHALLENGE sitting in front of STREAM data does not drop it.
+        let rest = &buf[1..];
+        let used = match b {
+            0x04 => skip_varints(rest, 3)?,
+            0x05 | 0x15 => skip_varints(rest, 2)?,
+            0x07 => {
+                let (len, n) = varint_parse(rest)?;
+                let len = len as usize;
+                if rest.len() < n + len {
+                    return Err(err!("new token"));
+                }
+                n + len
+            }
+            0x12 | 0x13 | 0x14 | 0x16 | 0x17 | 0x19 => skip_varints(rest, 1)?,
+            0x18 => {
+                let n = skip_varints(rest, 2)?;
+                if rest.len() < n + 1 {
+                    return Err(err!("new connection id"));
+                }
+                let cid_len = rest[n] as usize;
+                let need = n + 1 + cid_len + 16;
+                if rest.len() < need {
+                    return Err(err!("new connection id"));
+                }
+                need
+            }
+            0x1a | 0x1b => {
+                if rest.len() < 8 {
+                    return Err(err!("path challenge"));
+                }
+                8
+            }
+            _ => return Err(err!("unsupported frame {b}")),
+        };
+        buf = &buf[1 + used..];
     }
     Ok(out)
+}
+
+fn skip_varints(buf: &[u8], n: usize) -> Result<usize> {
+    let mut i = 0;
+    for _ in 0..n {
+        let (_, k) = varint_parse(&buf[i..])?;
+        i += k;
+    }
+    Ok(i)
 }
 
 fn parse_ack(buf: &[u8]) -> Result<(Frame, usize)> {
@@ -500,9 +554,7 @@ fn parse_ack(buf: &[u8]) -> Result<(Frame, usize)> {
         cursor = lo;
     }
     if buf[0] == 0x03 {
-        i += 3; // ECN counts, three varints; ignored if present
-        // Don't try to parse ECN precisely if it would walk off the end.
-        let _ = i;
+        i += skip_varints(&buf[i..], 3).unwrap_or(0);
     }
     Ok((Frame::Ack { ranges }, i.min(buf.len())))
 }
@@ -661,6 +713,23 @@ struct StreamState {
     send_max: u64,
     fin_recv: bool,
     fin_sent: bool,
+    uni_checked: bool,
+    uni_ignore: bool,
+    uni_prefix: Vec<u8>,
+}
+
+fn fresh_stream(send_max: u64) -> StreamState {
+    StreamState {
+        recv_off: 0,
+        recv_buf: Vec::new(),
+        send_off: 0,
+        send_max,
+        fin_recv: false,
+        fin_sent: false,
+        uni_checked: false,
+        uni_ignore: false,
+        uni_prefix: Vec::new(),
+    }
 }
 
 pub struct Conn {
@@ -692,6 +761,10 @@ pub struct Conn {
     server_ap_keys: Option<TrafficKeys>,
     announced: HashSet<u64>,
     stream_tx: HashMap<u64, mpsc::Sender<BytesIn>>,
+    /// Absolute receive offset advertised to the peer. Backed by `recv_credit`.
+    max_data_local: u64,
+    data_delivered: u64,
+    recv_credit: Option<Reservation>,
 }
 
 enum Hs {
@@ -712,11 +785,20 @@ struct NewReno {
 }
 
 impl Conn {
-    fn new(peer: SocketAddr, scid: Cid, odcid: Vec<u8>, ingress: mpsc::Sender<Ingress>) -> Self {
+    fn new(
+        peer: SocketAddr,
+        scid: Cid,
+        odcid: Vec<u8>,
+        ingress: mpsc::Sender<Ingress>,
+        pool: Arc<Pool>,
+    ) -> Self {
         let mut spaces = [Space::new(), Space::new(), Space::new()];
         if let Ok(k) = initial_keys(&odcid, false) {
             spaces[0].keys = Some(k);
         }
+        let window = pool.quic_recv_window();
+        let recv_credit = pool.reserve(window as usize);
+        let max_data_local = recv_credit.as_ref().map(|c| c.bytes() as u64).unwrap_or(0);
         Conn {
             peer,
             scid,
@@ -745,6 +827,46 @@ impl Conn {
             server_ap_keys: None,
             announced: HashSet::new(),
             stream_tx: HashMap::new(),
+            max_data_local,
+            data_delivered: 0,
+            recv_credit,
+        }
+    }
+
+    fn enqueue_stream(&mut self, id: u64, data: Vec<u8>, fin: bool) {
+        let send_max = if id % 4 == 0 {
+            self.peer_bidi_local.max(MAX_STREAM_DATA)
+        } else {
+            self.peer_uni.max(MAX_STREAM_DATA)
+        };
+        let st = self.streams.entry(id).or_insert_with(|| fresh_stream(send_max));
+        if data.is_empty() {
+            self.sendq.push_back(Frame::Stream {
+                id,
+                offset: st.send_off,
+                data,
+                fin,
+            });
+            st.fin_sent = fin;
+            return;
+        }
+        let mut off = st.send_off;
+        let mut rest = data.as_slice();
+        while !rest.is_empty() {
+            let n = rest.len().min(1000);
+            let last = n == rest.len();
+            self.sendq.push_back(Frame::Stream {
+                id,
+                offset: off,
+                data: rest[..n].to_vec(),
+                fin: fin && last,
+            });
+            off += n as u64;
+            rest = &rest[n..];
+        }
+        if let Some(st) = self.streams.get_mut(&id) {
+            st.send_off = off;
+            st.fin_sent = fin;
         }
     }
 
@@ -779,10 +901,9 @@ impl Conn {
 pub async fn endpoint(
     sock: Arc<UdpSocket>,
     certs: Arc<RwLock<Option<CertSnap>>>,
-    mut sessions_dummy: Option<()>,
+    quic_pool: Arc<Pool>,
     session_tx: mpsc::Sender<QuicSession>,
 ) -> Result<()> {
-    let _ = sessions_dummy;
     let mut routes: HashMap<Cid, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let (out_tx, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
     let mut buf = vec![0u8; 2048];
@@ -817,14 +938,13 @@ pub async fn endpoint(
                 if session_tx.try_send(session).is_err() {
                     continue;
                 }
-                let sock_c = Arc::clone(&sock);
                 let certs_c = Arc::clone(&certs);
+                let pool_c = Arc::clone(&quic_pool);
                 let out = out_tx.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = drive_conn(peer, scid, rx, ingress_tx, egress_rx, certs_c, out).await {
+                    if let Err(e) = drive_conn(peer, scid, rx, ingress_tx, egress_rx, certs_c, pool_c, out).await {
                         ::log::debug!("quic conn: {e}");
                     }
-                    let _ = sock_c;
                 });
             }
             Some((peer, pkt)) = out_rx.recv() => {
@@ -865,10 +985,11 @@ async fn drive_conn(
     ingress: mpsc::Sender<Ingress>,
     mut egress: mpsc::Receiver<Egress>,
     certs: Arc<RwLock<Option<CertSnap>>>,
+    pool: Arc<Pool>,
     out: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> Result<()> {
     // The original DCID is learned from the first packet inside `input`.
-    let mut conn = Conn::new(peer, scid, Vec::new(), ingress);
+    let mut conn = Conn::new(peer, scid, Vec::new(), ingress, pool);
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     loop {
         tokio::select! {
@@ -877,9 +998,7 @@ async fn drive_conn(
             }
             Some(msg) = egress.recv() => {
                 match msg {
-                    Egress::Stream { id, data, fin } => {
-                        conn.sendq.push_back(Frame::Stream { id, offset: 0, data, fin });
-                    }
+                    Egress::Stream { id, data, fin } => conn.enqueue_stream(id, data, fin),
                     Egress::Datagram(d) => conn.sendq.push_back(Frame::Datagram(d)),
                     Egress::Rate(r) => conn.set_rate(r),
                     Egress::Close => {
@@ -888,7 +1007,7 @@ async fn drive_conn(
                 }
             }
             _ = tick.tick() => {
-                if conn.last_rx.elapsed() > Duration::from_secs(300) {
+                if conn.last_rx.elapsed() > crate::timer::QUIC_IDLE {
                     break;
                 }
             }
@@ -919,9 +1038,17 @@ impl Conn {
             self.spaces[1].keys.clone(),
             self.spaces[2].keys.clone(),
         ];
-        let opened = match open_datagram(dgram, &keys, self.scid.n as usize) {
+        let expected = [
+            self.spaces[0].largest_recv.saturating_add(1),
+            self.spaces[1].largest_recv.saturating_add(1),
+            self.spaces[2].largest_recv.saturating_add(1),
+        ];
+        let opened = match open_datagram(dgram, &keys, &expected, self.scid.n as usize) {
             Ok(v) => v,
-            Err(_) => return Ok(()),
+            Err(e) => {
+                ::log::debug!("quic drop datagram: {e}");
+                return Ok(());
+            }
         };
         for pkt in opened {
             if pkt.level == Level::Handshake {
@@ -1039,7 +1166,11 @@ impl Conn {
         };
         let key = handshake::p384_from_pkcs8(&snap.key_pkcs8)?;
         let id = ServerIdentity::P384 { key, chain: snap.chain.clone() };
-        let params = server_params(&self.odcid, self.scid.as_slice());
+        if self.max_data_local == 0 {
+            self.closed = true;
+            return Ok(());
+        }
+        let params = server_params(&self.odcid, self.scid.as_slice(), self.max_data_local);
         let alpn = if hello.offers_alpn(b"h3") { Some(&b"h3"[..]) } else { None };
         let flight = handshake::accept(&hello, &id, alpn, Some(&params))?;
         self.install_flight(&flight);
@@ -1096,6 +1227,7 @@ impl Conn {
             return Ok(());
         }
         if handshake::verify_client_finished(&client_secret, &hash, &buf[..36]).is_ok() {
+            ::log::info!("quic handshake complete");
             self.hs = Hs::Done;
             // Switch read keys to application. Send keys are server_ap_keys.
             if let Some(k) = self.server_ap_keys.clone() {
@@ -1118,18 +1250,17 @@ impl Conn {
                 return;
             }
         }
-        let st = self.streams.entry(id).or_insert_with(|| StreamState {
-            recv_off: 0,
-            recv_buf: Vec::new(),
-            send_off: 0,
-            send_max: self.peer_bidi_local,
-            fin_recv: false,
-            fin_sent: false,
-        });
-        if offset + data.len() as u64 > MAX_STREAM_DATA || self.data_recvd + data.len() as u64 > MAX_DATA {
+        let stream_cap = self.max_data_local.min(MAX_STREAM_DATA);
+        if self.max_data_local == 0
+            || offset.saturating_add(data.len() as u64) > stream_cap
+            || self.data_recvd.saturating_add(data.len() as u64) > self.max_data_local
+        {
+            // The peer sent more than we reserved. Close instead of dropping
+            // bytes we had promised to accept.
             self.closed = true;
             return;
         }
+        let st = self.streams.entry(id).or_insert_with(|| fresh_stream(self.peer_bidi_local));
         self.data_recvd += data.len() as u64;
         st.recv_buf.push((offset, data, fin));
         // Deliver contiguous prefix.
@@ -1151,6 +1282,30 @@ impl Conn {
         if deliver.is_empty() && !fin_now {
             return;
         }
+        if id % 4 == 2 {
+            let ignore = {
+                let st = self.streams.get_mut(&id).unwrap();
+                if !st.uni_checked {
+                    st.uni_prefix.extend_from_slice(&deliver);
+                    match crate::util::varint_parse(&st.uni_prefix) {
+                        Ok((t, _)) => {
+                            st.uni_checked = true;
+                            st.uni_ignore = !crate::h3::uni_type_ok(t);
+                        }
+                        Err(_) if st.uni_prefix.len() < 8 => return,
+                        Err(_) => {
+                            st.uni_checked = true;
+                            st.uni_ignore = true;
+                        }
+                    }
+                }
+                st.uni_ignore
+            };
+            if ignore {
+                self.note_delivered(deliver.len() as u64);
+                return;
+            }
+        }
         let (tx, rx) = mpsc::channel(8);
         let fresh = !self.announced.contains(&id);
         if fresh {
@@ -1166,7 +1321,21 @@ impl Conn {
             let _ = self.app_ingress.try_send(kind);
         }
         if let Some(tx) = self.stream_tx.get(&id) {
-            let _ = tx.try_send(BytesIn { data: deliver, fin: fin_now });
+            let _ = tx.try_send(BytesIn { data: deliver.clone(), fin: fin_now });
+        }
+        self.note_delivered(deliver.len() as u64);
+    }
+
+    fn note_delivered(&mut self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.data_delivered = self.data_delivered.saturating_add(n);
+        let Some(credit) = &self.recv_credit else { return };
+        credit.release(n as usize);
+        if credit.grow(n as usize) {
+            self.max_data_local = self.max_data_local.saturating_add(n);
+            self.sendq.push_back(Frame::MaxData(self.max_data_local));
         }
     }
 
@@ -1255,9 +1424,11 @@ impl Conn {
         }
         let payload = encode_frames(&frames);
         if !self.validated && self.bytes_tx + payload.len() + 50 > self.bytes_rx.saturating_mul(3) {
+            self.spaces[level as usize].crypto_off_sent = space_off;
             return;
         }
         if !self.can_send(now, payload.len() + 40) && level == Level::App {
+            self.spaces[level as usize].crypto_off_sent = space_off;
             return;
         }
         let keys = match level {
@@ -1304,15 +1475,16 @@ fn put_var_param(p: &mut Vec<u8>, id: u64, v: u64) {
     put_param(p, id, &tmp[..n]);
 }
 
-fn server_params(odcid: &[u8], scid: &[u8]) -> Vec<u8> {
+fn server_params(odcid: &[u8], scid: &[u8], max_data: u64) -> Vec<u8> {
+    let stream = max_data.min(MAX_STREAM_DATA);
     let mut p = Vec::new();
     put_param(&mut p, 0x00, odcid);
-    put_var_param(&mut p, 0x01, 300_000);
+    put_var_param(&mut p, 0x01, QUIC_IDLE_MS);
     put_var_param(&mut p, 0x03, 1350);
-    put_var_param(&mut p, 0x04, MAX_DATA);
-    put_var_param(&mut p, 0x05, MAX_STREAM_DATA);
-    put_var_param(&mut p, 0x06, MAX_STREAM_DATA);
-    put_var_param(&mut p, 0x07, MAX_STREAM_DATA);
+    put_var_param(&mut p, 0x04, max_data);
+    put_var_param(&mut p, 0x05, stream);
+    put_var_param(&mut p, 0x06, stream);
+    put_var_param(&mut p, 0x07, stream);
     put_var_param(&mut p, 0x08, MAX_BIDI);
     put_var_param(&mut p, 0x09, MAX_UNI_CLIENT);
     put_param(&mut p, 0x0c, &[]);
@@ -1360,7 +1532,7 @@ dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84\
 
         let mut spaces = [None, None, None];
         spaces[0] = Some(keys);
-        let opened = open_datagram(&pkt, &spaces, 8).unwrap();
+        let opened = open_datagram(&pkt, &spaces, &[1, 1, 1], 8).unwrap();
         assert_eq!(opened[0].pn, 1);
         assert_eq!(opened[0].payload, payload);
     }
@@ -1384,7 +1556,7 @@ baf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b000302030400\
         let pkt = protect_long(&keys, 0, &cid, &[], &[], 2, 4, &payload).unwrap();
         let mut spaces = [None, None, None];
         spaces[0] = Some(keys);
-        let opened = open_datagram(&pkt, &spaces, 0).unwrap();
+        let opened = open_datagram(&pkt, &spaces, &[2, 1, 1], 0).unwrap();
         assert_eq!(opened[0].payload, payload);
         assert_eq!(opened[0].pn, 2);
     }
@@ -1392,5 +1564,26 @@ baf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b000302030400\
     #[test]
     fn pn_decode_examples() {
         assert_eq!(decode_pn(0xa82f30ea, 4, 0xa82f30ea), 0xa82f30ea);
+    }
+
+    #[test]
+    fn idle_timeout_is_thirty_seconds() {
+        let params = server_params(&[1, 2, 3, 4], &[5, 6, 7, 8], 1024 * 1024);
+        assert!(params.windows(4).any(|w| w == 30_000u32.to_be_bytes()) || contains_varint(&params, QUIC_IDLE_MS));
+    }
+
+    fn contains_varint(buf: &[u8], want: u64) -> bool {
+        let mut i = 0;
+        while i < buf.len() {
+            if let Ok((v, n)) = crate::util::varint_parse(&buf[i..]) {
+                if v == want {
+                    return true;
+                }
+                i += n.max(1);
+            } else {
+                i += 1;
+            }
+        }
+        false
     }
 }

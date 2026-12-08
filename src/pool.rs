@@ -5,11 +5,14 @@
 //! budget caps the sum of those blocks. Past the budget, allocation fails
 //! and the caller drops or refuses the connection. Blocks are never resized.
 //!
-//! The budget is 64 MiB. A static musl build plus the current-thread runtime
-//! sits around 15–25 MiB. 64 MiB of buffers plus per-connection metadata
-//! (well under 1 MiB each at the 128 + 32 cap, because windows are credits,
-//! not preallocated arrays) stays inside the 200 MiB ceiling with room for
-//! mimalloc arenas. See README.
+//! Two budgets, not one. VLESS (TCP) gets 16 MiB and QUIC/Hysteria2 gets
+//! 48 MiB, 64 MiB together. A full VLESS load cannot spend the QUIC budget
+//! and the reverse is also true. QUIC receive windows are reservations
+//! against the QUIC budget: a `MAX_DATA` value is advertised only after
+//! `reserve` succeeds, and it is never lowered for an existing connection
+//! because QUIC flow control only moves forward. Under pressure, new
+//! connections are offered a smaller initial window and existing ones do
+//! not grow. See the README for the arithmetic against the 200 MiB ceiling.
 //!
 //! Free blocks are cached (64 per class) so a quiet process can return the
 //! rest to the allocator. mimalloc then purges them (`MIMALLOC_PURGE_DELAY`).
@@ -17,7 +20,15 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const BUDGET: usize = 64 * 1024 * 1024;
+/// TCP relay, TLS records, and the ClientHello buffer.
+pub const VLESS_BUDGET: usize = 16 * 1024 * 1024;
+/// QUIC packet buffers plus reserved receive windows.
+pub const QUIC_BUDGET: usize = 48 * 1024 * 1024;
+pub const BUDGET: usize = VLESS_BUDGET + QUIC_BUDGET;
+
+/// Leave this much of the QUIC budget unreserved so packet scratch buffers
+/// can still be allocated after the receive windows are granted.
+pub const QUIC_SCRATCH: usize = 64 * 1024;
 const CACHE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +115,33 @@ impl Pool {
 
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used())
+    }
+
+    /// Hold `n` bytes of the budget for data a peer is allowed to send.
+    /// The charge stays until [`Reservation::release`] or drop.
+    pub fn reserve(self: &Arc<Self>, n: usize) -> Option<Reservation> {
+        if n == 0 || !self.try_charge(n) {
+            return None;
+        }
+        Some(Reservation {
+            pool: Arc::clone(self),
+            bytes: AtomicUsize::new(n),
+        })
+    }
+
+    /// Initial QUIC receive window, capped at 1 MiB and shrunk when the
+    /// QUIC budget is tight. Zero means the handshake should be refused.
+    pub fn quic_recv_window(&self) -> u64 {
+        let room = self.remaining().saturating_sub(QUIC_SCRATCH);
+        room.min(1024 * 1024) as u64
     }
 
     pub fn alloc(self: &Arc<Self>, class: Class) -> Option<Block> {
@@ -220,6 +258,55 @@ impl Drop for Block {
     }
 }
 
+/// Bytes of a pool promised to a peer via QUIC flow control.
+pub struct Reservation {
+    pool: Arc<Pool>,
+    bytes: AtomicUsize,
+}
+
+impl Reservation {
+    pub fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn release(&self, n: usize) {
+        let mut cur = self.bytes.load(Ordering::Relaxed);
+        loop {
+            let take = n.min(cur);
+            match self.bytes.compare_exchange_weak(cur, cur - take, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    if take > 0 {
+                        self.pool.used.fetch_sub(take, Ordering::AcqRel);
+                    }
+                    return;
+                }
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    /// Extend the promise. False leaves the reservation unchanged.
+    pub fn grow(&self, n: usize) -> bool {
+        if n == 0 {
+            return true;
+        }
+        if !self.pool.try_charge(n) {
+            return false;
+        }
+        self.bytes.fetch_add(n, Ordering::AcqRel);
+        true
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let n = *self.bytes.get_mut();
+        if n > 0 {
+            self.pool.used.fetch_sub(n, Ordering::AcqRel);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +333,24 @@ mod tests {
         assert_eq!(Class::for_len(4097), Some(Class::B8));
         assert_eq!(Class::for_len(16384), Some(Class::B16));
         assert_eq!(Class::for_len(16385), None);
+    }
+
+    #[test]
+    fn sub_pools_do_not_share_a_budget() {
+        let vless = Pool::new(VLESS_BUDGET);
+        let quic = Pool::new(QUIC_BUDGET);
+        let _held = vless.reserve(VLESS_BUDGET).expect("vless full");
+        assert!(vless.reserve(1).is_none());
+        assert!(quic.reserve(1024).is_some());
+        assert_eq!(quic.quic_recv_window(), 1024 * 1024);
+    }
+
+    #[test]
+    fn window_shrinks_when_the_budget_is_tight() {
+        let quic = Pool::new(QUIC_SCRATCH + 32 * 1024);
+        assert_eq!(quic.quic_recv_window(), 32 * 1024);
+        let _all = quic.reserve(quic.remaining()).unwrap();
+        assert_eq!(quic.quic_recv_window(), 0);
     }
 
     #[test]

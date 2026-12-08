@@ -2,18 +2,23 @@
 //!
 //! Every resolved address is unwrapped if it is IPv4-mapped IPv6, then
 //! rejected when it is loopback, private, link-local, CGNAT, multicast,
-//! broadcast, reserved, or equal to a local interface address or the
-//! captured default-route source address.
+//! broadcast, reserved, equal to a local interface address, or equal to an
+//! address the configured domain currently resolves to. A NAT VPS does not
+//! reveal its public ingress address to the guest, so that address is
+//! covered by resolving the configured domain instead of guessing it.
 //!
 //! `--allow-loopback` permits 127.0.0.0/8 and ::1 only. It does not permit
 //! RFC1918. It is for local interop tests and is off by default.
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Guard {
     local: HashSet<IpAddr>,
+    /// Refreshed on the same 10 s cadence as the DNS cache.
+    domain: Mutex<HashSet<IpAddr>>,
     allow_loopback: bool,
 }
 
@@ -26,18 +31,28 @@ impl Guard {
         for ip in read_local_v6() {
             local.insert(IpAddr::V6(ip));
         }
-        if let Some(ip) = default_source_ip() {
-            local.insert(ip);
-        }
         Guard {
             local,
+            domain: Mutex::new(HashSet::new()),
             allow_loopback,
+        }
+    }
+
+    /// Replace the set of addresses the configured domain resolves to.
+    pub fn set_domain_ips(&self, ips: impl IntoIterator<Item = IpAddr>) {
+        let mut set = self.domain.lock().unwrap_or_else(|e| e.into_inner());
+        set.clear();
+        for ip in ips {
+            set.insert(canonical(ip));
         }
     }
 
     pub fn allowed(&self, ip: IpAddr) -> bool {
         let ip = canonical(ip);
         if self.local.contains(&ip) {
+            return false;
+        }
+        if self.domain.lock().unwrap_or_else(|e| e.into_inner()).contains(&ip) {
             return false;
         }
         if is_loopback(ip) {
@@ -131,16 +146,6 @@ fn blocked_v6(v: Ipv6Addr) -> bool {
         return true;
     }
     false
-}
-
-fn default_source_ip() -> Option<IpAddr> {
-    // UDP connect does not transmit a packet; the kernel fills the source.
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("1.1.1.1:443").ok()?;
-    match sock.local_addr().ok()? {
-        SocketAddr::V4(a) => Some(IpAddr::V4(*a.ip())),
-        SocketAddr::V6(a) => Some(IpAddr::V6(*a.ip())),
-    }
 }
 
 fn read_local_v4() -> Vec<Ipv4Addr> {
@@ -255,6 +260,7 @@ mod tests {
     fn loopback_flag_is_narrow() {
         let mut g = Guard {
             local: HashSet::new(),
+            domain: Mutex::new(HashSet::new()),
             allow_loopback: true,
         };
         assert!(g.allowed("127.0.0.1".parse().unwrap()));
@@ -263,5 +269,8 @@ mod tests {
         assert!(!g.allowed("127.0.0.1".parse().unwrap()));
         g.local.insert("1.2.3.4".parse().unwrap());
         assert!(!g.allowed("1.2.3.4".parse().unwrap()));
+        g.set_domain_ips(["9.9.9.9".parse::<IpAddr>().unwrap()]);
+        assert!(!g.allowed("9.9.9.9".parse().unwrap()));
+        assert!(g.allowed("1.1.1.1".parse().unwrap()));
     }
 }
