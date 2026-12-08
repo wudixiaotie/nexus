@@ -47,12 +47,17 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ProviderAction {
-    /// Add a provider
+    /// Add a provider. Known names fill in the base URL.
+    /// `nexus provider add openai <key>` or `nexus provider add custom https://example/v1 <key>`
     Add {
         name: String,
-        base_url: String,
-        api_key: String,
+        /// Base URL, or the API key when the name is a known provider
+        base_url: Option<String>,
+        /// API key when a base URL was also given
+        api_key: Option<String>,
     },
+    /// Show built-in base URLs
+    Presets,
     /// Delete a provider by name
     Del { name: String },
     /// List all providers
@@ -168,15 +173,73 @@ fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn known_base_url(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "openai" => Some("https://api.openai.com/v1"),
+        "anthropic" | "claude" => Some("https://api.anthropic.com/v1"),
+        "gemini" | "google" => Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+        "xai" | "grok" => Some("https://api.x.ai/v1"),
+        "deepseek" => Some("https://api.deepseek.com/v1"),
+        "mistral" => Some("https://api.mistral.ai/v1"),
+        "groq" => Some("https://api.groq.com/openai/v1"),
+        "openrouter" => Some("https://openrouter.ai/api/v1"),
+        "moonshot" | "kimi" => Some("https://api.moonshot.cn/v1"),
+        "zhipu" | "glm" => Some("https://open.bigmodel.cn/api/paas/v4"),
+        "qwen" | "dashscope" => Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        _ => None,
+    }
+}
+
+fn preset_rows() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("openai", known_base_url("openai").unwrap()),
+        ("anthropic", known_base_url("anthropic").unwrap()),
+        ("gemini", known_base_url("gemini").unwrap()),
+        ("xai", known_base_url("xai").unwrap()),
+        ("deepseek", known_base_url("deepseek").unwrap()),
+        ("mistral", known_base_url("mistral").unwrap()),
+        ("groq", known_base_url("groq").unwrap()),
+        ("openrouter", known_base_url("openrouter").unwrap()),
+        ("moonshot", known_base_url("moonshot").unwrap()),
+        ("zhipu", known_base_url("zhipu").unwrap()),
+        ("qwen", known_base_url("qwen").unwrap()),
+    ]
+}
+
+fn resolve_provider(name: &str, first: Option<String>, second: Option<String>) -> anyhow::Result<(String, String)> {
+    let preset = known_base_url(name).map(|s| s.to_string());
+    let is_url = |s: &str| s.starts_with("https://") || s.starts_with("http://");
+    match (first, second, preset) {
+        (Some(url), Some(key), _) if is_url(&url) => Ok((url, key)),
+        (Some(url), None, _) if is_url(&url) => Ok((url, prompt_hidden("API Key: ")?)),
+        (Some(key), None, Some(url)) => Ok((url, key)),
+        (None, None, Some(url)) => Ok((url, prompt_hidden("API Key: ")?)),
+        (None, _, None) | (Some(_), None, None) => {
+            anyhow::bail!("未知供应商 {name}。请写上地址: nexus provider add {name} https://example/v1 <key>\n或用 nexus provider presets 查看内置名字");
+        }
+        (Some(url), Some(_), _) => anyhow::bail!("地址要以 http:// 或 https:// 开头: {url}"),
+        (None, Some(_), Some(_)) => anyhow::bail!("参数顺序不对"),
+    }
+}
+
 fn handle_provider_cmd(conn: &Connection, action: ProviderAction) -> anyhow::Result<()> {
     match action {
         ProviderAction::Add { name, base_url, api_key } => {
+            let (base_url, api_key) = resolve_provider(&name, base_url, api_key)?;
+            let base_url = base_url.trim_end_matches('/').to_string();
             let now = chrono::Utc::now().timestamp();
             conn.execute(
                 "INSERT OR REPLACE INTO providers (name, base_url, api_key, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![name, base_url.trim_end_matches('/'), api_key, now],
+                params![name, base_url, api_key, now],
             )?;
-            println!("Added provider: {}", name);
+            println!("Added provider: {name}");
+            println!("{base_url}");
+        }
+        ProviderAction::Presets => {
+            println!("{:<12} BASE_URL", "NAME");
+            for (name, url) in preset_rows() {
+                println!("{:<12} {url}", name);
+            }
         }
         ProviderAction::Del { name } => {
             let n = conn.execute("DELETE FROM providers WHERE name = ?1", params![name])?;
@@ -281,7 +344,7 @@ fn prompt_hidden(prompt: &str) -> anyhow::Result<String> {
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .map_err(|_| anyhow::anyhow!("请在终端里输入密码"))?;
+        .map_err(|_| anyhow::anyhow!("请在终端里输入"))?;
     let fd = tty.as_raw_fd();
     let mut old = std::mem::MaybeUninit::<libc::termios>::uninit();
     if unsafe { libc::tcgetattr(fd, old.as_mut_ptr()) } != 0 {
@@ -1001,5 +1064,21 @@ mod tests {
             {"type": "file", "file": {"filename": "合同.pdf", "file_data": "data:application/pdf;base64,bbbb"}}
         ]);
         assert_eq!(message_text(&content), "看这份材料 图片 合同.pdf");
+    }
+
+    #[test]
+    fn known_provider_skips_base_url() {
+        let (url, key) = resolve_provider("OpenAI", Some("sk-test".into()), None).unwrap();
+        assert_eq!(url, "https://api.openai.com/v1");
+        assert_eq!(key, "sk-test");
+        let (url, key) = resolve_provider(
+            "custom",
+            Some("https://example.com/v1".into()),
+            Some("k".into()),
+        )
+        .unwrap();
+        assert_eq!(url, "https://example.com/v1");
+        assert_eq!(key, "k");
+        assert!(resolve_provider("custom", Some("sk".into()), None).is_err());
     }
 }
