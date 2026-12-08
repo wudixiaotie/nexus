@@ -18,6 +18,12 @@ mod recovery;
 
 pub use endpoint::endpoint;
 
+/// Parser entry used by the short fuzz runs. Errors are the expected result
+/// for random bytes; a panic is not.
+pub fn fuzz_frames(data: &[u8]) {
+    let _ = frame::parse_frames(data);
+}
+
 pub const MAX_DATA: u64 = 1024 * 1024;
 pub const MAX_STREAM_DATA: u64 = 256 * 1024;
 pub const MAX_BIDI: u64 = 64;
@@ -47,7 +53,11 @@ pub enum Ingress {
 }
 
 pub enum Egress {
-    Stream { id: u64, data: Vec<u8>, fin: bool },
+    Stream {
+        id: u64,
+        data: Vec<u8>,
+        fin: bool,
+    },
     Datagram(Vec<u8>),
     /// Switch the sender to Brutal at `bytes_per_sec`. Zero keeps NewReno.
     Rate(u64),

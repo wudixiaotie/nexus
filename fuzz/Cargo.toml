@@ -1,0 +1,12 @@
+[package]
+name = "nexus-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "parsers"
+path = "parsers.rs"
+
+[dependencies]
+nexus = { path = ".." }

@@ -2,7 +2,7 @@
 //! tls-alpn-01 challenge certificate. No decoder beyond what those need.
 
 use crate::util::now_unix;
-use crate::{Error, Result};
+use crate::Result;
 
 pub const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 pub const OID_EC_PUBLIC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
@@ -282,7 +282,7 @@ pub fn pem_certs(pem: &str) -> Result<Vec<Vec<u8>>> {
 }
 
 /// True when `sig` occupies the final bytes of an Ed25519 certificate.
-pub fn signature_tail<'a>(cert: &'a [u8], sig_len: usize) -> Result<&'a [u8]> {
+pub fn signature_tail(cert: &[u8], sig_len: usize) -> Result<&[u8]> {
     if cert.len() < sig_len + 2 {
         return Err(err!("cert short"));
     }
@@ -314,7 +314,10 @@ mod tests {
     #[test]
     fn acme_extension_is_critical_octet() {
         let hash = [9u8; 32];
-        let spki = Spki::P384 { x: [1u8; 48], y: [2u8; 48] };
+        let spki = Spki::P384 {
+            x: [1u8; 48],
+            y: [2u8; 48],
+        };
         let spec = CertSpec {
             serial: &[2],
             not_before: 1_700_000_000,

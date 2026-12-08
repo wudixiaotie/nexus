@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::util::{self, varint_parse};
-use crate::{Error, Result};
+use crate::util::varint_parse;
+use crate::Result;
 
 pub type Header = (Vec<u8>, Vec<u8>);
 
@@ -54,7 +54,8 @@ const HUFF_BITS: [u8; 256] = [
 fn huff_maps() -> &'static [HashMap<u32, u16>; 31] {
     static MAPS: OnceLock<Box<[HashMap<u32, u16>; 31]>> = OnceLock::new();
     MAPS.get_or_init(|| {
-        let mut maps: Box<[HashMap<u32, u16>; 31]> = Box::new(std::array::from_fn(|_| HashMap::new()));
+        let mut maps: Box<[HashMap<u32, u16>; 31]> =
+            Box::new(std::array::from_fn(|_| HashMap::new()));
         for (sym, (&code, &bits)) in HUFF_CODE.iter().zip(HUFF_BITS.iter()).enumerate() {
             maps[bits as usize].insert(code, sym as u16);
         }
@@ -151,7 +152,11 @@ fn read_string(buf: &[u8]) -> Result<(Vec<u8>, usize)> {
         return Err(err!("string truncated"));
     }
     let raw = &buf[n..n + len];
-    let s = if huff { huffman_decode(raw)? } else { raw.to_vec() };
+    let s = if huff {
+        huffman_decode(raw)?
+    } else {
+        raw.to_vec()
+    };
     Ok((s, n + len))
 }
 
@@ -331,8 +336,14 @@ fn qpack_static(i: usize) -> Option<(&'static [u8], &'static [u8])> {
         ("content-type", "text/plain;charset=utf-8"),
         ("range", "bytes=0-"),
         ("strict-transport-security", "max-age=31536000"),
-        ("strict-transport-security", "max-age=31536000; includesubdomains"),
-        ("strict-transport-security", "max-age=31536000; includesubdomains; preload"),
+        (
+            "strict-transport-security",
+            "max-age=31536000; includesubdomains",
+        ),
+        (
+            "strict-transport-security",
+            "max-age=31536000; includesubdomains; preload",
+        ),
         ("vary", "accept-encoding"),
         ("vary", "origin"),
         ("x-content-type-options", "nosniff"),
@@ -359,7 +370,10 @@ fn qpack_static(i: usize) -> Option<(&'static [u8], &'static [u8])> {
         ("access-control-request-method", "post"),
         ("alt-svc", "clear"),
         ("authorization", ""),
-        ("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'"),
+        (
+            "content-security-policy",
+            "script-src 'none'; object-src 'none'; base-uri 'none'",
+        ),
         ("early-data", "1"),
         ("expect-ct", ""),
         ("forwarded", ""),
@@ -410,7 +424,10 @@ pub fn decode_qpack(buf: &[u8]) -> Result<Vec<Header>> {
             if !t {
                 return Err(err!("qpack dynamic name"));
             }
-            let name = qpack_static(idx as usize).ok_or_else(|| err!("qpack name"))?.0.to_vec();
+            let name = qpack_static(idx as usize)
+                .ok_or_else(|| err!("qpack name"))?
+                .0
+                .to_vec();
             let (value, m) = read_string(&rest[i..])?;
             i += m;
             out.push((name, value));
@@ -423,7 +440,11 @@ pub fn decode_qpack(buf: &[u8]) -> Result<Vec<Header>> {
                 return Err(err!("qpack name truncated"));
             }
             let raw = &rest[n..n + len];
-            let name = if huff { huffman_decode(raw)? } else { raw.to_vec() };
+            let name = if huff {
+                huffman_decode(raw)?
+            } else {
+                raw.to_vec()
+            };
             let (value, m) = read_string(&rest[n + len..])?;
             out.push((name, value));
             rest = &rest[n + len + m..];
@@ -498,6 +519,7 @@ pub fn header<'a>(headers: &'a [Header], name: &str) -> Option<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util;
 
     #[test]
     fn huffman_www_example() {

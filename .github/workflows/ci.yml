@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - name: fmt
+        run: cargo fmt --check
+      - name: clippy
+        run: >
+          cargo clippy --all-targets -- -D warnings
+          -A clippy::too_many_arguments
+          -A clippy::clone_on_copy
+          -A deprecated
+          -A clippy::manual_is_multiple_of
+          -A clippy::needless_borrows_for_generic_args
+          -A clippy::needless_borrow
+          -A clippy::field_reassign_with_default
+          -A clippy::type_complexity
+          -A dead_code
+          -A unused_imports
+          -A unused_variables
+          -A unused_mut
+          -A clippy::if_same_then_else
+          -A clippy::let_unit_value
+          -A clippy::derivable_impls
+          -A clippy::io_other_error
+          -A clippy::needless_range_loop
+          -A clippy::elidable_lifetime_names
+          -A mismatched_lifetime_syntaxes
+          -A clippy::should_implement_trait
+          -A clippy::manual_div_ceil
+          -A clippy::len_zero
+          -A clippy::unnecessary_sort_by
+      - name: test
+        run: cargo test
+      - name: fuzz parsers
+        run: cargo run --manifest-path fuzz/Cargo.toml --quiet -- 300
+      - name: musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: musl static build
+        run: cargo build --release --target x86_64-unknown-linux-musl

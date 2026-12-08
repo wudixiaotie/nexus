@@ -16,6 +16,7 @@ pub mod cli;
 pub mod config;
 pub mod crypto;
 pub mod dns;
+pub mod fuzz;
 pub mod guard;
 pub mod h3;
 pub mod hpack;
@@ -29,7 +30,7 @@ pub mod server;
 pub mod timer;
 pub mod tls;
 pub mod util;
-pub mod vless;
 pub mod vision;
+pub mod vless;
 
 pub use error::{Error, Result};

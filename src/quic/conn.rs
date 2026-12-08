@@ -11,17 +11,17 @@ use crate::crypto::{self, TrafficKeys};
 use crate::pool::{Pool, Reservation};
 use crate::tls::clienthello::ClientHello;
 use crate::tls::handshake::{self, ServerFlight, ServerIdentity};
-use crate::util::{self, varint_parse};
+use crate::util::varint_parse;
 use crate::Result;
 
 use super::cc::{Brutal, NewReno};
 use super::crypto_keys::{initial_keys, server_params};
 use super::frame::{encode_frames, parse_frames, Frame};
-use super::packet::{open_datagram, peek_dcid, protect_long, protect_short, short_key_phase, Cid, Level, Opened};
-use super::recovery::{Sent, Space};
-use super::{
-    BytesIn, CertSnap, Egress, Ingress, QuicSession, StreamOut, MAX_BIDI, MAX_STREAM_DATA, MAX_UNI_CLIENT,
+use super::packet::{
+    open_datagram, peek_dcid, protect_long, protect_short, short_key_phase, Cid, Level, Opened,
 };
+use super::recovery::{Sent, Space};
+use super::{BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_STREAM_DATA, MAX_UNI_CLIENT};
 
 pub(crate) struct StreamState {
     pub(crate) recv_off: u64,
@@ -89,7 +89,10 @@ pub struct Conn {
 
 pub(crate) enum Hs {
     Start,
-    WaitFin { hash: [u8; 32], client_secret: [u8; 32] },
+    WaitFin {
+        hash: [u8; 32],
+        client_secret: [u8; 32],
+    },
     Done,
 }
 
@@ -131,7 +134,10 @@ impl Conn {
             closed: false,
             handshake_done_sent: false,
             brutal: None,
-            cc: NewReno { cwnd: 10 * 1200, ssthresh: usize::MAX },
+            cc: NewReno {
+                cwnd: 10 * 1200,
+                ssthresh: usize::MAX,
+            },
             in_flight: 0,
             last_rx: Instant::now(),
             app_ingress: ingress,
@@ -154,7 +160,10 @@ impl Conn {
         } else {
             self.peer_uni.max(MAX_STREAM_DATA)
         };
-        let st = self.streams.entry(id).or_insert_with(|| fresh_stream(send_max));
+        let st = self
+            .streams
+            .entry(id)
+            .or_insert_with(|| fresh_stream(send_max));
         if data.is_empty() {
             self.sendq.push_back(Frame::Stream {
                 id,
@@ -213,7 +222,11 @@ impl Conn {
 }
 
 impl Conn {
-    pub(crate) async fn input(&mut self, dgram: &[u8], certs: &RwLock<Option<CertSnap>>) -> Result<()> {
+    pub(crate) async fn input(
+        &mut self,
+        dgram: &[u8],
+        certs: &RwLock<Option<CertSnap>>,
+    ) -> Result<()> {
         self.bytes_rx += dgram.len();
         self.last_rx = Instant::now();
         if self.odcid.is_empty() {
@@ -274,7 +287,11 @@ impl Conn {
             return None;
         }
         let next = crypto::quic_key_update(&cur).ok()?;
-        let trial = [self.spaces[0].keys.clone(), self.spaces[1].keys.clone(), Some(next.clone())];
+        let trial = [
+            self.spaces[0].keys.clone(),
+            self.spaces[1].keys.clone(),
+            Some(next.clone()),
+        ];
         let opened = open_datagram(dgram, &trial, expected, self.scid.n as usize).ok()?;
         self.spaces[2].keys = Some(next);
         if let Some(sk) = &self.server_ap_keys {
@@ -286,13 +303,23 @@ impl Conn {
         Some(opened)
     }
 
-    pub(crate) async fn handle_frames(&mut self, level: Level, frames: Vec<Frame>, certs: &RwLock<Option<CertSnap>>) -> Result<()> {
+    pub(crate) async fn handle_frames(
+        &mut self,
+        level: Level,
+        frames: Vec<Frame>,
+        certs: &RwLock<Option<CertSnap>>,
+    ) -> Result<()> {
         for f in frames {
             match f {
                 Frame::Crypto { offset, data } => {
                     self.ingest_crypto(level, offset, data);
                 }
-                Frame::Stream { id, offset, data, fin } => {
+                Frame::Stream {
+                    id,
+                    offset,
+                    data,
+                    fin,
+                } => {
                     self.ingest_stream(id, offset, data, fin).await;
                 }
                 Frame::Datagram(d) => {
@@ -386,13 +413,20 @@ impl Conn {
             return Ok(());
         };
         let key = handshake::p384_from_pkcs8(&snap.key_pkcs8)?;
-        let id = ServerIdentity::P384 { key, chain: snap.chain.clone() };
+        let id = ServerIdentity::P384 {
+            key,
+            chain: snap.chain.clone(),
+        };
         if self.max_data_local == 0 {
             self.closed = true;
             return Ok(());
         }
         let params = server_params(&self.odcid, self.scid.as_slice(), self.max_data_local);
-        let alpn = if hello.offers_alpn(b"h3") { Some(&b"h3"[..]) } else { None };
+        let alpn = if hello.offers_alpn(b"h3") {
+            Some(&b"h3"[..])
+        } else {
+            None
+        };
         let flight = match handshake::accept(&hello, &id, alpn, Some(&params)) {
             Ok(f) => f,
             Err(e) => {
@@ -411,7 +445,9 @@ impl Conn {
     }
 
     pub(crate) fn install_flight(&mut self, flight: &ServerFlight) {
-        self.spaces[0].crypto_out.extend_from_slice(&flight.server_hello);
+        self.spaces[0]
+            .crypto_out
+            .extend_from_slice(&flight.server_hello);
         self.spaces[1].keys = Some(flight.server_hs.clone());
         // Client handshake keys are what we read with.
         // `open_long` uses spaces[1].keys for handshake packets from the client.
@@ -419,7 +455,9 @@ impl Conn {
         // Keep server keys for sending separately.
         self.spaces[1].keys = Some(flight.client_hs.clone());
         self.server_hs_keys = Some(flight.server_hs.clone());
-        self.spaces[1].crypto_out.extend_from_slice(&flight.handshake_flight);
+        self.spaces[1]
+            .crypto_out
+            .extend_from_slice(&flight.handshake_flight);
         self.spaces[2].keys = Some(flight.client_ap.clone());
         self.server_ap_keys = Some(flight.server_ap.clone());
     }
@@ -427,8 +465,12 @@ impl Conn {
     pub(crate) fn parse_peer_params(&mut self, raw: Option<&[u8]>) {
         let Some(mut buf) = raw else { return };
         while !buf.is_empty() {
-            let Ok((id, n1)) = varint_parse(buf) else { break };
-            let Ok((len, n2)) = varint_parse(&buf[n1..]) else { break };
+            let Ok((id, n1)) = varint_parse(buf) else {
+                break;
+            };
+            let Ok((len, n2)) = varint_parse(&buf[n1..]) else {
+                break;
+            };
             let start = n1 + n2;
             let len = len as usize;
             if buf.len() < start + len {
@@ -447,7 +489,11 @@ impl Conn {
     }
 
     pub(crate) fn maybe_finish_hs(&mut self) -> Result<()> {
-        let Hs::WaitFin { hash, client_secret } = self.hs else {
+        let Hs::WaitFin {
+            hash,
+            client_secret,
+        } = self.hs
+        else {
             return Ok(());
         };
         let buf = self.crypto_contiguous(Level::Handshake);
@@ -488,7 +534,10 @@ impl Conn {
             self.closed = true;
             return;
         }
-        let st = self.streams.entry(id).or_insert_with(|| fresh_stream(self.peer_bidi_local));
+        let st = self
+            .streams
+            .entry(id)
+            .or_insert_with(|| fresh_stream(self.peer_bidi_local));
         self.data_recvd += data.len() as u64;
         st.recv_buf.push((offset, data, fin));
         // Deliver contiguous prefix.
@@ -549,7 +598,10 @@ impl Conn {
             let _ = self.app_ingress.try_send(kind);
         }
         if let Some(tx) = self.stream_tx.get(&id) {
-            let _ = tx.try_send(BytesIn { data: deliver.clone(), fin: fin_now });
+            let _ = tx.try_send(BytesIn {
+                data: deliver.clone(),
+                fin: fin_now,
+            });
         }
         self.note_delivered(deliver.len() as u64);
     }
@@ -559,7 +611,9 @@ impl Conn {
             return;
         }
         self.data_delivered = self.data_delivered.saturating_add(n);
-        let Some(credit) = &self.recv_credit else { return };
+        let Some(credit) = &self.recv_credit else {
+            return;
+        };
         credit.release(n as usize);
         if credit.grow(n as usize) {
             self.max_data_local = self.max_data_local.saturating_add(n);
@@ -646,7 +700,9 @@ impl Conn {
         }
         if level == Level::App {
             while frames.len() < 8 {
-                let Some(f) = self.sendq.pop_front() else { break };
+                let Some(f) = self.sendq.pop_front() else {
+                    break;
+                };
                 frames.push(f);
             }
         }
@@ -674,14 +730,20 @@ impl Conn {
             protect_short(&keys, &peer_cid, pn, pn_len, &payload, self.key_phase)
         } else {
             let tb = if level == Level::Initial { 0 } else { 2 };
-            let dcid = if peer_cid.is_empty() { Vec::new() } else { peer_cid.clone() };
+            let dcid = if peer_cid.is_empty() {
+                Vec::new()
+            } else {
+                peer_cid.clone()
+            };
             protect_long(&keys, tb, &dcid, &scid, &[], pn, pn_len, &payload)
         };
         if let Ok(pkt) = pkt {
             self.bytes_tx += pkt.len();
             self.in_flight += pkt.len();
             self.spaces[level as usize].next_pn = pn + 1;
-            let eliciting = frames.iter().any(|f| !matches!(f, Frame::Ack { .. } | Frame::Padding));
+            let eliciting = frames
+                .iter()
+                .any(|f| !matches!(f, Frame::Ack { .. } | Frame::Padding));
             self.spaces[level as usize].sent.push_back(Sent {
                 pn,
                 at: now,

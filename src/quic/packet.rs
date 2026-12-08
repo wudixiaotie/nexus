@@ -3,7 +3,6 @@
 use crate::crypto::{self, TrafficKeys};
 use crate::util::{varint_parse, varint_write};
 use crate::Result;
-use super::crypto_keys::initial_keys;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Level {
@@ -25,7 +24,10 @@ impl Cid {
         }
         let mut b = [0u8; 20];
         b[..bytes.len()].copy_from_slice(bytes);
-        Some(Cid { b, n: bytes.len() as u8 })
+        Some(Cid {
+            b,
+            n: bytes.len() as u8,
+        })
     }
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.b[..self.n as usize]
@@ -64,7 +66,7 @@ pub fn protect_long(
     let n = varint_write(&mut tmp, length as u64)?;
     hdr.extend_from_slice(&tmp[..n]);
     let pn_off = hdr.len();
-    let mut pn_bytes = pn.to_be_bytes();
+    let pn_bytes = pn.to_be_bytes();
     hdr.extend_from_slice(&pn_bytes[8 - pn_len..]);
     let mut body = payload.to_vec();
     let nonce = crypto::traffic_nonce(&keys.iv, pn);
@@ -75,7 +77,14 @@ pub fn protect_long(
     Ok(hdr)
 }
 
-pub fn protect_short(keys: &TrafficKeys, dcid: &[u8], pn: u64, pn_len: usize, payload: &[u8], key_phase: bool) -> Result<Vec<u8>> {
+pub fn protect_short(
+    keys: &TrafficKeys,
+    dcid: &[u8],
+    pn: u64,
+    pn_len: usize,
+    payload: &[u8],
+    key_phase: bool,
+) -> Result<Vec<u8>> {
     let mut hdr = Vec::new();
     let mut first = 0x40 | ((pn_len as u8) - 1);
     if key_phase {
@@ -94,7 +103,13 @@ pub fn protect_short(keys: &TrafficKeys, dcid: &[u8], pn: u64, pn_len: usize, pa
     Ok(hdr)
 }
 
-pub(crate) fn apply_hp(pkt: &mut [u8], keys: &TrafficKeys, pn_off: usize, pn_len: usize, long: bool) -> Result<()> {
+pub(crate) fn apply_hp(
+    pkt: &mut [u8],
+    keys: &TrafficKeys,
+    pn_off: usize,
+    pn_len: usize,
+    long: bool,
+) -> Result<()> {
     if pkt.len() < pn_off + 4 + 16 {
         return Err(err!("packet too short to protect"));
     }
@@ -159,7 +174,11 @@ pub(crate) fn open_datagram(
     Ok(out)
 }
 
-pub(crate) fn open_long(buf: &[u8], spaces: &[Option<TrafficKeys>; 3], expected: &[u64; 3]) -> Result<(Opened, usize)> {
+pub(crate) fn open_long(
+    buf: &[u8],
+    spaces: &[Option<TrafficKeys>; 3],
+    expected: &[u64; 3],
+) -> Result<(Opened, usize)> {
     if buf.len() < 6 {
         return Err(err!("long header short"));
     }
@@ -211,8 +230,11 @@ pub(crate) fn open_long(buf: &[u8], spaces: &[Option<TrafficKeys>; 3], expected:
     if buf.len() < total || length < 20 {
         return Err(err!("packet length"));
     }
-    let keys = spaces[level as usize].as_ref().ok_or_else(|| err!("missing keys"))?;
-    let (pn, pn_len, payload) = decrypt_body(buf, pn_off, total, keys, true, expected[level as usize])?;
+    let keys = spaces[level as usize]
+        .as_ref()
+        .ok_or_else(|| err!("missing keys"))?;
+    let (pn, _pn_len, payload) =
+        decrypt_body(buf, pn_off, total, keys, true, expected[level as usize])?;
     Ok((
         Opened {
             level,
@@ -228,7 +250,12 @@ pub(crate) fn open_long(buf: &[u8], spaces: &[Option<TrafficKeys>; 3], expected:
     ))
 }
 
-pub(crate) fn open_short(buf: &[u8], dcid_len: usize, keys: &TrafficKeys, expected_pn: u64) -> Result<Opened> {
+pub(crate) fn open_short(
+    buf: &[u8],
+    dcid_len: usize,
+    keys: &TrafficKeys,
+    expected_pn: u64,
+) -> Result<Opened> {
     if buf.len() < 1 + dcid_len + 20 {
         return Err(err!("short header short"));
     }
@@ -338,6 +365,7 @@ pub(crate) fn peek_dcid(pkt: &[u8]) -> Option<Cid> {
 mod tests {
     use super::*;
     use crate::crypto::{self, TrafficKeys};
+    use crate::quic::crypto_keys::initial_keys;
     use crate::util;
 
     #[test]
