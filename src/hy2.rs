@@ -32,6 +32,14 @@ pub fn encode_tcp_response(status: u8, message: &str, padding: &[u8]) -> Vec<u8>
     o
 }
 
+/// `Ok(None)` when `buf` does not yet hold a complete varint. A TCP request
+/// id is two bytes (`0x401`). The first STREAM frame is often only the tail
+/// of a full packet, so one byte is a legal prefix and must not close the
+/// stream. Hysteria's `ReadTCPRequest` blocks until `io.ReadFull` finishes.
+pub fn complete_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    crate::util::varint_parse(buf).ok()
+}
+
 /// `Ok(None)` when `buf` does not yet hold the whole request.
 pub fn parse_tcp_request(buf: &[u8]) -> Result<Option<TcpRequest>> {
     if buf.is_empty() {
@@ -248,6 +256,9 @@ mod tests {
         assert_eq!(req.padding, 4);
         assert_eq!(&buf[req.consumed..], b"REST");
         assert!(parse_tcp_request(&buf[..3]).unwrap().is_none());
+        // The type id is a 2-byte varint. One byte is a legal first frame.
+        assert!(complete_varint(&buf[..1]).is_none());
+        assert_eq!(complete_varint(&buf[..2]).unwrap().0, TCP_REQUEST);
     }
 
     #[test]

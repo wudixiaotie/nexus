@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
 use crate::acme::{self, ChallengeCert, Issued};
-use crate::bw::{self, Bandwidth, Pacer};
+use crate::bw::{Bandwidth, Pacer};
 use crate::cli::Opts;
 use crate::config::Config;
 use crate::dns::Resolver;
@@ -579,7 +579,6 @@ async fn relay(
     uuid: [u8; 16],
     shared: &Shared,
 ) -> Result<()> {
-    let _share = shared.bw.join();
     let pool = &shared.vless_pool;
     let read_cap = shared.per_conn.clamp(1024, 8192);
     let (mut dr, mut dw) = dest.into_split();
@@ -607,7 +606,7 @@ async fn relay(
                 }
             }
             loop {
-                pace(&mut up_pacer, bw.up_share(), cap).await;
+                pace(&mut up_pacer, &bw, false, cap).await;
                 let n = read.read_into(&mut inbuf.buf_mut()[..cap]).await?;
                 touch.store(millis(), Ordering::Relaxed);
                 if read.is_direct() {
@@ -627,7 +626,7 @@ async fn relay(
                 dw.write_all(&rest).await?;
             }
             loop {
-                pace(&mut up_pacer, bw.up_share(), cap).await;
+                pace(&mut up_pacer, &bw, false, cap).await;
                 let n = read.read_into(&mut inbuf.buf_mut()[..cap]).await?;
                 touch.store(millis(), Ordering::Relaxed);
                 dw.write_all(&inbuf.buf()[..n]).await?;
@@ -649,7 +648,7 @@ async fn relay(
                     break;
                 }
                 touch.store(millis(), Ordering::Relaxed);
-                pace(&mut down_pacer, bw.down_share(), n).await;
+                pace(&mut down_pacer, &bw, true, n).await;
                 if write_is_direct(&pad) {
                     write.write_all(&buf.buf()[..n]).await?;
                     continue;
@@ -668,7 +667,7 @@ async fn relay(
                     break;
                 }
                 touch.store(millis(), Ordering::Relaxed);
-                pace(&mut down_pacer, bw.down_share(), n).await;
+                pace(&mut down_pacer, &bw, true, n).await;
                 write.write_all(&buf.buf()[..n]).await?;
             }
         }
@@ -695,13 +694,24 @@ fn write_is_direct(pad: &Pad) -> bool {
     pad.direct
 }
 
-async fn pace(pacer: &mut Pacer, rate: u64, n: usize) {
-    let mut left = n;
-    while left > 0 {
-        let c = left.min(4096);
-        pacer.take(rate, c).await;
-        left -= c;
-    }
+async fn pace(pacer: &mut Pacer, bw: &Arc<Bandwidth>, down: bool, n: usize) {
+    // Counted only for this write. A connection blocked on the pool, the
+    // origin, or an idle socket is not in the denominator.
+    let _hold = if down { bw.want_down() } else { bw.want_up() };
+    let bucket = if down { &bw.down } else { &bw.up };
+    pacer
+        .take_fair(
+            || {
+                if down {
+                    bw.down_share()
+                } else {
+                    bw.up_share()
+                }
+            },
+            bucket,
+            n,
+        )
+        .await;
 }
 
 fn millis() -> u64 {
@@ -831,7 +841,6 @@ struct Hy2Udp {
     shared: Arc<Shared>,
     inner: Mutex<Hy2UdpInner>,
     permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
-    share: Mutex<Option<bw::Share>>,
 }
 
 struct Hy2UdpInner {
@@ -854,7 +863,6 @@ impl Hy2Udp {
                 socks: std::collections::HashMap::new(),
             }),
             permit: Mutex::new(None),
-            share: Mutex::new(None),
         }
     }
 
@@ -973,18 +981,27 @@ async fn hy2_bidi(
     udp: Arc<Hy2Udp>,
 ) -> Result<()> {
     let mut buf = Vec::new();
-    while buf.len() < 1 {
-        let Some(chunk) = stream.recv.recv().await else {
+    let (typ, n) = loop {
+        if let Some(v) = crate::hy2::complete_varint(&buf) {
+            break v;
+        }
+        let chunk = tokio::time::timeout(Duration::from_secs(2), stream.recv.recv()).await;
+        let Some(chunk) = (match chunk {
+            Ok(c) => c,
+            Err(_) => {
+                ::log::info!("hy2 varint {} waiting, have {} bytes", stream.id, buf.len());
+                stream.recv.recv().await
+            }
+        }) else {
             return Ok(());
         };
         buf.extend_from_slice(&chunk.data);
-        if chunk.fin {
-            break;
+        if buf.len() > 8192 {
+            return Err(err!("hy2 request"));
         }
-    }
-    let (typ, n) = match crate::util::varint_parse(&buf) {
-        Ok(v) => v,
-        Err(_) => return Ok(()),
+        if chunk.fin && crate::hy2::complete_varint(&buf).is_none() {
+            return Ok(());
+        }
     };
     if typ == crate::hy2::TCP_REQUEST {
         let start = std::time::Instant::now();
@@ -1005,7 +1022,14 @@ async fn hy2_bidi(
         }
         // Wait until more bytes arrive, then proxy.
         while crate::hy2::parse_tcp_request(&buf)?.is_none() {
-            let Some(chunk) = stream.recv.recv().await else {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), stream.recv.recv()).await;
+            let Some(chunk) = (match chunk {
+                Ok(c) => c,
+                Err(_) => {
+                    ::log::info!("hy2 tcp {} waiting, have {} bytes", stream.id, buf.len());
+                    stream.recv.recv().await
+                }
+            }) else {
                 return Ok(());
             };
             buf.extend_from_slice(&chunk.data);
@@ -1015,6 +1039,9 @@ async fn hy2_bidi(
         }
         let req = crate::hy2::parse_tcp_request(&buf)?.unwrap();
         let (host, port) = crate::hy2::split_host_port(&req.addr)?;
+        if std::env::var_os("NEXUS_POOL_LOG").is_some() {
+            ::log::info!("hy2 tcp {} {host}:{port} buffered {}", stream.id, buf.len());
+        }
         match connect_out(&shared, host, port).await {
             Ok(dest) => {
                 let resp = crate::hy2::encode_tcp_response(0x00, "", &util::random::<8>());
@@ -1026,6 +1053,9 @@ async fn hy2_bidi(
                     })
                     .await
                     .map_err(|_| err!("egress"))?;
+                if std::env::var_os("NEXUS_POOL_LOG").is_some() {
+                    ::log::info!("hy2 resp {}", stream.id);
+                }
                 relay_quic(
                     stream,
                     dest,
@@ -1086,7 +1116,6 @@ async fn hy2_bidi(
                 // on the same connection see the flag already set.
                 if !authed.swap(true, Ordering::AcqRel) {
                     *udp.permit.lock().await = Some(p);
-                    *udp.share.lock().await = Some(shared.bw.join());
                 }
                 let id = stream.id;
                 let declared: u64 = String::from_utf8_lossy(cc).parse().unwrap_or(0);
@@ -1174,18 +1203,21 @@ async fn relay_quic(
     }
     let id = stream.id;
     let up = async {
+        let mut nup = 0usize;
         while let Some(chunk) = stream.recv.recv().await {
             if !chunk.data.is_empty() {
                 dw.write_all(&chunk.data).await?;
+                nup += chunk.data.len();
             }
             if chunk.fin {
                 break;
             }
         }
-        Ok::<(), Error>(())
+        Ok::<usize, Error>(nup)
     };
     let down = async {
         let mut buf = pool.alloc_wait(Class::B8).await;
+        let mut ndown = 0usize;
         loop {
             let n = dr.read(buf.buf_mut()).await?;
             if n == 0 {
@@ -1206,13 +1238,19 @@ async fn relay_quic(
                 })
                 .await
                 .map_err(|_| err!("egress"))?;
+            ndown += n;
         }
-        Ok::<(), Error>(())
+        Ok::<usize, Error>(ndown)
     };
-    tokio::select! {
-        r = up => r,
-        r = down => r,
+    // A client FIN after the request is normal TCP: the upload is done and
+    // the download must still be copied. `select!` would cancel that copy.
+    // Hysteria runs the two directions as independent copies.
+    let (up_res, down_res) = tokio::join!(up, down);
+    if std::env::var_os("NEXUS_POOL_LOG").is_some() {
+        ::log::info!("hy2 relay {id} up {up_res:?} down {down_res:?}");
     }
+    up_res?;
+    down_res.map(|_| ())
 }
 
 // Pool class is referenced so a full-load path can allocate relay buffers
@@ -1220,4 +1258,60 @@ async fn relay_quic(
 #[allow(dead_code)]
 fn pool_class() -> Class {
     Class::B8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quic::{BytesIn, StreamOut};
+
+    #[tokio::test]
+    async fn upload_fin_does_not_cancel_the_hy2_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (mut rd, mut wr) = sock.into_split();
+            let mut buf = [0u8; 32];
+            let n = rd.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            wr.write_all(&[9u8; 64 * 1024]).await.unwrap();
+        });
+        let dest = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(BytesIn {
+            data: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+            fin: true,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        let (etx, mut erx) = tokio::sync::mpsc::channel(16);
+        let pool = Pool::new(1024 * 1024);
+        relay_quic(
+            StreamOut { id: 4, recv: rx },
+            dest,
+            0,
+            Vec::new(),
+            etx,
+            pool,
+        )
+        .await
+        .unwrap();
+        let mut got = 0usize;
+        let mut saw_fin = false;
+        while let Some(msg) = erx.recv().await {
+            if let Egress::Stream { data, fin, .. } = msg {
+                got += data.len();
+                if fin {
+                    saw_fin = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_fin);
+        assert_eq!(got, 64 * 1024);
+        origin.await.unwrap();
+    }
 }

@@ -1,11 +1,14 @@
 //! Process-wide bandwidth cap.
 //!
 //! `down` is bytes per second from nexus out to clients (egress). `up` is
-//! bytes per second from clients into nexus (ingress). Every active
-//! connection takes an equal share, rounded down so the shares sum to at
-//! most the cap. A global token bucket is the hard ceiling on top of that.
+//! bytes per second from clients into nexus (ingress). The token bucket is
+//! the total. A flow is counted in the fair share only while it is trying to
+//! send, so an idle, finished, or pool-blocked connection does not keep a
+//! slice it is not using. The share is read again on every chunk, and a
+//! pacing sleep is capped at 5 ms, so a deadline computed while many flows
+//! were active does not keep the last flow slow after the others leave.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,10 +31,26 @@ impl TokenBucket {
             rate,
             burst,
             state: Mutex::new(BucketState {
-                tokens: burst.min(16.0 * 1024.0),
+                // Start full. A 16 KiB ceiling made every flow queue behind
+                // the same empty bucket at the beginning of a transfer.
+                tokens: burst,
                 last: Instant::now(),
             }),
         }
+    }
+
+    /// Tokens available at `now`, after refill, without taking any.
+    pub fn can_fit_at(&self, n: usize, now: Instant) -> bool {
+        if n == 0 {
+            return true;
+        }
+        if self.rate <= 0.0 {
+            return false;
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dt = now.saturating_duration_since(st.last).as_secs_f64();
+        let tokens = (st.tokens + dt * self.rate).min(self.burst);
+        tokens >= n as f64
     }
 
     pub fn try_take_at(&self, n: usize, now: Instant) -> bool {
@@ -166,7 +185,32 @@ impl Pacer {
                 }
                 let wait = self
                     .time_until_send(rate, chunk, now)
-                    .unwrap_or(Duration::from_millis(1));
+                    .unwrap_or(Duration::from_millis(1))
+                    .min(Duration::from_millis(5));
+                tokio::time::sleep(wait).await;
+            }
+            left -= chunk;
+        }
+    }
+
+    /// Pace `n` bytes at a share that is re-read every chunk, then wait for
+    /// the process-wide bucket. The 5 ms cap is what lets a flow notice that
+    /// it is now alone.
+    pub async fn take_fair(&mut self, rate_of: impl Fn() -> u64, bucket: &TokenBucket, n: usize) {
+        let mut left = n;
+        while left > 0 {
+            let chunk = left.min(4096);
+            loop {
+                let rate = rate_of();
+                let now = Instant::now();
+                if bucket.can_fit_at(chunk, now) && self.allow(rate, chunk, now) {
+                    let _ = bucket.try_take_at(chunk, now);
+                    break;
+                }
+                let wait = self
+                    .time_until_send(rate, chunk, now)
+                    .unwrap_or(Duration::from_millis(1))
+                    .min(Duration::from_millis(5));
                 tokio::time::sleep(wait).await;
             }
             left -= chunk;
@@ -177,14 +221,17 @@ impl Pacer {
 pub struct Bandwidth {
     up_rate: u64,
     down_rate: u64,
-    active: AtomicUsize,
-    gen: AtomicU64,
+    /// Flows currently trying to move bytes in that direction.
+    up_demand: AtomicUsize,
+    down_demand: AtomicUsize,
     pub up: TokenBucket,
     pub down: TokenBucket,
 }
 
-pub struct Share {
+/// Held while this task has bytes it is trying to send or receive.
+pub struct Demand {
     bw: Arc<Bandwidth>,
+    down: bool,
 }
 
 impl Bandwidth {
@@ -192,49 +239,58 @@ impl Bandwidth {
         Arc::new(Bandwidth {
             up_rate: up,
             down_rate: down,
-            active: AtomicUsize::new(0),
-            gen: AtomicU64::new(0),
+            up_demand: AtomicUsize::new(0),
+            down_demand: AtomicUsize::new(0),
             up: TokenBucket::new(up),
             down: TokenBucket::new(down),
         })
     }
 
-    pub fn join(self: &Arc<Self>) -> Share {
-        self.active.fetch_add(1, Ordering::AcqRel);
-        self.gen.fetch_add(1, Ordering::AcqRel);
-        Share {
+    pub fn want_down(self: &Arc<Self>) -> Demand {
+        self.down_demand.fetch_add(1, Ordering::AcqRel);
+        Demand {
             bw: Arc::clone(self),
+            down: true,
         }
     }
 
-    pub fn active(&self) -> usize {
-        self.active.load(Ordering::Relaxed)
+    pub fn want_up(self: &Arc<Self>) -> Demand {
+        self.up_demand.fetch_add(1, Ordering::AcqRel);
+        Demand {
+            bw: Arc::clone(self),
+            down: false,
+        }
     }
 
-    pub fn generation(&self) -> u64 {
-        self.gen.load(Ordering::Relaxed)
+    pub fn down_demand(&self) -> usize {
+        self.down_demand.load(Ordering::Relaxed)
     }
 
-    /// Bytes/s this connection may send to its client. Sum of shares ≤ down.
+    /// Bytes/s one flow that is actually sending may use. Idle sessions are
+    /// not in the denominator.
     pub fn down_share(&self) -> u64 {
-        share(self.down_rate, self.active())
+        share(self.down_rate, self.down_demand())
     }
 
-    /// Bytes/s this connection may receive. Reported as Hysteria-CC-RX.
+    /// Bytes/s one flow that is actually receiving may use.
     pub fn up_share(&self) -> u64 {
-        share(self.up_rate, self.active())
+        share(self.up_rate, self.up_demand.load(Ordering::Relaxed))
     }
 }
 
-fn share(rate: u64, active: usize) -> u64 {
-    let n = (active.max(1)) as u64;
+fn share(rate: u64, demand: usize) -> u64 {
+    let n = (demand.max(1)) as u64;
     (rate / n).max(1)
 }
 
-impl Drop for Share {
+impl Drop for Demand {
     fn drop(&mut self) {
-        self.bw.active.fetch_sub(1, Ordering::AcqRel);
-        self.bw.gen.fetch_add(1, Ordering::AcqRel);
+        let slot = if self.down {
+            &self.bw.down_demand
+        } else {
+            &self.bw.up_demand
+        };
+        slot.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -243,25 +299,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fair_share_sums_to_at_most_the_cap() {
-        let bw = Bandwidth::new(1_000, 10_000);
-        assert_eq!(bw.down_share(), 10_000);
-        assert_eq!(bw.up_share(), 1_000);
-        let a = bw.join();
-        let b = bw.join();
-        let c = bw.join();
-        let s = bw.down_share();
-        assert_eq!(s, 10_000 / 3);
-        assert!(3 * s <= 10_000);
-        assert_eq!(bw.up_share(), 1_000 / 3);
+    fn fair_share_counts_only_flows_that_want_to_send() {
+        let bw = Bandwidth::new(1_000_000, 1_000_000);
+        // An open session that has not asked for bandwidth gets the full cap
+        // when it is the only sender, and nothing is reserved for it before that.
+        assert_eq!(bw.down_share(), 1_000_000);
+        assert_eq!(bw.down_demand(), 0);
+        let a = bw.want_down();
+        let b = bw.want_down();
+        let c = bw.want_down();
+        assert_eq!(bw.down_share(), 1_000_000 / 3);
+        assert!(3 * bw.down_share() <= 1_000_000);
         drop(b);
-        assert_eq!(bw.active(), 2);
-        assert_eq!(bw.down_share(), 5_000);
+        assert_eq!(bw.down_demand(), 2);
+        assert_eq!(bw.down_share(), 500_000);
         drop(a);
         drop(c);
-        assert_eq!(bw.active(), 0);
+        assert_eq!(bw.down_demand(), 0);
+        assert_eq!(bw.down_share(), 1_000_000);
+        // Ingress demand is independent of egress demand.
+        let _up = bw.want_up();
+        assert_eq!(bw.up_share(), 1_000_000);
+        assert_eq!(bw.down_share(), 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn dropping_other_senders_ends_a_long_pacing_sleep() {
+        let bw = Bandwidth::new(1_000_000, 1_000_000);
+        let mut crowd = Vec::new();
+        for _ in 0..99 {
+            crowd.push(bw.want_down());
+        }
+        let sender = bw.want_down();
         assert_eq!(bw.down_share(), 10_000);
-        assert!(bw.generation() >= 6);
+        let bw2 = Arc::clone(&bw);
+        let task = tokio::spawn(async move {
+            let _hold = sender;
+            let mut pacer = Pacer::new();
+            // At 10 KiB/s this is two seconds if the share stays frozen.
+            pacer
+                .take_fair(|| bw2.down_share(), &bw2.down, 20_000)
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(crowd);
+        let started = Instant::now();
+        task.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "the last sender kept the share from when 100 flows were active"
+        );
     }
 
     #[test]

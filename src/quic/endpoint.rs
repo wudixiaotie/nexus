@@ -1,11 +1,12 @@
-//! UDP demux. New Initials spawn a connection task. Outgoing datagrams
-//! return here so only one task owns the socket.
+//! UDP demux. New Initials spawn a connection task. Sends run on a second
+//! task so a full send buffer cannot stop the socket from being read.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, RwLock};
 
@@ -26,63 +27,81 @@ pub async fn endpoint(
     bw: Arc<Bandwidth>,
     session_tx: mpsc::Sender<QuicSession>,
 ) -> Result<()> {
+    // quic-go and Hysteria enlarge this socket. The kernel default is about
+    // 208 KiB. Every Hy2 flow shares it; once it overflows, the kernel counts
+    // RcvbufErrors and drops datagrams. A lost TCP response then sits forever:
+    // the client waits for it, and we wait for a request the client will not
+    // send until that response arrives. Linux doubles the setsockopt value
+    // and will not exceed net.core.rmem_max / wmem_max.
+    let raw = SockRef::from(&*sock);
+    let want = 4 * 1024 * 1024;
+    let _ = raw.set_recv_buffer_size(want);
+    let _ = raw.set_send_buffer_size(want);
+    ::log::info!(
+        "udp buffers recv {} send {}",
+        raw.recv_buffer_size().unwrap_or(0),
+        raw.send_buffer_size().unwrap_or(0)
+    );
     let mut routes: HashMap<Cid, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let (out_tx, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(2048);
+    let send_sock = Arc::clone(&sock);
+    tokio::spawn(async move {
+        while let Some((peer, pkt)) = out_rx.recv().await {
+            if send_sock.send_to(&pkt, peer).await.is_err() {
+                break;
+            }
+        }
+    });
     let mut buf = vec![0u8; 2048];
     loop {
-        tokio::select! {
-            recvd = sock.recv_from(&mut buf) => {
-                let (n, peer) = recvd?;
-                let pkt = buf[..n].to_vec();
-                if pkt.is_empty() {
-                    continue;
-                }
-                let dcid = match peek_dcid(&pkt) {
-                    Some(c) => c,
-                    None => continue,
-                };
-                if let Some(tx) = routes.get(&dcid) {
-                    let _ = tx.try_send(pkt);
-                    continue;
-                }
-                // New Initial only.
-                if pkt[0] & 0xc0 != 0xc0 {
-                    continue;
-                }
-                let scid = Cid::new(&util::random::<8>()).unwrap();
-                let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
-                let (ingress_tx, ingress_rx) = mpsc::channel(128);
-                let (egress_tx, egress_rx) = mpsc::channel(64);
-                let session = QuicSession {
-                    ingress: ingress_rx,
-                    egress: egress_tx,
-                };
-                // A full session queue used to leave the route installed and
-                // the connection task unspawned, so every later packet for
-                // that CID was discarded and the client timed out.
-                if session_tx.try_send(session).is_err() {
-                    continue;
-                }
-                routes.insert(dcid.clone(), tx.clone());
-                routes.insert(scid.clone(), tx.clone());
-                let _ = tx.try_send(pkt);
-                let certs_c = Arc::clone(&certs);
-                let pool_c = Arc::clone(&quic_pool);
-                let bw_c = Arc::clone(&bw);
-                let out = out_tx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = drive_conn(peer, scid, rx, ingress_tx, egress_rx, certs_c, pool_c, bw_c, out).await {
-                        ::log::info!("quic conn: {e}");
-                    }
-                });
-            }
-            Some((peer, pkt)) = out_rx.recv() => {
-                let _ = sock.send_to(&pkt, peer).await;
-            }
-            else => break,
+        let (n, peer) = sock.recv_from(&mut buf).await?;
+        let pkt = buf[..n].to_vec();
+        if pkt.is_empty() {
+            continue;
         }
+        let dcid = match peek_dcid(&pkt) {
+            Some(c) => c,
+            None => continue,
+        };
+        if let Some(tx) = routes.get(&dcid) {
+            let _ = tx.try_send(pkt);
+            continue;
+        }
+        // New Initial only.
+        if pkt[0] & 0xc0 != 0xc0 {
+            continue;
+        }
+        let scid = Cid::new(&util::random::<8>()).unwrap();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
+        let (ingress_tx, ingress_rx) = mpsc::channel(128);
+        let (egress_tx, egress_rx) = mpsc::channel(64);
+        let session = QuicSession {
+            ingress: ingress_rx,
+            egress: egress_tx,
+        };
+        // A full session queue used to leave the route installed and
+        // the connection task unspawned, so every later packet for
+        // that CID was discarded and the client timed out.
+        if session_tx.try_send(session).is_err() {
+            continue;
+        }
+        routes.insert(dcid.clone(), tx.clone());
+        routes.insert(scid.clone(), tx.clone());
+        let _ = tx.try_send(pkt);
+        let certs_c = Arc::clone(&certs);
+        let pool_c = Arc::clone(&quic_pool);
+        let bw_c = Arc::clone(&bw);
+        let out = out_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = drive_conn(
+                peer, scid, rx, ingress_tx, egress_rx, certs_c, pool_c, bw_c, out,
+            )
+            .await
+            {
+                ::log::info!("quic conn: {e}");
+            }
+        });
     }
-    Ok(())
 }
 
 pub(crate) async fn drive_conn(

@@ -15,7 +15,7 @@ Adopted, because those are bugs on any QUIC stack:
 - Pacer budget is "left at last real send, plus rate times time since then". A check does not move the clock. `time_until_send` arms the connection loop.
 - Pad a packet to 4 bytes of payload so a lone PING can be sealed.
 
-Skipped as overhead for two protocols and one UDP socket: GSO, ECN, a second send-queue task, and a cap on tracked packets in the tens of thousands. The connection task awaits the UDP writer's channel. That blocks the connection only when the socket is behind, which is the backpressure we want. quic-go's non-blocking queue exists so one connection cannot stall the demux of every other connection; our demux is already a different task.
+Skipped as overhead for two protocols and one UDP socket: GSO, ECN, and a cap on tracked packets in the tens of thousands. The connection task awaits a channel to the UDP writer. That blocks the connection only when the socket is behind, which is the backpressure we want. The writer is its own task. Putting `send_to` in the receive loop stopped the socket from being read whenever the send buffer filled, the kernel then dropped datagrams, and a lost Hysteria TCP response left that flow waiting forever. quic-go keeps the send path off the receive loop for the same reason. The socket buffers are raised to 4 MiB, which is also what Hysteria asks for; the kernel still caps them at `net.core.rmem_max` and `net.core.wmem_max`.
 
 The fair-share pacer is ours, not quic-go's. Their pacer follows a bandwidth estimate (and inflates it by 5/4 so ACK jitter does not underfill the window). Our rate is configured. Estimating it again would fight the cap.
 
@@ -43,7 +43,7 @@ Hysteria's Brutal is a token bucket at a declared rate. It does not cut the rate
 
 Adopted: Brutal when the client declares a positive rate; BBR otherwise; the auth response carries our ingress share as `Hysteria-CC-RX`; in-flight capped until an RTT sample exists, then about two delay products, clamped.
 
-Different on purpose: the rate is `min(this connection's share of the configured down cap, the client's CC-RX)`. Hysteria assumes the process owns the link. We share one cap across every VLESS and Hy2 connection, and the share is read on each send so it changes as connections join and leave. Freezing it at auth time is how one early connection keeps the whole pipe.
+Different on purpose: the rate is `min(this connection's share of the configured down cap, the client's CC-RX)`. Hysteria assumes the process owns the link. The share's denominator is flows that currently have bytes to send, not every open session. It is read on each send, and a pacing sleep is at most 5 ms, so an idle or finished connection does not keep a slice and a straggler does not keep a deadline computed for a crowded pipe. The token bucket is the total. Freezing the share at auth time is how one early connection keeps the whole pipe.
 
 Skipped: the client's bandwidth config as a second source of truth, and Brutal's optional congestion-control negotiation beyond the one header we already parse.
 

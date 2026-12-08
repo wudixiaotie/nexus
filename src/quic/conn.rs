@@ -82,6 +82,9 @@ pub struct Conn {
     pub(crate) handshake_done_sent: bool,
     pub(crate) brutal: Option<Brutal>,
     pub(crate) bw: Arc<Bandwidth>,
+    /// Set while `sendq` holds application data, so an idle QUIC session
+    /// does not keep a slice of the down cap.
+    down_hold: Option<crate::bw::Demand>,
     /// Client-declared receive rate from Hysteria-CC-RX. Zero keeps BBR.
     pub(crate) declared: u64,
     pub(crate) egress_pacer: Pacer,
@@ -164,6 +167,7 @@ impl Conn {
             handshake_done_sent: false,
             brutal: None,
             bw,
+            down_hold: None,
             declared: 0,
             egress_pacer: Pacer::new(),
             window_cap: pool.window_cap(),
@@ -269,6 +273,11 @@ impl Conn {
     }
 
     pub(crate) fn can_send(&mut self, now: Instant, nbytes: usize) -> bool {
+        // The process bucket is the total. Refuse before the per-flow pacer
+        // consumes budget for a packet the cap will not allow.
+        if !self.bw.down.can_fit_at(nbytes, now) {
+            return false;
+        }
         let rate = self.egress_rate();
         if self.declared > 0 {
             if self.brutal.is_none() {
@@ -305,7 +314,29 @@ impl Conn {
     fn arm_pacer(&mut self, now: Instant, nbytes: usize) {
         let rate = self.egress_rate();
         if !self.egress_pacer.can_send(rate, nbytes, now) {
-            self.pace_wait = self.egress_pacer.time_until_send(rate, nbytes, now);
+            self.pace_wait = self
+                .egress_pacer
+                .time_until_send(rate, nbytes, now)
+                .map(|wait| wait.min(Duration::from_millis(5)));
+        } else {
+            // Share or the process bucket will allow the packet shortly.
+            // A long sleep here was computed from a denominator that may
+            // already be stale.
+            self.pace_wait = Some(Duration::from_millis(2));
+        }
+    }
+
+    fn sync_down_demand(&mut self) {
+        let want = self
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::Stream { .. } | Frame::Datagram(_)));
+        if want {
+            if self.down_hold.is_none() {
+                self.down_hold = Some(self.bw.want_down());
+            }
+        } else {
+            self.down_hold = None;
         }
     }
 }
@@ -706,6 +737,9 @@ impl Conn {
             // The receiver must be handed to the app before data. We send the
             // handle and keep `tx` to push this chunk. Store tx.
             self.stream_tx.insert(id, tx.clone());
+            if self.app_ingress.capacity() == 0 {
+                ::log::info!("ingress backpressure stream {id}");
+            }
             if self.app_ingress.send(kind).await.is_err() {
                 self.closed = true;
                 return;
@@ -714,6 +748,9 @@ impl Conn {
         if let Some(tx) = self.stream_tx.get(&id) {
             // Await so a full stream channel backpressures instead of
             // dropping bytes the peer will not retransmit as new data.
+            if tx.capacity() == 0 {
+                ::log::info!("stream backpressure id {id} bytes {}", deliver.len());
+            }
             if tx
                 .send(BytesIn {
                     data: deliver.clone(),
@@ -891,6 +928,7 @@ impl Conn {
             return pkts;
         }
         let now = Instant::now();
+        self.sync_down_demand();
         if std::env::var_os("NEXUS_POOL_LOG").is_some()
             && now.saturating_duration_since(self.stat_at) >= Duration::from_secs(2)
             && !self.sendq.is_empty()
@@ -920,6 +958,7 @@ impl Conn {
                 }
             }
         }
+        self.sync_down_demand();
         pkts
     }
 
@@ -1077,6 +1116,7 @@ impl Conn {
                 if level == Level::App && !probe {
                     let rate = self.egress_rate();
                     self.egress_pacer.on_sent(rate, pkt.len(), now);
+                    let _ = self.bw.down.try_take_at(pkt.len(), now);
                 }
             }
             self.spaces[level as usize].next_pn = pn + 1;

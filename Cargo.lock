@@ -397,6 +397,7 @@ dependencies = [
  "rand_core",
  "rustls",
  "sha2",
+ "socket2",
  "subtle",
  "tokio",
  "webpki-roots 0.26.11",
