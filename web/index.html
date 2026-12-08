@@ -219,6 +219,10 @@ img { max-width: 100%; display: block; }
   padding: 2px 0;
 }
 .msg:hover .copy, .copy:focus { opacity: 1; }
+.think { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
+.think summary { cursor: pointer; color: var(--faint); list-style: none; }
+.think summary::-webkit-details-marker { display: none; }
+.think-body { white-space: pre-wrap; margin-top: 6px; line-height: 1.55; max-height: 280px; overflow: auto; }
 
 .dock { flex-shrink: 0; padding: 0 12px calc(12px + env(safe-area-inset-bottom)); }
 .composer {
@@ -527,7 +531,47 @@ function openData(name, url) {
   a.click();
   setTimeout(function () { URL.revokeObjectURL(obj); }, 60000);
 }
-function appendMessage(role, content) {
+function showThink(div, text, open) {
+  if (!text) return;
+  let box = div.querySelector(".think");
+  if (!box) {
+    box = document.createElement("details");
+    box.className = "think";
+    const sum = document.createElement("summary");
+    sum.textContent = "思考";
+    const body = document.createElement("div");
+    body.className = "think-body";
+    box.appendChild(sum);
+    box.appendChild(body);
+    const main = div.querySelector(".body");
+    div.insertBefore(box, main || null);
+  }
+  box.querySelector(".think-body").textContent = text;
+  box.open = open;
+}
+function pieceOf(data) {
+  const choice = data.choices && data.choices[0];
+  if (!choice) return { content: "", thinking: "" };
+  const delta = choice.delta || choice.message || {};
+  const google = delta.extra_content && delta.extra_content.google;
+  const marked = !!(google && google.thought) || delta.thought === true;
+  let content = "";
+  let thinking = "";
+  if (typeof delta.content === "string") {
+    if (marked) thinking += delta.content;
+    else content += delta.content;
+  } else if (Array.isArray(delta.content)) {
+    delta.content.forEach(function (part) {
+      const text = part && part.text || "";
+      if (part && (part.thought || part.type === "thinking")) thinking += text;
+      else content += text;
+    });
+  }
+  if (typeof delta.reasoning_content === "string") thinking += delta.reasoning_content;
+  else if (typeof delta.reasoning === "string") thinking += delta.reasoning;
+  return { content: content, thinking: thinking };
+}
+function appendMessage(role, content, thinking) {
   const parsed = partsOf(content);
   const div = document.createElement("div");
   div.className = "msg " + (role === "user" ? "user" : "assistant");
@@ -564,6 +608,7 @@ function appendMessage(role, content) {
   body.className = "body";
   if (parsed.text) body.innerHTML = renderText(parsed.text);
   div.appendChild(body);
+  if (thinking) showThink(div, thinking, !parsed.text);
   if (parsed.text) {
     const copy = document.createElement("button");
     copy.type = "button";
@@ -741,7 +786,7 @@ async function openConv(id, title) {
   const msgs = await api("/conversations/" + id + "/messages");
   document.getElementById("messages").replaceChildren();
   if (!msgs.length) showEmpty();
-  else msgs.forEach(function (m) { appendMessage(m.role, m.content); });
+  else msgs.forEach(function (m) { appendMessage(m.role, m.content, m.thinking); });
   scrollDown();
   loadConversations();
 }
@@ -898,6 +943,7 @@ async function send() {
   const bubble = appendMessage("assistant", "");
   const bodyEl = bubble.querySelector(".body");
   let raw = "";
+  let thought = "";
   try {
     const res = await fetch(API + "/chat/completions", {
       method: "POST",
@@ -925,19 +971,23 @@ async function send() {
             err.textContent = (data.error.message || data.error) + "";
             return;
           }
-          const delta = data.choices && data.choices[0] && (data.choices[0].delta || data.choices[0].message);
-          raw += (delta && delta.content) || "";
+          const bit = pieceOf(data);
+          raw += bit.content;
+          thought += bit.thinking;
+          if (thought) showThink(bubble, thought, !raw);
         } catch (e) {}
       });
       bodyEl.textContent = raw;
       scrollDown();
     }
     bubble._raw = raw;
-    if (!raw) {
+    if (!raw && !thought) {
       bubble.remove();
       if (!err.textContent) err.textContent = "没有收到回复";
     } else {
-      bodyEl.innerHTML = renderText(raw);
+      if (raw) bodyEl.innerHTML = renderText(raw);
+      if (thought) showThink(bubble, thought, !raw);
+      if (!raw) return;
       const copy = document.createElement("button");
       copy.type = "button";
       copy.className = "copy";
@@ -952,7 +1002,7 @@ async function send() {
     }
   } catch (e) {
     if (e.name !== "AbortError") {
-      if (!raw) bubble.remove();
+      if (!raw && !thought) bubble.remove();
       err.textContent = "连接中断";
     } else if (raw) {
       bodyEl.innerHTML = renderText(raw);

@@ -177,6 +177,7 @@ fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     let _ = conn.execute("ALTER TABLE providers ADD COLUMN default_model TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE conversations ADD COLUMN provider TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE conversations ADD COLUMN model TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE messages ADD COLUMN thinking TEXT NOT NULL DEFAULT ''", []);
     Ok(())
 }
 
@@ -696,21 +697,94 @@ fn title_from_text(text: &str) -> String {
     flat.chars().take(32).collect()
 }
 
-fn sse_delta(line: &str) -> Option<String> {
+struct SsePiece {
+    content: String,
+    thinking: String,
+}
+
+fn sse_piece(line: &str) -> Option<SsePiece> {
     let rest = line.trim().strip_prefix("data:")?.trim();
     if rest.is_empty() || rest == "[DONE]" {
         return None;
     }
     let v: serde_json::Value = serde_json::from_str(rest).ok()?;
-    v["choices"][0]["delta"]["content"]
-        .as_str()
-        .or_else(|| v["choices"][0]["message"]["content"].as_str())
-        .map(|s| s.to_string())
+    Some(piece_from_choice(&v["choices"][0]))
+}
+
+fn piece_from_choice(choice: &serde_json::Value) -> SsePiece {
+    let delta = if choice.get("delta").map(|v| !v.is_null()).unwrap_or(false) {
+        &choice["delta"]
+    } else {
+        &choice["message"]
+    };
+    let marked = delta
+        .pointer("/extra_content/google/thought")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || delta.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut content = String::new();
+    let mut thinking = String::new();
+    match &delta["content"] {
+        serde_json::Value::String(s) => {
+            if marked {
+                thinking.push_str(s);
+            } else {
+                content.push_str(s);
+            }
+        }
+        serde_json::Value::Array(parts) => {
+            for part in parts {
+                let text = part.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let thought = part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || part.get("type").and_then(|v| v.as_str()) == Some("thinking");
+                if thought {
+                    thinking.push_str(text);
+                } else {
+                    content.push_str(text);
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(s) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
+        thinking.push_str(s);
+    } else if let Some(s) = delta.get("reasoning").and_then(|v| v.as_str()) {
+        thinking.push_str(s);
+    }
+    SsePiece { content, thinking }
+}
+
+fn sse_delta(line: &str) -> Option<String> {
+    let piece = sse_piece(line)?;
+    if piece.content.is_empty() {
+        None
+    } else {
+        Some(piece.content)
+    }
+}
+
+fn enable_thoughts(body: &mut serde_json::Value, provider: &str, base_url: &str) {
+    let gemini = provider.eq_ignore_ascii_case("gemini")
+        || provider.eq_ignore_ascii_case("google")
+        || base_url.contains("generativelanguage.googleapis.com");
+    if !gemini {
+        return;
+    }
+    let Some(obj) = body.as_object_mut() else { return };
+    let extra = obj.entry("extra_body").or_insert_with(|| serde_json::json!({}));
+    let Some(extra) = extra.as_object_mut() else { return };
+    let google = extra.entry("google").or_insert_with(|| serde_json::json!({}));
+    let Some(google) = google.as_object_mut() else { return };
+    let cfg = google.entry("thinking_config").or_insert_with(|| serde_json::json!({}));
+    if let Some(cfg) = cfg.as_object_mut() {
+        cfg.entry("include_thoughts").or_insert(serde_json::json!(true));
+    }
 }
 
 struct TeeSave<S> {
     inner: S,
     acc: String,
+    think: String,
     pending: String,
     db: Db,
     conv_id: String,
@@ -723,8 +797,9 @@ impl<S> TeeSave<S> {
     fn take_line(&mut self) {
         while let Some(idx) = self.pending.find('\n') {
             let line: String = self.pending.drain(..=idx).collect();
-            if let Some(delta) = sse_delta(line.trim_end_matches(['\r', '\n'])) {
-                self.acc.push_str(&delta);
+            if let Some(piece) = sse_piece(line.trim_end_matches(['\r', '\n'])) {
+                self.acc.push_str(&piece.content);
+                self.think.push_str(&piece.thinking);
             }
         }
     }
@@ -735,12 +810,14 @@ impl<S> TeeSave<S> {
         }
         self.take_line();
         let leftover = self.pending.trim().to_string();
-        if let Some(delta) = sse_delta(&leftover) {
-            self.acc.push_str(&delta);
+        if let Some(piece) = sse_piece(&leftover) {
+            self.acc.push_str(&piece.content);
+            self.think.push_str(&piece.thinking);
         }
         self.pending.clear();
         let text = self.acc.trim().to_string();
-        if text.is_empty() {
+        let thinking = self.think.trim().to_string();
+        if text.is_empty() && thinking.is_empty() {
             self.saved = true;
             return;
         }
@@ -754,8 +831,8 @@ impl<S> TeeSave<S> {
             let conn = db.lock().await;
             let now = chrono::Utc::now().timestamp();
             let _ = conn.execute(
-                "INSERT INTO messages (id, conversation_id, role, content, provider, model, created_at) VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6)",
-                params![Uuid::new_v4().to_string(), conv_id, stored, provider, model, now],
+                "INSERT INTO messages (id, conversation_id, role, content, provider, model, created_at, thinking) VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6, ?7)",
+                params![Uuid::new_v4().to_string(), conv_id, stored, provider, model, now, thinking],
             );
         });
     }
@@ -914,6 +991,7 @@ async fn chat_completions(
             body[k] = v.clone();
         }
     }
+    enable_thoughts(&mut body, &provider_name, &base_url);
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let resp = state
@@ -938,6 +1016,7 @@ async fn chat_completions(
         let tee = TeeSave {
             inner: resp.bytes_stream(),
             acc: String::new(),
+            think: String::new(),
             pending: String::new(),
             db: state.db.clone(),
             conv_id,
@@ -953,14 +1032,14 @@ async fn chat_completions(
             .unwrap())
     } else {
         let json: serde_json::Value = resp.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-        // Save assistant reply
-        if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
+        let piece = piece_from_choice(&json["choices"][0]);
+        if !piece.content.is_empty() || !piece.thinking.is_empty() {
             let db = state.db.lock().await;
             let now = chrono::Utc::now().timestamp();
-            let stored = serde_json::to_string(content).unwrap_or_else(|_| "\"\"".to_string());
+            let stored = serde_json::to_string(&piece.content).unwrap_or_else(|_| "\"\"".to_string());
             let _ = db.execute(
-                "INSERT INTO messages (id, conversation_id, role, content, provider, model, created_at) VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6)",
-                params![Uuid::new_v4().to_string(), conv_id, stored, provider_name, req.model, now],
+                "INSERT INTO messages (id, conversation_id, role, content, provider, model, created_at, thinking) VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6, ?7)",
+                params![Uuid::new_v4().to_string(), conv_id, stored, provider_name, req.model, now, piece.thinking],
             );
         }
         Ok(Json(json).into_response())
@@ -1071,7 +1150,7 @@ async fn get_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<Vec<Message>>, StatusCode> {
+) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
     let user_id = auth(&headers, &state.db).await?;
     let db = state.db.lock().await;
     // verify
@@ -1088,16 +1167,18 @@ async fn get_messages(
         return Err(StatusCode::FORBIDDEN);
     }
     let mut stmt = db
-        .prepare("SELECT role, content FROM messages WHERE conversation_id = ?1 ORDER BY created_at")
+        .prepare("SELECT role, content, thinking FROM messages WHERE conversation_id = ?1 ORDER BY created_at")
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let rows = stmt
         .query_map(params![id], |row| {
             let content_str: String = row.get(1)?;
             let content = serde_json::from_str(&content_str).unwrap_or(serde_json::Value::String(content_str));
-            Ok(Message {
-                role: row.get(0)?,
-                content,
-            })
+            let thinking: String = row.get(2)?;
+            let mut item = serde_json::json!({ "role": row.get::<_, String>(0)?, "content": content });
+            if !thinking.is_empty() {
+                item["thinking"] = serde_json::Value::String(thinking);
+            }
+            Ok(item)
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let msgs = rows.collect::<Result<Vec<_>, _>>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1178,6 +1259,16 @@ mod tests {
             Some("你")
         );
         assert_eq!(sse_delta("data: [DONE]"), None);
+    }
+
+    #[test]
+    fn separates_thinking_from_answer() {
+        let thought = sse_piece(r#"data: {"choices":[{"delta":{"content":"先想","extra_content":{"google":{"thought":true}}}}]}"#).unwrap();
+        assert_eq!(thought.thinking, "先想");
+        assert_eq!(thought.content, "");
+        let both = sse_piece(r#"data: {"choices":[{"delta":{"reasoning_content":"因为","content":"好"}}]}"#).unwrap();
+        assert_eq!(both.thinking, "因为");
+        assert_eq!(both.content, "好");
     }
 
     #[test]
