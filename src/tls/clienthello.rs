@@ -295,13 +295,36 @@ pub struct IncomingHello {
 
 /// Read one ClientHello. Starts in a 4 KiB block. If a record or the
 /// handshake message does not fit, allocate one 16 KiB block and finish.
+pub const ALERT_HANDSHAKE_FAILURE: u8 = 40;
+pub const ALERT_UNRECOGNIZED_NAME: u8 = 112;
+
+/// Write one plaintext fatal alert record and half-close. Errors are
+/// ignored: the peer may already be gone.
+pub async fn send_alert(sock: &mut TcpStream, desc: u8) {
+    use tokio::io::AsyncWriteExt;
+    let _ = sock.write_all(&alert_record(desc)).await;
+    let _ = sock.shutdown().await;
+}
+
+pub fn alert_record(desc: u8) -> [u8; 7] {
+    [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, desc]
+}
+
 pub async fn take_hello(
     sock: TcpStream,
     peer: SocketAddr,
     pool: &std::sync::Arc<Pool>,
 ) -> Result<IncomingHello> {
     let mut sock = sock;
-    let hello = read_records(&mut sock, pool).await?;
+    let hello = match read_records(&mut sock, pool).await {
+        Ok(h) => h,
+        Err(e) => {
+            // M4: a malformed or non-TLS hello gets a fatal alert, as
+            // TLS stacks send, rather than a bare close.
+            send_alert(&mut sock, ALERT_HANDSHAKE_FAILURE).await;
+            return Err(e);
+        }
+    };
     Ok(IncomingHello {
         hello: hello.0,
         peer,
@@ -561,4 +584,22 @@ mod tests {
             let _ = ClientHello::parse(&buf);
         }
     }
+
+    #[tokio::test]
+    async fn a_non_tls_hello_gets_a_handshake_failure_alert() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let (s, peer) = l.accept().await.unwrap();
+        assert!(take_hello(s, peer, &Pool::new(64 * 1024)).await.is_err());
+        assert_eq!(client.await.unwrap(), alert_record(ALERT_HANDSHAKE_FAILURE));
+    }
+
 }

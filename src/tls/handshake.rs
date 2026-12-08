@@ -332,7 +332,6 @@ pub fn self_signed_p384(
 }
 
 pub fn p384_xy(key: &p384::ecdsa::SigningKey) -> ([u8; 48], [u8; 48]) {
-    use p384::elliptic_curve::sec1::ToEncodedPoint;
     let point = key.verifying_key().to_encoded_point(false);
     let mut x = [0u8; 48];
     let mut y = [0u8; 48];
@@ -361,7 +360,7 @@ mod tests {
     fn flight_verifies_its_own_finished_shape() {
         let (sk, pk) = crypto::x25519_generate();
         let random = [1u8; 32];
-        let mut sid = [2u8; 32];
+        let sid = [2u8; 32];
         let msg = build_client_hello(&random, &sid, &pk, "example.com", &[b"http/1.1"], None);
         // session id in the built hello is plaintext; fine for this test.
         let hello = ClientHello::parse(&msg).unwrap();
