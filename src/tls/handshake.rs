@@ -116,6 +116,21 @@ pub fn accept(
     })
 }
 
+/// Longest DER ECDSA P-384 signature: SEQUENCE of two 49-byte INTEGERs.
+pub const P384_SIG_MAX: usize = 104;
+
+/// Length `accept` would produce for the encrypted flight, with the
+/// signature at its maximum size, without signing anything. The padding
+/// target for Reality and the fallback is computed from this, so a
+/// handshake no longer costs three signatures.
+pub fn flight_len_max(sni_ack: bool, alpn: Option<&[u8]>, certs: &[Vec<u8>], p384: bool) -> usize {
+    let sig = if p384 { P384_SIG_MAX } else { 64 };
+    encrypted_extensions(sni_ack, alpn, None).len()
+        + certificate_msg(certs).len()
+        + 4 + 2 + 2 + sig
+        + 4 + 32
+}
+
 pub fn verify_client_finished(
     client_hs_secret: &[u8; 32],
     transcript_hash: &[u8; 32],
@@ -370,6 +385,26 @@ mod tests {
         // header 4 + version 2 + random 32 + sidlen 1 + sid + cipher 2 + comp 1 + extlen 2
         let sidlen = sh[4 + 2 + 32] as usize;
         4 + 2 + 32 + 1 + sidlen + 2 + 1 + 2
+    }
+
+    #[test]
+    fn flight_len_max_bounds_the_real_flight() {
+        let (sk, pk) = crypto::x25519_generate();
+        let msg = build_client_hello(&[1u8; 32], &[2u8; 32], &pk, "example.com", &[b"h2"], None);
+        let hello = ClientHello::parse(&msg).unwrap();
+        let (key, cert, _, _) = self_signed_p384("example.com", None, 3600).unwrap();
+        let chain = vec![cert, vec![0x30u8; 900]];
+        let id = ServerIdentity::P384 {
+            key,
+            chain: chain.clone(),
+        };
+        let _ = sk;
+        let max = flight_len_max(hello.sni.is_some(), Some(b"h2"), &chain, true);
+        for _ in 0..20 {
+            let f = accept(&hello, &id, Some(b"h2"), None).unwrap();
+            assert!(f.handshake_flight.len() <= max);
+            assert!(f.handshake_flight.len() + 3 >= max);
+        }
     }
 
     #[test]

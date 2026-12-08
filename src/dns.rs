@@ -1,15 +1,16 @@
 //! UDP stub resolver.
 //!
-//! Reads `/etc/resolv.conf`, asks for A and AAAA, and caches 256 names with
-//! TTL capped at 10 seconds. Lookups never touch Tokio's blocking pool.
+//! Reads `/etc/resolv.conf`, asks for A and AAAA in parallel, and caches 256
+//! names with TTL capped at 10 seconds (5 s for empty answers). Each query
+//! uses its own random-port socket. Lookups never touch Tokio's blocking pool.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::OnceCell;
 use tokio::time::timeout;
 
 use crate::util::{self};
@@ -46,6 +47,14 @@ fn hosts_in(text: &str, host: &str) -> Vec<IpAddr> {
 
 const CACHE_CAP: usize = 256;
 const TTL_CAP: u64 = 10;
+/// NXDOMAIN and empty answers are cached briefly so a client hammering a
+/// dead name does not turn into one upstream query per request.
+const NEG_TTL: u64 = 5;
+/// Per-server wait. glibc's default is 5 s with 2 attempts; a proxy needs
+/// to fail over sooner.
+const SERVER_TIMEOUT: Duration = Duration::from_secs(2);
+
+type Answer = std::result::Result<Vec<IpAddr>, String>;
 
 struct Entry {
     addrs: Vec<IpAddr>,
@@ -55,7 +64,8 @@ struct Entry {
 pub struct Resolver {
     servers: Vec<SocketAddr>,
     cache: Mutex<HashMap<(String, u16), Entry>>,
-    sock: AsyncMutex<Option<UdpSocket>>,
+    /// Identical concurrent lookups share one query.
+    inflight: Mutex<HashMap<(String, u16), Arc<OnceCell<Answer>>>>,
 }
 
 impl Resolver {
@@ -66,10 +76,14 @@ impl Resolver {
                 SocketAddr::from((Ipv4Addr::new(9, 9, 9, 9), 53)),
             ]
         });
+        Self::with_servers(servers)
+    }
+
+    pub fn with_servers(servers: Vec<SocketAddr>) -> Self {
         Resolver {
             servers,
             cache: Mutex::new(HashMap::new()),
-            sock: AsyncMutex::new(None),
+            inflight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -83,33 +97,61 @@ impl Resolver {
         if let Some(ips) = read_hosts(host) {
             return Ok(ips);
         }
+        // A and AAAA in parallel, like Go's resolver and glibc's
+        // single-request default.
+        let (v4, v6) = tokio::join!(self.lookup_type(host, 1), self.lookup_type(host, 28));
         let mut out = Vec::new();
-        out.extend(self.lookup_type(host, 1).await?);
-        match self.lookup_type(host, 28).await {
-            Ok(v6) => out.extend(v6),
-            Err(e) => {
-                if out.is_empty() {
-                    return Err(e);
+        let mut first_err = None;
+        for r in [v4, v6] {
+            match r {
+                Ok(v) => out.extend(v),
+                Err(e) => {
+                    first_err.get_or_insert(e);
                 }
             }
         }
         if out.is_empty() {
-            return Err(err!("dns: no address for {host}"));
+            return Err(first_err.unwrap_or_else(|| err!("dns: no address for {host}")));
         }
         Ok(out)
     }
 
     async fn lookup_type(&self, host: &str, qtype: u16) -> Result<Vec<IpAddr>> {
         let key = (host.to_ascii_lowercase(), qtype);
-        {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(e) = cache.get(&key) {
-                if e.exp > Instant::now() {
-                    return Ok(e.addrs.clone());
-                }
-            }
+        if let Some(addrs) = self.cached(&key) {
+            return Ok(addrs);
         }
-        let addrs = self.query(&key.0, qtype).await?;
+        let cell = {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(map.entry(key.clone()).or_default())
+        };
+        let ans = cell
+            .get_or_init(|| async {
+                let r = self.query(&key.0, qtype).await.map_err(|e| e.to_string());
+                if let Ok(addrs) = &r {
+                    self.store(&key, addrs);
+                }
+                self.inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                r
+            })
+            .await
+            .clone();
+        ans.map_err(|e| err!("{e}"))
+    }
+
+    fn cached(&self, key: &(String, u16)) -> Option<Vec<IpAddr>> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(key)
+            .filter(|e| e.exp > Instant::now())
+            .map(|e| e.addrs.clone())
+    }
+
+    fn store(&self, key: &(String, u16), addrs: &[IpAddr]) {
+        let ttl = if addrs.is_empty() { NEG_TTL } else { TTL_CAP };
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= CACHE_CAP {
             cache.retain(|_, e| e.exp > Instant::now());
@@ -120,40 +162,63 @@ impl Resolver {
             }
         }
         cache.insert(
-            key,
+            key.clone(),
             Entry {
-                addrs: addrs.clone(),
-                exp: Instant::now() + Duration::from_secs(TTL_CAP),
+                addrs: addrs.to_vec(),
+                exp: Instant::now() + Duration::from_secs(ttl),
             },
         );
-        Ok(addrs)
     }
 
+    /// One query per call on its own random-port socket, connected to the
+    /// server so the kernel drops datagrams from any other source. Replies
+    /// with the wrong ID or question are ignored and the read continues
+    /// until the deadline, as in Go's dnsPacketRoundTrip.
     async fn query(&self, host: &str, qtype: u16) -> Result<Vec<IpAddr>> {
-        let id = u16::from_be_bytes(util::random::<2>());
-        let pkt = build_query(id, host, qtype)?;
-        let mut guard = self.sock.lock().await;
-        if guard.is_none() {
-            *guard = Some(UdpSocket::bind("0.0.0.0:0").await?);
-        }
-        let sock = guard.as_ref().unwrap();
         let mut last = err!("dns: no server");
         for server in &self.servers {
-            if sock.send_to(&pkt, server).await.is_err() {
-                continue;
-            }
-            let mut buf = [0u8; 1500];
-            match timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await {
-                Ok(Ok((n, _))) => match parse_response(&buf[..n], id, qtype) {
-                    Ok(v) => return Ok(v),
-                    Err(e) => last = e,
-                },
-                Ok(Err(e)) => last = e.into(),
+            let id = u16::from_be_bytes(util::random::<2>());
+            let pkt = build_query(id, host, qtype)?;
+            match timeout(SERVER_TIMEOUT, exchange(*server, &pkt, id, qtype)).await {
+                Ok(Ok(v)) => return Ok(v),
+                Ok(Err(e)) => last = e,
                 Err(_) => last = err!("dns timeout"),
             }
         }
         Err(last)
     }
+}
+
+async fn exchange(server: SocketAddr, pkt: &[u8], id: u16, qtype: u16) -> Result<Vec<IpAddr>> {
+    let bind: SocketAddr = if server.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let sock = UdpSocket::bind(bind).await?;
+    sock.connect(server).await?;
+    sock.send(pkt).await?;
+    let mut buf = [0u8; 1500];
+    loop {
+        let n = sock.recv(&mut buf).await?;
+        let resp = &buf[..n];
+        if !same_question(pkt, resp) {
+            continue;
+        }
+        match parse_response(resp, id, qtype) {
+            Err(e) if e.to_string().contains("id mismatch") => continue,
+            r => return r,
+        }
+    }
+}
+
+/// The reply is a response (QR set) echoing our question section.
+fn same_question(query: &[u8], resp: &[u8]) -> bool {
+    let q = &query[12..];
+    resp.len() >= 12 + q.len()
+        && resp[2] & 0x80 != 0
+        && resp[4..6] == query[4..6]
+        && resp[12..12 + q.len()].eq_ignore_ascii_case(q)
 }
 
 fn read_resolv() -> Option<Vec<SocketAddr>> {
@@ -205,6 +270,10 @@ pub fn parse_response(buf: &[u8], id: u16, qtype: u16) -> Result<Vec<IpAddr>> {
         return Err(err!("dns id mismatch"));
     }
     let rcode = buf[3] & 0x0f;
+    if rcode == 3 {
+        // NXDOMAIN: a definite empty answer, cached as negative.
+        return Ok(Vec::new());
+    }
     if rcode != 0 {
         return Err(err!("dns rcode {rcode}"));
     }
@@ -303,5 +372,64 @@ mod tests {
     fn rejects_bad_id() {
         let pkt = build_query(1, "example.com", 1).unwrap();
         assert!(parse_response(&pkt, 2, 1).is_err());
+    }
+
+    /// A fake DNS server: answers A queries with 10.0.0.<n> after a spoofed
+    /// reply with the wrong ID, and counts queries.
+    async fn fake_server(delay: Duration) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&count);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let q = buf[..n].to_vec();
+                tokio::time::sleep(delay).await;
+                let qtype = u16::from_be_bytes([q[n - 4], q[n - 3]]);
+                let mut bad = q.clone();
+                bad[0] ^= 0xff;
+                bad[2] |= 0x80;
+                let _ = sock.send_to(&bad, peer).await;
+                let mut r = q.clone();
+                r[2] |= 0x80;
+                if qtype == 1 {
+                    r[7] = 1;
+                    r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 7]);
+                }
+                let _ = sock.send_to(&r, peer).await;
+            }
+        });
+        (addr, count)
+    }
+
+    #[tokio::test]
+    async fn spoofed_ids_are_skipped_and_concurrent_lookups_coalesce() {
+        let (addr, count) = fake_server(Duration::from_millis(50)).await;
+        let r = Arc::new(Resolver::with_servers(vec![addr]));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let r = Arc::clone(&r);
+            tasks.push(tokio::spawn(async move { r.lookup("coalesce.test").await }));
+        }
+        for t in tasks {
+            let ips = t.await.unwrap().unwrap();
+            assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))]);
+        }
+        // One A and one AAAA for all eight callers.
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Cached, including the empty AAAA answer.
+        r.lookup("coalesce.test").await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn nxdomain_is_an_empty_answer() {
+        let mut pkt = build_query(7, "nx.test", 1).unwrap();
+        pkt[2] |= 0x80;
+        pkt[3] = 0x83;
+        assert!(parse_response(&pkt, 7, 1).unwrap().is_empty());
     }
 }

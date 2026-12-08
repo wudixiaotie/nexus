@@ -22,11 +22,12 @@ pub const DEFAULT_RTT_MS: u32 = 250;
 pub const DEFAULT_HEADROOM_X100: u32 = 200;
 pub const FLOOR_VLESS: u64 = 1024 * 1024;
 pub const FLOOR_QUIC: u64 = 2 * 1024 * 1024;
-/// Bytes of the VLESS pool one relay pins while Vision is on:
-/// TLS raw, TLS hold, seal, uplink read, scratch, vision output,
-/// downlink read, vision frame.
-pub const VLESS_CONN_BYTES: u64 = 112 * 1024;
-pub const QUIC_CONN_BYTES: u64 = 256 * 1024;
+/// Heap, task and kernel socket memory of one idle VLESS session outside the
+/// pool (300 idle sessions measured 22 MiB RSS in total).
+pub const VLESS_STATE_BYTES: u64 = 32 * 1024;
+/// Same for a Hysteria 2 connection: QUIC state, sent-packet history, the
+/// UDP session table.
+pub const HY2_STATE_BYTES: u64 = 192 * 1024;
 /// RSS does not yet include the DNS cache or per-connection objects.
 pub const STATE_ALLOWANCE: u64 = 8 * 1024 * 1024;
 
@@ -145,32 +146,32 @@ pub fn size(inp: &Input) -> Plan {
     if let Some(q) = inp.quic_pool {
         quic_cap = q.min(total);
     }
-    // One block stays free so a new ClientHello can still be read.
-    let usable = vless_cap.saturating_sub(16 * 1024);
-    let mut vless_sessions = (usable / VLESS_CONN_BYTES).clamp(1, 512) as u32;
-    let mut hy2_sessions = (quic_cap / QUIC_CONN_BYTES).clamp(1, 256) as u32;
+    // Session caps are sized from the memory left after the pool, not from
+    // the pool: an idle relay borrows no blocks, so a session costs its
+    // task, TLS or QUIC state and socket. Bandwidth only sizes the pool.
+    let state_budget = budget.saturating_sub(total);
+    let mut vless_sessions = (state_budget * 2 / 3 / VLESS_STATE_BYTES).clamp(64, 4096) as u32;
+    let mut hy2_sessions = (state_budget / 3 / HY2_STATE_BYTES).clamp(16, 1024) as u32;
     if let Some(sessions) = inp.sessions {
         let t = sessions.max(2);
         vless_sessions = (t * 4 / 5).max(1);
         hy2_sessions = t.saturating_sub(vless_sessions).max(1);
     }
-    let bdp = inp.bw_up.max(1).saturating_mul(rtt_ms as u64) / 1000;
-    let per_bdp = (bdp / u64::from(hy2_sessions.max(1))).max(64 * 1024);
-    let share = (quic_cap / u64::from(hy2_sessions.max(1))).clamp(64 * 1024, 1024 * 1024);
-    let mut quic_window = share.min(per_bdp);
-    if quic_window < 64 * 1024 {
-        quic_window = 64 * 1024;
-    }
-    let mut stream_window = (quic_window / 4).clamp(16 * 1024, 256 * 1024);
+    // Windows start small and grow with the measured rate (Pool::next_recv_window).
+    // The cap is twice the upload BDP, at most half the QUIC side.
+    let bdp_up = inp.bw_up.max(1).saturating_mul(rtt_ms as u64) / 1000;
+    let mut quic_window = bdp_up
+        .saturating_mul(2)
+        .min(quic_cap / 2)
+        .clamp(64 * 1024, 16 * 1024 * 1024);
+    let mut stream_window = (quic_window / 4).clamp(16 * 1024, 1024 * 1024);
     if let Some(w) = inp.quic_window {
         quic_window = w.max(1);
     }
     if let Some(w) = inp.stream_window {
         stream_window = w.min(quic_window).max(1);
     }
-    let mut per_conn = (48 * 1024u64)
-        .min(vless_cap / u64::from(vless_sessions.max(1)))
-        .max(8 * 1024);
+    let mut per_conn = (vless_cap / 64).clamp(8 * 1024, 48 * 1024);
     if let Some(c) = inp.per_conn_cap {
         per_conn = c.max(1);
     }
@@ -437,10 +438,12 @@ mod tests {
         assert_eq!(p.vless_cap, p.pool - p.quic_floor);
         assert_eq!(p.quic_cap, p.pool - p.vless_floor);
         assert!(p.pool <= p.budget);
-        assert_eq!(p.vless_sessions, 46);
-        assert_eq!(p.hy2_sessions, 20);
-        assert_eq!(p.quic_window, 156_250);
-        assert_eq!(p.stream_window, 39_062);
+        // Sessions come from the 160 MiB budget minus the pool, not the pool.
+        assert_eq!(p.vless_sessions, 3286);
+        assert_eq!(p.hy2_sessions, 273);
+        // min(2 × 3.125 MB upload BDP, quic_cap / 2).
+        assert_eq!(p.quic_window, p.quic_cap / 2);
+        assert_eq!(p.stream_window, p.quic_window / 4);
         assert_eq!(p.per_conn, 48 * 1024);
     }
 
@@ -454,10 +457,10 @@ mod tests {
         assert_eq!(p.vless_cap, 53_125_000);
         assert_eq!(p.quic_cap, 53_125_000);
         assert!(p.need < p.budget);
-        assert_eq!(p.vless_sessions, 463);
-        assert_eq!(p.hy2_sessions, 202);
-        assert_eq!(p.quic_window, 154_702);
-        assert_eq!(p.stream_window, 38_675);
+        assert_eq!(p.vless_sessions, 2141);
+        assert_eq!(p.hy2_sessions, 178);
+        assert_eq!(p.quic_window, 16 * 1024 * 1024);
+        assert_eq!(p.stream_window, 1024 * 1024);
     }
 
     #[test]

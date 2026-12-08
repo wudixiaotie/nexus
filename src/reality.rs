@@ -46,6 +46,11 @@ impl Identity {
         cert
     }
 
+    /// Length of every certificate `cert_for` returns.
+    pub fn cert_len(&self) -> usize {
+        self.template.len()
+    }
+
     pub fn signing_key(&self) -> &SigningKey {
         &self.key
     }
