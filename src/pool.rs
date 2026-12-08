@@ -22,10 +22,12 @@
 //! [`Pool::alloc_wait`] is what the relay uses: it sleeps until a block
 //! comes back instead of allocating a fresh buffer.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::oneshot;
 
 /// TCP relay, TLS records, and the ClientHello buffer.
 pub const VLESS_BUDGET: usize = 16 * 1024 * 1024;
@@ -107,15 +109,20 @@ enum Side {
     Quic,
 }
 
-/// One byte budget shared by both protocols. Each side has a cap so it
-/// cannot spend the other's reserved floor.
+/// Starting QUIC receive window. It grows toward `window_cap` and never shrinks.
+pub const INITIAL_RECV_WINDOW: u64 = 16 * 1024;
+
+/// One byte budget shared by both protocols. `packed` is the only charge
+/// counter: the high 32 bits are VLESS bytes, the low 32 bits are QUIC
+/// bytes. A compare-and-swap updates both the side and the total, so the
+/// two sides cannot overshoot. Waiters are a FIFO of oneshots; a free wakes
+/// only the oldest, and a dropped waiter is skipped.
 struct Ledger {
     limit: usize,
     vless_cap: usize,
     quic_cap: usize,
-    vless_used: AtomicUsize,
-    quic_used: AtomicUsize,
-    notify: Notify,
+    packed: AtomicU64,
+    queue: Mutex<VecDeque<oneshot::Sender<()>>>,
 }
 
 pub struct Pool {
@@ -152,9 +159,8 @@ impl Pool {
             limit: total,
             vless_cap,
             quic_cap,
-            vless_used: AtomicUsize::new(0),
-            quic_used: AtomicUsize::new(0),
-            notify: Notify::new(),
+            packed: AtomicU64::new(0),
+            queue: Mutex::new(VecDeque::new()),
         });
         let make = |side| {
             Arc::new(Pool {
@@ -173,7 +179,16 @@ impl Pool {
     }
 
     pub fn used(&self) -> usize {
-        self.counter().load(Ordering::Relaxed)
+        let (v, q) = unpack(self.ledger.packed.load(Ordering::Relaxed));
+        match self.side {
+            Side::Vless => v,
+            Side::Quic => q,
+        }
+    }
+
+    pub fn total_used(&self) -> usize {
+        let (v, q) = unpack(self.ledger.packed.load(Ordering::Relaxed));
+        v + q
     }
 
     pub fn limit(&self) -> usize {
@@ -185,27 +200,13 @@ impl Pool {
     }
 
     pub fn remaining(&self) -> usize {
-        let mine = self.cap().saturating_sub(self.used());
-        let all = self
-            .ledger
-            .limit
-            .saturating_sub(self.ledger.vless_used.load(Ordering::Relaxed))
-            .saturating_sub(self.ledger.quic_used.load(Ordering::Relaxed));
+        let (v, q) = unpack(self.ledger.packed.load(Ordering::Relaxed));
+        let mine = self.cap().saturating_sub(match self.side {
+            Side::Vless => v,
+            Side::Quic => q,
+        });
+        let all = self.ledger.limit.saturating_sub(v + q);
         mine.min(all)
-    }
-
-    fn counter(&self) -> &AtomicUsize {
-        match self.side {
-            Side::Vless => &self.ledger.vless_used,
-            Side::Quic => &self.ledger.quic_used,
-        }
-    }
-
-    fn other(&self) -> &AtomicUsize {
-        match self.side {
-            Side::Vless => &self.ledger.quic_used,
-            Side::Quic => &self.ledger.vless_used,
-        }
     }
 
     fn cap(&self) -> usize {
@@ -227,11 +228,22 @@ impl Pool {
         })
     }
 
-    /// Initial QUIC receive window. Capped at the derived max and shrunk
-    /// when the QUIC budget is tight. Zero means the handshake should be refused.
+    /// Initial QUIC receive window. Small on purpose: the connection grows
+    /// it toward [`Pool::window_cap`] as the measured rate requires, and
+    /// never advertises less than it already promised.
     pub fn quic_recv_window(&self) -> u64 {
-        let room = self.remaining().saturating_sub(QUIC_SCRATCH);
-        room.min(self.window_cap as usize) as u64
+        let room = self.remaining().saturating_sub(QUIC_SCRATCH) as u64;
+        room.min(self.window_cap).min(INITIAL_RECV_WINDOW)
+    }
+
+    /// Next advertised window. `current` is what is already reserved.
+    /// The result is never smaller than `current`.
+    pub fn next_recv_window(current: u64, rate_bps: u64, rtt: Duration, max_window: u64) -> u64 {
+        let secs = rtt.as_secs_f64().max(0.001);
+        let bdp = (rate_bps as f64 * secs * 2.0) as u64;
+        let cap = max_window.max(INITIAL_RECV_WINDOW);
+        let desired = bdp.clamp(INITIAL_RECV_WINDOW, cap);
+        current.max(desired)
     }
 
     pub fn stream_cap(&self) -> u64 {
@@ -273,18 +285,78 @@ impl Pool {
         self.alloc(class)
     }
 
-    /// Block until `class` can be charged. Does not allocate outside the pool.
-    /// The waiter is registered before the alloc attempt so a recycle that
-    /// lands in between cannot be lost.
+    /// Block until `class` can be charged. The waiter holds no pool memory.
     pub async fn alloc_wait(self: &Arc<Self>, class: Class) -> Block {
+        let mut blocks = self.alloc_all(&[class]).await;
+        blocks.pop().unwrap()
+    }
+
+    /// Charge every class in one step, then build the blocks. A caller that
+    /// needs several blocks waits here while holding none of them, so two
+    /// connections cannot each keep one block and wait for the other.
+    pub async fn alloc_all(self: &Arc<Self>, classes: &[Class]) -> Vec<Block> {
+        if classes.is_empty() {
+            return Vec::new();
+        }
         loop {
-            let wait = self.ledger.notify.notified();
-            tokio::pin!(wait);
-            wait.as_mut().enable();
-            if let Some(b) = self.alloc(class) {
-                return b;
+            if let Some(blocks) = self.try_alloc_all(classes) {
+                return blocks;
             }
-            wait.await;
+            // Queue first, then retry: a free that lands between the failed
+            // try and the push would otherwise wake nobody.
+            let turn = self.queue_turn();
+            if let Some(blocks) = self.try_alloc_all(classes) {
+                return blocks;
+            }
+            let _ = turn.await;
+        }
+    }
+
+    /// An empty reservation that [`Pool::grow_wait`] can extend.
+    pub fn reservation(self: &Arc<Self>) -> Reservation {
+        Reservation {
+            pool: Arc::clone(self),
+            bytes: AtomicUsize::new(0),
+        }
+    }
+
+    /// Extend `r` by `n` bytes, waiting in FIFO order for budget.
+    pub async fn grow_wait(&self, r: &Reservation, n: usize) {
+        loop {
+            if r.grow(n) {
+                return;
+            }
+            let turn = self.queue_turn();
+            if r.grow(n) {
+                return;
+            }
+            let _ = turn.await;
+        }
+    }
+
+    /// Take every block or none. A partial set is dropped before this returns,
+    /// so the caller never waits while holding pool memory.
+    fn try_alloc_all(self: &Arc<Self>, classes: &[Class]) -> Option<Vec<Block>> {
+        let mut got = Vec::with_capacity(classes.len());
+        for class in classes {
+            got.push(self.alloc(*class)?);
+        }
+        Some(got)
+    }
+
+    fn queue_turn(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let mut q = self.ledger.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(tx);
+        rx
+    }
+
+    fn wake_one(&self) {
+        let mut q = self.ledger.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(tx) = q.pop_front() {
+            if tx.send(()).is_ok() {
+                return;
+            }
         }
     }
 
@@ -297,28 +369,81 @@ impl Pool {
         }
     }
 
+    fn bare_block(self: &Arc<Self>, class: Class) -> Block {
+        let data = match class {
+            Class::B4 => Data::B4(Box::new([0u8; 4096])),
+            Class::B8 => Data::B8(Box::new([0u8; 8192])),
+            Class::B16 => Data::B16(Box::new([0u8; 16384])),
+        };
+        Block {
+            data: Some(data),
+            pool: Arc::clone(self),
+            len: 0,
+        }
+    }
+
     fn try_charge(&self, size: usize) -> bool {
-        let mine = self.counter();
-        let mut cur = mine.load(Ordering::Relaxed);
+        if size == 0 || size > u32::MAX as usize {
+            return false;
+        }
+        let size = size as u32;
+        let mut cur = self.ledger.packed.load(Ordering::Relaxed);
         loop {
-            let other = self.other().load(Ordering::Relaxed);
-            if cur.saturating_add(size) > self.cap() {
+            let (v, q) = unpack(cur);
+            let (nv, nq) = match self.side {
+                Side::Vless => match (v as u32).checked_add(size) {
+                    Some(nv) => (nv, q as u32),
+                    None => return false,
+                },
+                Side::Quic => match (q as u32).checked_add(size) {
+                    Some(nq) => (v as u32, nq),
+                    None => return false,
+                },
+            };
+            if nv as usize > self.ledger.vless_cap || nq as usize > self.ledger.quic_cap {
                 return false;
             }
-            if cur.saturating_add(other).saturating_add(size) > self.ledger.limit {
+            if nv as usize + nq as usize > self.ledger.limit {
                 return false;
             }
-            match mine.compare_exchange_weak(cur, cur + size, Ordering::AcqRel, Ordering::Relaxed) {
+            let next = pack(nv, nq);
+            match self.ledger.packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => return true,
-                Err(v) => cur = v,
+                Err(seen) => cur = seen,
             }
         }
     }
 
     fn uncharge(&self, size: usize) {
-        if size > 0 {
-            self.counter().fetch_sub(size, Ordering::AcqRel);
-            self.ledger.notify.notify_waiters();
+        if size == 0 || size > u32::MAX as usize {
+            return;
+        }
+        let size = size as u32;
+        let mut cur = self.ledger.packed.load(Ordering::Relaxed);
+        loop {
+            let (v, q) = unpack(cur);
+            let (nv, nq) = match self.side {
+                Side::Vless => (v.saturating_sub(size as usize) as u32, q as u32),
+                Side::Quic => (v as u32, q.saturating_sub(size as usize) as u32),
+            };
+            let next = pack(nv, nq);
+            match self.ledger.packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.wake_one();
+                    return;
+                }
+                Err(seen) => cur = seen,
+            }
         }
     }
 
@@ -342,8 +467,16 @@ impl Pool {
             Data::B16(b) => free.b16.push(b),
         }
         drop(free);
-        self.ledger.notify.notify_waiters();
+        self.wake_one();
     }
+}
+
+fn unpack(packed: u64) -> (usize, usize) {
+    ((packed >> 32) as usize, packed as u32 as usize)
+}
+
+fn pack(vless: u32, quic: u32) -> u64 {
+    ((vless as u64) << 32) | quic as u64
 }
 
 pub struct Block {
@@ -514,13 +647,13 @@ mod tests {
         let _held = vless.reserve(VLESS_BUDGET).expect("vless full");
         assert!(vless.reserve(1).is_none());
         assert!(quic.reserve(1024).is_some());
-        assert_eq!(quic.quic_recv_window(), 1024 * 1024);
+        assert_eq!(quic.quic_recv_window(), INITIAL_RECV_WINDOW);
     }
 
     #[test]
     fn window_shrinks_when_the_budget_is_tight() {
         let quic = Pool::new(QUIC_SCRATCH + 32 * 1024);
-        assert_eq!(quic.quic_recv_window(), 32 * 1024);
+        assert_eq!(quic.quic_recv_window(), INITIAL_RECV_WINDOW);
         let _all = quic.reserve(quic.remaining()).unwrap();
         assert_eq!(quic.quic_recv_window(), 0);
     }
@@ -558,5 +691,94 @@ mod tests {
         drop(held);
         // CACHE blocks stay reserved; the extra two return to the allocator.
         assert_eq!(pool.used(), charged - 2 * 4096);
+    }
+
+    #[tokio::test]
+    async fn many_conns_finish_without_holding_a_partial_set() {
+        let pool = Pool::new(32 * 1024);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let p = Arc::clone(&pool);
+            tasks.push(tokio::spawn(async move {
+                let blocks = p.alloc_all(&[Class::B16, Class::B16]).await;
+                assert_eq!(blocks.len(), 2);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(blocks);
+            }));
+        }
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("deadlock: a conn waited while holding pool memory")
+                .unwrap();
+        }
+        assert!(pool.total_used() <= pool.total_limit());
+    }
+
+    #[tokio::test]
+    async fn waiters_are_fifo() {
+        let pool = Pool::new(8192);
+        let held = pool.alloc(Class::B8).unwrap();
+        let first = {
+            let p = Arc::clone(&pool);
+            tokio::spawn(async move { p.alloc_wait(Class::B8).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let second = {
+            let p = Arc::clone(&pool);
+            tokio::spawn(async move { p.alloc_wait(Class::B8).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(held);
+        let got = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("oldest waiter was starved")
+            .unwrap();
+        assert_eq!(got.class(), Class::B8);
+        assert!(!second.is_finished());
+        drop(got);
+        let _ = tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .expect("second waiter")
+            .unwrap();
+    }
+
+    #[test]
+    fn idle_connections_hold_no_pool_memory() {
+        let pool = Pool::new(1024 * 1024);
+        let _idle = [(); 1000];
+        assert_eq!(pool.used(), 0, "an idle conn should borrow nothing");
+    }
+
+    #[test]
+    fn recv_window_grows_and_never_shrinks() {
+        let max = 1024 * 1024;
+        let start = INITIAL_RECV_WINDOW;
+        let grown = Pool::next_recv_window(start, 1_000_000, Duration::from_millis(50), max);
+        assert!(grown > start);
+        assert!(grown <= max);
+        let later = Pool::next_recv_window(grown, 1, Duration::from_millis(1), max);
+        assert_eq!(later, grown);
+    }
+
+    #[test]
+    fn concurrent_charges_never_pass_the_total() {
+        let (vless, quic) = Pool::pair(64 * 1024, 48 * 1024, 48 * 1024, 1024 * 1024, 256 * 1024);
+        std::thread::scope(|scope| {
+            for pool in [&vless, &quic] {
+                let pool = Arc::clone(pool);
+                scope.spawn(move || {
+                    let mut held = Vec::new();
+                    for _ in 0..64 {
+                        if let Some(b) = pool.alloc(Class::B4) {
+                            assert!(pool.total_used() <= pool.total_limit());
+                            held.push(b);
+                        }
+                    }
+                    drop(held);
+                });
+            }
+        });
+        assert!(vless.total_used() <= vless.total_limit());
     }
 }

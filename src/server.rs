@@ -110,8 +110,27 @@ pub async fn serve(opts: Opts) -> Result<()> {
             }
         });
     }
+    // Go's net/http: a temporary accept error (EMFILE, ENFILE, ENOBUFS,
+    // ECONNABORTED) is logged and retried with a backoff from 5 ms to 1 s.
+    // Returning the error would take the whole process down.
+    let mut backoff = Duration::ZERO;
     loop {
-        let (sock, peer) = tcp.accept().await?;
+        let (sock, peer) = match tcp.accept().await {
+            Ok(v) => {
+                backoff = Duration::ZERO;
+                v
+            }
+            Err(e) => {
+                backoff = if backoff.is_zero() {
+                    Duration::from_millis(5)
+                } else {
+                    (backoff * 2).min(Duration::from_secs(1))
+                };
+                ::log::warn!("tcp accept: {e}; retrying in {} ms", backoff.as_millis());
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
             if let Err(e) = handle_tcp(sock, peer, shared).await {
@@ -366,16 +385,20 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
             let target = fallback_flight_len(&shared, &hello)
                 .await
                 .max(flight_len_of_reality(&hello, &shared).await);
-            let (r, w) = finish_tls(
-                incoming.sock,
-                incoming.prefix,
-                &hello,
-                &id,
-                None,
-                Arc::clone(&shared.vless_pool),
-                Some(target),
+            let (r, w) = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                finish_tls(
+                    incoming.sock,
+                    incoming.prefix,
+                    &hello,
+                    &id,
+                    None,
+                    Arc::clone(&shared.vless_pool),
+                    Some(target),
+                ),
             )
-            .await?;
+            .await
+            .map_err(|_| err!("reality handshake timeout"))??;
             let res = vless_session(r, w, Arc::clone(&shared)).await;
             drop(vpermit);
             return res;
@@ -383,7 +406,23 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
     } else {
         drop(replay);
     }
-    drop(permit);
+    // The fallback page keeps its handshake slot and has one deadline for
+    // the whole exchange, so idle probes cannot pile up past the limit.
+    let _permit = permit;
+    tokio::time::timeout(FALLBACK_TIMEOUT, serve_fallback(incoming.sock, incoming.prefix, hello, shared))
+        .await
+        .map_err(|_| err!("fallback timeout"))?
+}
+
+/// Whole-exchange deadline for the decoy page (TLS plus one request).
+const FALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn serve_fallback(
+    sock: TcpStream,
+    prefix: Vec<u8>,
+    hello: ClientHello,
+    shared: Arc<Shared>,
+) -> Result<()> {
     if shared.has_cert().await {
         let snap = shared
             .cert
@@ -410,8 +449,8 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
             .await
             .max(flight_len_of_reality(&hello, &shared).await);
         let (r, w) = finish_tls(
-            incoming.sock,
-            incoming.prefix,
+            sock,
+            prefix,
             &hello,
             &id,
             chosen,
@@ -588,35 +627,39 @@ async fn relay(
     let up = async {
         let touch = Arc::clone(&last);
         let bw = Arc::clone(&bw);
-        let mut inbuf = pool.alloc_wait(Class::B8).await;
-        let mut outbuf = pool.alloc_wait(Class::B16).await;
         let mut up_pacer = Pacer::new();
-        let cap = read_cap.min(inbuf.capacity());
+        let cap = read_cap.min(8192);
         if vision_on {
-            let scratch = pool.alloc_wait(Class::B16).await;
-            let mut unpad = Unpad::with_block(uuid, scratch);
+            // Scratch stays on the heap and only grows while a Vision frame
+            // is split across reads. Idle uplink holds no pool block.
+            let mut unpad = Unpad::new(uuid);
             if !rest.is_empty() {
+                let mut outbuf = pool.alloc_wait(Class::B16).await;
                 let n = unpad.push_into(&rest, outbuf.buf_mut())?;
                 if n > 0 {
                     dw.write_all(&outbuf.buf()[..n]).await?;
                     touch.store(millis(), Ordering::Relaxed);
                 }
+                drop(outbuf);
                 if unpad.direct {
                     read.start_direct();
                 }
             }
             loop {
                 pace(&mut up_pacer, &bw, false, cap).await;
-                let n = read.read_into(&mut inbuf.buf_mut()[..cap]).await?;
+                let mut inbuf = [0u8; 8192];
+                let n = read.read_into(&mut inbuf[..cap]).await?;
                 touch.store(millis(), Ordering::Relaxed);
                 if read.is_direct() {
-                    dw.write_all(&inbuf.buf()[..n]).await?;
+                    dw.write_all(&inbuf[..n]).await?;
                     continue;
                 }
-                let m = unpad.push_into(&inbuf.buf()[..n], outbuf.buf_mut())?;
+                let mut outbuf = pool.alloc_wait(Class::B16).await;
+                let m = unpad.push_into(&inbuf[..n], outbuf.buf_mut())?;
                 if m > 0 {
                     dw.write_all(&outbuf.buf()[..m]).await?;
                 }
+                drop(outbuf);
                 if unpad.direct {
                     read.start_direct();
                 }
@@ -627,26 +670,31 @@ async fn relay(
             }
             loop {
                 pace(&mut up_pacer, &bw, false, cap).await;
-                let n = read.read_into(&mut inbuf.buf_mut()[..cap]).await?;
+                let mut inbuf = [0u8; 8192];
+                let n = read.read_into(&mut inbuf[..cap]).await?;
                 touch.store(millis(), Ordering::Relaxed);
-                dw.write_all(&inbuf.buf()[..n]).await?;
+                dw.write_all(&inbuf[..n]).await?;
             }
         }
     };
     let down = async {
         let touch = Arc::clone(&last);
         let bw = Arc::clone(&bw);
-        let mut buf = pool.alloc_wait(Class::B8).await;
-        let mut framed = pool.alloc_wait(Class::B16).await;
         let mut down_pacer = Pacer::new();
-        let cap = read_cap.min(buf.capacity());
+        let cap = read_cap.min(8192);
         if vision_on {
             let mut pad = Pad::new(uuid);
             loop {
-                let n = dr.read(&mut buf.buf_mut()[..cap]).await?;
-                if n == 0 {
-                    break;
-                }
+                dr.readable().await?;
+                let mut blocks = pool.alloc_all(&[Class::B8, Class::B16]).await;
+                let mut framed = blocks.pop().unwrap();
+                let mut buf = blocks.pop().unwrap();
+                let n = match dr.try_read(&mut buf.buf_mut()[..cap]) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e.into()),
+                };
                 touch.store(millis(), Ordering::Relaxed);
                 pace(&mut down_pacer, &bw, true, n).await;
                 if write_is_direct(&pad) {
@@ -656,19 +704,26 @@ async fn relay(
                 let complete = vision::is_complete_app_record(&buf.buf()[..n]);
                 let m = pad.wrap_into(&buf.buf()[..n], complete, framed.buf_mut())?;
                 write.write_all(&framed.buf()[..m]).await?;
+                drop(buf);
+                drop(framed);
                 if pad.direct {
                     write.start_direct();
                 }
             }
         } else {
             loop {
-                let n = dr.read(&mut buf.buf_mut()[..cap]).await?;
-                if n == 0 {
-                    break;
-                }
+                dr.readable().await?;
+                let mut buf = pool.alloc_wait(Class::B8).await;
+                let n = match dr.try_read(&mut buf.buf_mut()[..cap]) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e.into()),
+                };
                 touch.store(millis(), Ordering::Relaxed);
                 pace(&mut down_pacer, &bw, true, n).await;
                 write.write_all(&buf.buf()[..n]).await?;
+                drop(buf);
             }
         }
         Ok::<(), Error>(())
@@ -743,6 +798,11 @@ async fn serve_page(alpn: &[u8], mut read: TlsRead, mut write: TlsWrite) -> Resu
                 continue;
             }
             let len = ((rest[0] as usize) << 16) | ((rest[1] as usize) << 8) | rest[2] as usize;
+            // SETTINGS_MAX_FRAME_SIZE defaults to 16 KiB (RFC 9113 4.2). A
+            // 24-bit length up to 16 MiB used to be buffered before checking.
+            if len > 16384 {
+                return Err(err!("h2 frame too large"));
+            }
             if rest.len() < 9 + len {
                 rest.extend(read.read_some().await?);
                 continue;
@@ -851,7 +911,15 @@ struct Hy2UdpInner {
 struct UdpSession {
     sock: Arc<tokio::net::UdpSocket>,
     addr: String,
+    /// Unix millis of the last datagram either way. The reader task closes
+    /// the socket after [`HY2_UDP_IDLE`] without traffic (hysteria's
+    /// udpIdleTimeout), so a client cannot leak sockets and tasks.
+    last: Arc<std::sync::atomic::AtomicU64>,
 }
+
+const HY2_UDP_IDLE: Duration = Duration::from_secs(60);
+/// UDP sessions one Hy2 connection may hold open at once.
+const HY2_UDP_MAX: usize = 256;
 
 impl Hy2Udp {
     fn new(egress: tokio::sync::mpsc::Sender<Egress>, shared: Arc<Shared>) -> Self {
@@ -866,7 +934,7 @@ impl Hy2Udp {
         }
     }
 
-    async fn push_client(&self, raw: Vec<u8>) {
+    async fn push_client(self: &Arc<Self>, raw: Vec<u8>) {
         let msg = match crate::hy2::parse_udp(&raw) {
             Ok(m) => m,
             Err(_) => return,
@@ -887,20 +955,25 @@ impl Hy2Udp {
         }
         let sock = {
             let g = self.inner.lock().await;
-            g.socks.get(&session).map(|s| s.sock.clone())
+            g.socks.get(&session).map(|s| {
+                s.last.store(millis(), Ordering::Relaxed);
+                s.sock.clone()
+            })
         };
         if let Some(sock) = sock {
             let _ = sock.send(&payload).await;
         }
     }
 
-    async fn ensure_socket(&self, session: u32, addr: &str) -> Result<()> {
+    async fn ensure_socket(self: &Arc<Self>, session: u32, addr: &str) -> Result<()> {
         {
             let g = self.inner.lock().await;
             if let Some(existing) = g.socks.get(&session) {
                 if existing.addr == addr {
                     return Ok(());
                 }
+            } else if g.socks.len() >= HY2_UDP_MAX {
+                return Err(err!("too many udp sessions"));
             }
         }
         let (host, port) = crate::hy2::split_host_port(addr)?;
@@ -927,15 +1000,24 @@ impl Hy2Udp {
             let reader = Arc::clone(&sock);
             let egress = self.egress.clone();
             let addr_owned = addr.to_string();
+            let last = Arc::new(std::sync::atomic::AtomicU64::new(millis()));
+            let seen = Arc::clone(&last);
+            let owner = Arc::downgrade(self);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 1500];
                 loop {
-                    let Ok(n) = reader.recv(&mut buf).await else {
-                        break;
+                    let n = match tokio::time::timeout(HY2_UDP_IDLE, reader.recv(&mut buf)).await {
+                        Ok(Ok(n)) => n,
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            let idle = millis().saturating_sub(seen.load(Ordering::Relaxed));
+                            if idle >= HY2_UDP_IDLE.as_millis() as u64 {
+                                break;
+                            }
+                            continue;
+                        }
                     };
-                    if n == 0 {
-                        break;
-                    }
+                    seen.store(millis(), Ordering::Relaxed);
                     let msg = crate::hy2::UdpMessage {
                         session,
                         packet_id: 0,
@@ -944,9 +1026,25 @@ impl Hy2Udp {
                         addr: addr_owned.clone(),
                         data: buf[..n].to_vec(),
                     };
-                    let _ = egress
+                    if egress
                         .send(Egress::Datagram(crate::hy2::encode_udp(&msg)))
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        // The QUIC connection is gone.
+                        break;
+                    }
+                }
+                if let Some(owner) = owner.upgrade() {
+                    let mut g = owner.inner.lock().await;
+                    if g
+                        .socks
+                        .get(&session)
+                        .map(|s| Arc::ptr_eq(&s.sock, &reader))
+                        .unwrap_or(false)
+                    {
+                        g.socks.remove(&session);
+                    }
                 }
             });
             self.inner.lock().await.socks.insert(
@@ -954,6 +1052,7 @@ impl Hy2Udp {
                 UdpSession {
                     sock,
                     addr: addr.to_string(),
+                    last,
                 },
             );
             return Ok(());
@@ -1056,15 +1155,28 @@ async fn hy2_bidi(
                 if std::env::var_os("NEXUS_POOL_LOG").is_some() {
                     ::log::info!("hy2 resp {}", stream.id);
                 }
-                relay_quic(
+                let id = stream.id;
+                let res = relay_quic(
                     stream,
                     dest,
                     req.consumed,
                     buf,
-                    egress,
+                    egress.clone(),
                     Arc::clone(&shared.quic_pool),
                 )
-                .await?;
+                .await;
+                if res.is_err() {
+                    // Finish our side so the QUIC stream can be reaped and
+                    // its MAX_STREAMS slot returned to the client.
+                    let _ = egress
+                        .send(Egress::Stream {
+                            id,
+                            data: Vec::new(),
+                            fin: true,
+                        })
+                        .await;
+                }
+                res?;
             }
             Err(e) => {
                 let resp = crate::hy2::encode_tcp_response(0x01, &e.0, &[]);
@@ -1189,6 +1301,11 @@ async fn serve_h3_404(egress: &tokio::sync::mpsc::Sender<Egress>, id: u64) -> Re
     Ok(())
 }
 
+/// Unpacketized bytes one Hy2 stream may queue. A loop iteration sends at
+/// most 64 packets (~70 KiB), so this keeps the sender busy without letting
+/// a fast origin buffer the whole download in memory.
+const HY2_STREAM_BACKLOG: usize = 256 * 1024;
+
 async fn relay_quic(
     mut stream: quic::StreamOut,
     dest: TcpStream,
@@ -1215,11 +1332,26 @@ async fn relay_quic(
         }
         Ok::<usize, Error>(nup)
     };
+    let backlog = Arc::clone(&stream.backlog);
     let down = async {
-        let mut buf = pool.alloc_wait(Class::B8).await;
         let mut ndown = 0usize;
+        // Bytes queued on the QUIC stream but not yet packetized are charged
+        // to the pool here, so the send queue counts against the budget.
+        let credit = pool.reservation();
         loop {
-            let n = dr.read(buf.buf_mut()).await?;
+            backlog.wait_below(HY2_STREAM_BACKLOG).await;
+            if backlog.is_stopped() {
+                // STOP_SENDING: the client will discard anything more.
+                break;
+            }
+            credit.release(credit.bytes().saturating_sub(backlog.unsent()));
+            dr.readable().await?;
+            let mut buf = pool.alloc_wait(Class::B8).await;
+            let n = match dr.try_read(buf.buf_mut()) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e.into()),
+            };
             if n == 0 {
                 let _ = egress
                     .send(Egress::Stream {
@@ -1230,6 +1362,8 @@ async fn relay_quic(
                     .await;
                 break;
             }
+            pool.grow_wait(&credit, n).await;
+            backlog.add(n);
             egress
                 .send(Egress::Stream {
                     id,
@@ -1238,6 +1372,7 @@ async fn relay_quic(
                 })
                 .await
                 .map_err(|_| err!("egress"))?;
+            drop(buf);
             ndown += n;
         }
         Ok::<usize, Error>(ndown)
@@ -1290,7 +1425,7 @@ mod tests {
         let (etx, mut erx) = tokio::sync::mpsc::channel(16);
         let pool = Pool::new(1024 * 1024);
         relay_quic(
-            StreamOut { id: 4, recv: rx },
+            StreamOut { id: 4, recv: rx, backlog: Default::default() },
             dest,
             0,
             Vec::new(),

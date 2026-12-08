@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, RwLock};
 
 use crate::bw::{Bandwidth, Pacer};
@@ -24,7 +25,7 @@ use super::packet::{
 use super::recovery::{
     detect_lost, is_persistent_congestion, loss_delay, pto_duration, RttEstimate, Sent, Space,
 };
-use super::{BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_UNI_CLIENT};
+use super::{Backlog, BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_UNI_CLIENT};
 
 pub(crate) struct StreamState {
     pub(crate) recv_off: u64,
@@ -37,6 +38,11 @@ pub(crate) struct StreamState {
     pub(crate) sent_hi: u64,
     /// Absolute receive offset the peer has been told it may send.
     pub(crate) recv_max: u64,
+    /// Highest received offset. Flow control charges new bytes past it
+    /// only, so a retransmitted range is never counted twice (RFC 9000 4.1).
+    pub(crate) recv_hi: u64,
+    /// The peer sent STOP_SENDING; further writes are discarded.
+    pub(crate) stopped: bool,
     pub(crate) uni_checked: bool,
     pub(crate) uni_ignore: bool,
     pub(crate) uni_prefix: Vec<u8>,
@@ -51,11 +57,25 @@ pub(crate) fn fresh_stream(send_max: u64, recv_max: u64) -> StreamState {
         fin_recv: false,
         fin_sent: false,
         sent_hi: 0,
+        recv_hi: 0,
+        stopped: false,
         recv_max,
         uni_checked: false,
         uni_ignore: false,
         uni_prefix: Vec::new(),
     }
+}
+
+/// Drop the prefix of `data` that we have already delivered.
+fn trim_recv(st: &StreamState, offset: u64, data: Vec<u8>) -> (u64, Vec<u8>) {
+    if offset >= st.recv_off {
+        return (offset, data);
+    }
+    let skip = (st.recv_off - offset) as usize;
+    if skip >= data.len() {
+        return (st.recv_off, Vec::new());
+    }
+    (st.recv_off, data[skip..].to_vec())
 }
 
 pub struct Conn {
@@ -110,10 +130,19 @@ pub struct Conn {
     pub(crate) key_phase: bool,
     pub(crate) announced: HashSet<u64>,
     pub(crate) stream_tx: HashMap<u64, mpsc::Sender<BytesIn>>,
+    pub(crate) backlogs: HashMap<u64, Arc<Backlog>>,
+    /// Next client bidi stream index never seen. Lower indexes that are not
+    /// in `streams` were finished and reaped.
+    pub(crate) bidi_next: u64,
+    /// Cumulative bidi streams the client may open (MAX_STREAMS).
+    pub(crate) bidi_limit: u64,
+    pub(crate) bidi_reaped: u64,
     /// Absolute receive offset advertised to the peer. Backed by `recv_credit`.
     pub(crate) max_data_local: u64,
     pub(crate) data_delivered: u64,
     pub(crate) recv_credit: Option<Reservation>,
+    win_sample_at: Instant,
+    win_sample_bytes: u64,
 }
 
 pub(crate) enum Hs {
@@ -188,9 +217,15 @@ impl Conn {
             key_phase: false,
             announced: HashSet::new(),
             stream_tx: HashMap::new(),
+            backlogs: HashMap::new(),
+            bidi_next: 0,
+            bidi_limit: MAX_BIDI,
+            bidi_reaped: 0,
             max_data_local,
             data_delivered: 0,
             recv_credit,
+            win_sample_at: Instant::now(),
+            win_sample_bytes: 0,
         }
     }
 
@@ -210,6 +245,13 @@ impl Conn {
     }
 
     pub(crate) fn enqueue_stream(&mut self, id: u64, data: Vec<u8>, fin: bool) {
+        let gone = id % 4 == 0 && id / 4 < self.bidi_next && !self.streams.contains_key(&id);
+        if gone || self.streams.get(&id).map(|s| s.stopped).unwrap_or(false) {
+            if let Some(b) = self.backlogs.get(&id) {
+                b.sent(data.len());
+            }
+            return;
+        }
         let send_max = self.send_limit(id);
         let st = self
             .streams
@@ -263,22 +305,31 @@ impl Conn {
     }
 
     /// min(fair share of the down cap, client-declared rate). Declared 0 is BBR.
+    /// The result is at least two packets per second, so a zero share or a
+    /// zero CC-RX cannot make `time_until_send` infinite.
     fn egress_rate(&self) -> u64 {
-        let share = self.bw.down_share();
+        let share = self.bw.down_share().max(2 * super::cc::MSS as u64);
         if self.declared == 0 {
             share
         } else {
-            share.min(self.declared)
+            share.min(self.declared.max(1))
         }
     }
 
     pub(crate) fn can_send(&mut self, now: Instant, nbytes: usize) -> bool {
+        // quic-go: an empty pipe may always send. The pacer's burst is
+        // replenished by that first packet's `on_sent`; refusing here is how
+        // a TCPResponse sits queued forever after an app-limited handshake.
+        if self.in_flight == 0 {
+            return true;
+        }
         // The process bucket is the total. Refuse before the per-flow pacer
         // consumes budget for a packet the cap will not allow.
         if !self.bw.down.can_fit_at(nbytes, now) {
             return false;
         }
         let rate = self.egress_rate();
+        let cwnd = self.cc.cwnd.max(2 * super::cc::MSS);
         if self.declared > 0 {
             if self.brutal.is_none() {
                 self.brutal = Some(Brutal::new(rate));
@@ -286,13 +337,9 @@ impl Conn {
             if let Some(b) = &mut self.brutal {
                 b.rate = rate as f64;
                 // Cap in-flight so a high declared rate cannot dump a megabyte
-                // into a socket buffer before the first ACK.
-                let cap = if self.rtt.has_sample {
-                    let bdp = (b.rate * self.rtt.smoothed.as_secs_f64() * 2.0) as usize;
-                    bdp.clamp(64 * super::cc::MSS, 2 * 1024 * 1024)
-                } else {
-                    64 * super::cc::MSS
-                };
+                // into a socket buffer before the first ACK. A zero RTT does
+                // not shrink this below 64 packets.
+                let cap = super::cc::brutal_window(b.rate, self.rtt.smoothed, self.rtt.has_sample);
                 if self.in_flight.saturating_add(nbytes) > cap && !self.pto_probe {
                     return false;
                 }
@@ -302,7 +349,7 @@ impl Conn {
             }
         } else {
             self.brutal = None;
-            if self.in_flight + nbytes > self.cc.cwnd {
+            if self.in_flight + nbytes > cwnd {
                 return false;
             }
             // Budget is consulted, not consumed. `on_sent` runs after the
@@ -442,7 +489,7 @@ impl Conn {
                     data,
                     fin,
                 } => {
-                    self.ingest_stream(id, offset, data, fin).await;
+                    self.ingest_stream(id, offset, data, fin);
                 }
                 Frame::Datagram(d) => {
                     let _ = self.app_ingress.try_send(Ingress::Datagram(d));
@@ -454,6 +501,8 @@ impl Conn {
                         s.send_max = s.send_max.max(max);
                     }
                 }
+                Frame::ResetStream { id, final_size } => self.on_reset_stream(id, final_size),
+                Frame::StopSending { id } => self.on_stop_sending(id),
                 Frame::Close { .. } => self.closed = true,
                 _ => {}
             }
@@ -647,10 +696,27 @@ impl Conn {
         Ok(())
     }
 
-    pub(crate) async fn ingest_stream(&mut self, id: u64, offset: u64, data: Vec<u8>, fin: bool) {
-        if id % 4 == 0 && self.streams.len() as u64 >= MAX_BIDI && !self.streams.contains_key(&id) {
-            self.closed = true;
-            return;
+    /// Buffer stream bytes and hand a contiguous prefix to the application.
+    /// Never waits on the application: a full channel leaves the bytes in
+    /// `recv_buf` so the connection loop can still send and run loss recovery.
+    pub(crate) fn ingest_stream(&mut self, id: u64, offset: u64, data: Vec<u8>, fin: bool) {
+        if id % 4 == 0 && !self.streams.contains_key(&id) {
+            let idx = id / 4;
+            if idx < self.bidi_next {
+                // A late retransmit for a stream we already finished.
+                return;
+            }
+            if idx >= self.bidi_limit {
+                // STREAM_LIMIT_ERROR: past the MAX_STREAMS we granted.
+                self.closed = true;
+                return;
+            }
+            // Opening stream N implicitly opens the lower ones (RFC 9000 3.2).
+            let send_max = self.send_limit(id);
+            for g in self.bidi_next..idx {
+                self.streams.insert(g * 4, fresh_stream(send_max, self.stream_cap));
+            }
+            self.bidi_next = idx + 1;
         }
         if id % 4 == 2 {
             let uni_index = id / 4;
@@ -659,33 +725,65 @@ impl Conn {
                 return;
             }
         }
-        let stream_limit = self
-            .streams
-            .get(&id)
-            .map(|s| s.recv_max)
-            .unwrap_or(self.stream_cap);
-        if self.max_data_local == 0
-            || offset.saturating_add(data.len() as u64) > stream_limit
-            || self.data_recvd.saturating_add(data.len() as u64) > self.max_data_local
-        {
-            // The peer sent more than we reserved. Close instead of dropping
-            // bytes we had promised to accept.
+        if self.max_data_local == 0 {
             self.closed = true;
             return;
         }
         let send_max = self.send_limit(id);
         let stream_cap = self.stream_cap;
+        let stream_limit = self
+            .streams
+            .get(&id)
+            .map(|s| s.recv_max)
+            .unwrap_or(stream_cap);
         let st = self
             .streams
             .entry(id)
             .or_insert_with(|| fresh_stream(send_max, stream_cap));
-        self.data_recvd += data.len() as u64;
+        // Retransmits (our ACK was dropped) overlap bytes we already have.
+        // A duplicate left at the front of recv_buf blocks every later
+        // offset, and charging it twice closes the connection. Trim to the
+        // bytes strictly past recv_off, and drop anything already buffered.
+        let (offset, data) = trim_recv(st, offset, data);
+        if data.is_empty() && !fin {
+            return;
+        }
+        let end = offset.saturating_add(data.len() as u64);
+        let fresh = end.saturating_sub(st.recv_hi);
+        if end > stream_limit || self.data_recvd.saturating_add(fresh) > self.max_data_local {
+            self.closed = true;
+            return;
+        }
+        if !data.is_empty()
+            && st
+                .recv_buf
+                .iter()
+                .any(|(o, d, _)| *o <= offset && *o + d.len() as u64 >= offset + data.len() as u64)
+        {
+            return;
+        }
+        self.data_recvd += fresh;
+        st.recv_hi = st.recv_hi.max(end);
         st.recv_buf.push((offset, data, fin));
-        // Deliver contiguous prefix.
+        // Deliver contiguous prefix. Drop leftovers that a retransmit left behind.
         st.recv_buf.sort_by_key(|p| p.0);
         let mut deliver = Vec::new();
         let mut fin_now = false;
-        while let Some((off, _, _)) = st.recv_buf.first() {
+        while let Some((off, data, _)) = st.recv_buf.first() {
+            let end = *off + data.len() as u64;
+            // Already delivered. An empty FIN exactly at recv_off is not:
+            // dropping it left the relay waiting for the client's FIN forever.
+            if end < st.recv_off || (end == st.recv_off && !data.is_empty()) {
+                st.recv_buf.remove(0);
+                continue;
+            }
+            if *off < st.recv_off {
+                let skip = (st.recv_off - *off) as usize;
+                let (_, data, fin) = st.recv_buf.remove(0);
+                st.recv_buf
+                    .insert(0, (st.recv_off, data[skip..].to_vec(), fin));
+                continue;
+            }
             if *off != st.recv_off {
                 break;
             }
@@ -725,45 +823,133 @@ impl Conn {
                 return;
             }
         }
-        let (tx, rx) = mpsc::channel(64);
         let fresh = !self.announced.contains(&id);
         if fresh {
-            self.announced.insert(id);
+            let (tx, rx) = mpsc::channel(64);
+            let backlog = Arc::new(Backlog::default());
             let kind = if id % 4 == 0 {
-                Ingress::Bidi(StreamOut { id, recv: rx })
+                Ingress::Bidi(StreamOut { id, recv: rx, backlog: Arc::clone(&backlog) })
             } else {
-                Ingress::Uni(StreamOut { id, recv: rx })
+                Ingress::Uni(StreamOut { id, recv: rx, backlog: Arc::clone(&backlog) })
             };
-            // The receiver must be handed to the app before data. We send the
-            // handle and keep `tx` to push this chunk. Store tx.
-            self.stream_tx.insert(id, tx.clone());
-            if self.app_ingress.capacity() == 0 {
-                ::log::info!("ingress backpressure stream {id}");
-            }
-            if self.app_ingress.send(kind).await.is_err() {
-                self.closed = true;
+            // The receiver must be handed to the app before data.
+            if self.app_ingress.try_send(kind).is_err() {
+                self.rewind_deliver(id, &deliver, fin_now);
                 return;
             }
+            self.announced.insert(id);
+            self.stream_tx.insert(id, tx);
+            self.backlogs.insert(id, backlog);
         }
-        if let Some(tx) = self.stream_tx.get(&id) {
-            // Await so a full stream channel backpressures instead of
-            // dropping bytes the peer will not retransmit as new data.
-            if tx.capacity() == 0 {
-                ::log::info!("stream backpressure id {id} bytes {}", deliver.len());
+        let sent = match self.stream_tx.get(&id) {
+            Some(tx) => tx.try_send(BytesIn {
+                data: deliver.clone(),
+                fin: fin_now,
+            }),
+            None => return,
+        };
+        match sent {
+            Ok(()) => {
+                self.note_delivered(deliver.len() as u64);
+                self.slide_stream(id);
             }
-            if tx
-                .send(BytesIn {
-                    data: deliver.clone(),
-                    fin: fin_now,
-                })
-                .await
-                .is_err()
-            {
+            Err(TrySendError::Full(_)) | Err(TrySendError::Closed(_)) => {
+                // Closed: the application dropped the stream. Full: try again
+                // on the next tick. Either way the bytes stay in recv_buf.
+                self.rewind_deliver(id, &deliver, fin_now);
+            }
+        }
+    }
+
+    fn rewind_deliver(&mut self, id: u64, data: &[u8], fin: bool) {
+        let Some(st) = self.streams.get_mut(&id) else {
+            return;
+        };
+        let n = data.len() as u64;
+        st.recv_off = st.recv_off.saturating_sub(n);
+        if fin {
+            st.fin_recv = false;
+        }
+        if !data.is_empty() || fin {
+            st.recv_buf.insert(0, (st.recv_off, data.to_vec(), fin));
+        }
+    }
+
+    /// Retry deliveries that lost the race with a full application channel.
+    pub(crate) fn flush_inbound(&mut self) {
+        let ids: Vec<u64> = self.streams.keys().copied().collect();
+        for id in ids {
+            let ready = self
+                .streams
+                .get(&id)
+                .and_then(|st| st.recv_buf.first().map(|(off, _, _)| *off == st.recv_off))
+                .unwrap_or(false);
+            if !ready {
+                continue;
+            }
+            // Re-enter the deliver path by pulling the contiguous prefix the
+            // same way ingest does, without counting the bytes as newly received.
+            self.pump_buffered(id);
+        }
+    }
+
+    fn pump_buffered(&mut self, id: u64) {
+        let (deliver, fin_now) = {
+            let Some(st) = self.streams.get_mut(&id) else {
+                return;
+            };
+            let mut deliver = Vec::new();
+            let mut fin_now = false;
+            while let Some((off, _, _)) = st.recv_buf.first() {
+                if *off != st.recv_off {
+                    break;
+                }
+                let (_, d, f) = st.recv_buf.remove(0);
+                st.recv_off += d.len() as u64;
+                deliver.extend_from_slice(&d);
+                if f {
+                    st.fin_recv = true;
+                    fin_now = true;
+                }
+            }
+            (deliver, fin_now)
+        };
+        if deliver.is_empty() && !fin_now {
+            return;
+        }
+        let fresh = !self.announced.contains(&id);
+        if fresh {
+            let (tx, rx) = mpsc::channel(64);
+            let backlog = Arc::new(Backlog::default());
+            let kind = if id % 4 == 0 {
+                Ingress::Bidi(StreamOut { id, recv: rx, backlog: Arc::clone(&backlog) })
+            } else {
+                Ingress::Uni(StreamOut { id, recv: rx, backlog: Arc::clone(&backlog) })
+            };
+            if self.app_ingress.try_send(kind).is_err() {
+                self.rewind_deliver(id, &deliver, fin_now);
                 return;
             }
+            self.announced.insert(id);
+            self.stream_tx.insert(id, tx);
+            self.backlogs.insert(id, backlog);
         }
-        self.note_delivered(deliver.len() as u64);
-        self.slide_stream(id);
+        let sent = match self.stream_tx.get(&id) {
+            Some(tx) => tx.try_send(BytesIn {
+                data: deliver.clone(),
+                fin: fin_now,
+            }),
+            None => return,
+        };
+        match sent {
+            Ok(()) => {
+                self.note_delivered(deliver.len() as u64);
+                self.slide_stream(id);
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Closed(_)) => {
+                self.rewind_deliver(id, &deliver, fin_now);
+            }
+        }
     }
 
     fn slide_stream(&mut self, id: u64) {
@@ -777,6 +963,87 @@ impl Conn {
         }
     }
 
+    /// The peer abandoned its side. Count the final size against flow
+    /// control, end the application's read side, and let the stream be reaped.
+    fn on_reset_stream(&mut self, id: u64, final_size: u64) {
+        let Some(st) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if final_size > st.recv_hi {
+            self.data_recvd = self.data_recvd.saturating_add(final_size - st.recv_hi);
+            st.recv_hi = final_size;
+        }
+        st.recv_buf.clear();
+        st.fin_recv = true;
+        self.stream_tx.remove(&id);
+    }
+
+    /// quic-go and hysteria answer STOP_SENDING with RESET_STREAM and stop
+    /// writing. Queued data for the stream is dropped and the relay stops.
+    fn on_stop_sending(&mut self, id: u64) {
+        let Some(st) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if st.stopped {
+            return;
+        }
+        st.stopped = true;
+        let final_size = st.sent_hi;
+        let reset_needed = !st.fin_sent || st.sent_hi < st.send_off;
+        st.fin_sent = true;
+        let mut dropped = 0usize;
+        self.sendq.retain(|f| match f {
+            Frame::Stream { id: i, data, .. } if *i == id => {
+                dropped += data.len();
+                false
+            }
+            _ => true,
+        });
+        if let Some(b) = self.backlogs.get(&id) {
+            b.sent(dropped);
+            b.stop();
+        }
+        if reset_needed {
+            self.sendq.push_back(Frame::ResetStream { id, final_size });
+        }
+    }
+
+    /// Forget client bidi streams that are finished both ways and have
+    /// nothing queued, and raise MAX_STREAMS so the client can keep opening
+    /// streams for the life of the connection (quic-go incomingStreamsMap).
+    fn reap_streams(&mut self) {
+        let done: Vec<u64> = self
+            .streams
+            .iter()
+            .filter(|(id, st)| **id % 4 == 0 && st.fin_recv && st.recv_buf.is_empty() && st.fin_sent)
+            .map(|(id, _)| *id)
+            .collect();
+        if done.is_empty() {
+            return;
+        }
+        for id in done {
+            let queued = self
+                .sendq
+                .iter()
+                .any(|f| matches!(f, Frame::Stream { id: i, .. } if *i == id));
+            if queued {
+                continue;
+            }
+            self.streams.remove(&id);
+            self.stream_tx.remove(&id);
+            self.announced.remove(&id);
+            if let Some(b) = self.backlogs.remove(&id) {
+                b.stop();
+            }
+            self.bidi_reaped += 1;
+        }
+        let limit = self.bidi_reaped + MAX_BIDI;
+        if limit > self.bidi_limit {
+            self.bidi_limit = limit;
+            self.sendq.push_back(Frame::MaxStreamsBidi(limit));
+        }
+    }
+
     pub(crate) fn note_delivered(&mut self, n: u64) {
         if n == 0 {
             return;
@@ -786,12 +1053,32 @@ impl Conn {
             return;
         };
         credit.release(n as usize);
-        // Slide the window, but never reserve more than the derived max.
-        let room = (self.window_cap as usize).saturating_sub(credit.bytes());
-        let add = (n as usize).min(room);
-        if add > 0 && credit.grow(add) {
-            self.max_data_local = self.max_data_local.saturating_add(add as u64);
-            self.sendq.push_back(Frame::MaxData(self.max_data_local));
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.win_sample_at)
+            .as_secs_f64();
+        let rate = if dt > 0.01 {
+            ((self.data_delivered.saturating_sub(self.win_sample_bytes)) as f64 / dt) as u64
+        } else {
+            0
+        };
+        if dt > 0.05 {
+            self.win_sample_at = now;
+            self.win_sample_bytes = self.data_delivered;
+        }
+        let rtt = if self.rtt.has_sample {
+            self.rtt.smoothed
+        } else {
+            Duration::from_millis(250)
+        };
+        let desired = Pool::next_recv_window(credit.bytes() as u64, rate, rtt, self.window_cap);
+        let held = credit.bytes() as u64;
+        if desired > held {
+            let add = (desired - held) as usize;
+            if credit.grow(add) {
+                self.max_data_local = self.max_data_local.saturating_add(add as u64);
+                self.sendq.push_back(Frame::MaxData(self.max_data_local));
+            }
         }
     }
 
@@ -934,16 +1221,28 @@ impl Conn {
             && !self.sendq.is_empty()
         {
             self.stat_at = now;
+            let rate = self.egress_rate();
+            let wait = self
+                .egress_pacer
+                .time_until_send(rate, 1200, now)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
             ::log::info!(
-                "sendq {} in_flight {} cwnd {} peer_sent {} pto {}",
+                "sendq {} in_flight {} cwnd {} peer_sent {} pto {} share {} brutal {} bbr_bw {:.0} tokens {:.0} wait_ms {}",
                 self.sendq.len(),
                 self.in_flight,
-                self.cc.cwnd,
+                self.cc.cwnd.max(2 * super::cc::MSS),
                 self.peer_data_sent,
-                self.pto_count
+                self.pto_count,
+                rate,
+                self.brutal.as_ref().map(|b| b.rate).unwrap_or(0.0),
+                self.cc.pace_bw(),
+                self.egress_pacer.budget(rate, now),
+                wait
             );
         }
         self.pace_wait = None;
+        self.reap_streams();
         self.maybe_pto(now);
         self.emit(Level::Initial, &mut pkts);
         self.emit(Level::Handshake, &mut pkts);
@@ -1182,6 +1481,9 @@ impl Conn {
                     let fresh = new_end - st.sent_hi;
                     st.sent_hi = new_end;
                     self.peer_data_sent = self.peer_data_sent.saturating_add(fresh);
+                    if let Some(b) = self.backlogs.get(id) {
+                        b.sent(fresh as usize);
+                    }
                 }
             }
         }
@@ -1201,7 +1503,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn app_conn() -> Conn {
-        let (ingress, _rx) = mpsc::channel(4);
+        let (conn, _rx) = app_conn_held();
+        conn
+    }
+
+    fn app_conn_held() -> (Conn, mpsc::Receiver<crate::quic::Ingress>) {
+        let (ingress, rx) = mpsc::channel(4);
         let pool = Pool::new(1024 * 1024);
         let bw = Bandwidth::new(1_000_000, 1_000_000);
         let mut conn = Conn::new(
@@ -1220,7 +1527,7 @@ mod tests {
         conn.peer_bidi_remote = 1_000_000;
         conn.server_ap_keys = Some(keys.clone());
         conn.spaces[2].keys = Some(keys);
-        conn
+        (conn, rx)
     }
 
     #[test]
@@ -1292,5 +1599,191 @@ mod tests {
             "a refused send must not consume the clock"
         );
         assert!(p.allow(1_000, 1_000, t0 + wait));
+    }
+
+    #[test]
+    fn an_empty_pipe_sends_the_queued_response() {
+        let mut conn = app_conn();
+        // App-limited handshake: the pacer budget is empty and the rate the
+        // pacer last saw is one byte per second. Nothing is in flight.
+        conn.egress_pacer.on_sent(1, 1_000_000, Instant::now());
+        conn.in_flight = 0;
+        conn.cc.cwnd = 0;
+        conn.declared = 1;
+        conn.brutal = Some(super::super::cc::Brutal::new(0));
+        conn.enqueue_stream(4, b"tcp-response".to_vec(), false);
+        let pkts = conn.drain_output();
+        assert!(
+            !pkts.is_empty(),
+            "TCPResponse stayed queued with an empty pipe"
+        );
+    }
+
+    #[test]
+    fn retransmit_does_not_block_the_stream_or_double_charge() {
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 10_000;
+        conn.ingest_stream(0, 0, b"hello".to_vec(), false);
+        let charged = conn.data_recvd;
+        assert!(charged >= 5, "first chunk was not accepted");
+        conn.ingest_stream(0, 0, b"hello".to_vec(), false);
+        assert_eq!(conn.data_recvd, charged);
+        assert!(!conn.closed);
+        conn.ingest_stream(0, 10, b"abc".to_vec(), false);
+        let with_gap = conn.data_recvd;
+        conn.ingest_stream(0, 10, b"abc".to_vec(), false);
+        assert_eq!(conn.data_recvd, with_gap);
+        conn.ingest_stream(0, 5, b"HELLO".to_vec(), false);
+        conn.ingest_stream(0, 3, b"loHELLO!".to_vec(), false);
+        assert!(!conn.closed);
+        let st = conn.streams.get(&0).unwrap();
+        assert_eq!(
+            st.recv_off, 13,
+            "duplicate sat at the head and the stream stuck"
+        );
+        assert!(
+            st.recv_buf
+                .iter()
+                .all(|(off, data, _)| *off + data.len() as u64 > st.recv_off),
+            "a delivered range is still buffered"
+        );
+        assert!(
+            conn.data_recvd <= 13,
+            "retransmitted bytes were charged twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_peer_app_message_is_taken_within_one_tick() {
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+
+        let mut conn = app_conn();
+        // Window full, so the send queue stays above the old guard and
+        // drain cannot empty it. The peer sends nothing.
+        conn.in_flight = 80_000;
+        conn.cc.cwnd = 2400;
+        for _ in 0..60 {
+            conn.enqueue_stream(4, vec![7u8; 80], false);
+        }
+        assert!(conn.sendq.len() >= 48);
+        let (_pkts, pkt_rx) = mpsc::channel(4);
+        let (eg_tx, eg_rx) = mpsc::channel(64);
+        let (out_tx, _out_rx) = mpsc::channel(1);
+        let certs = Arc::new(RwLock::new(None));
+        tokio::spawn(async move {
+            let _ = crate::quic::endpoint::run_conn(conn, pkt_rx, eg_rx, certs, out_tx).await;
+        });
+        eg_tx
+            .send(crate::quic::Egress::Stream {
+                id: 4,
+                data: b"tcp-response".to_vec(),
+                fin: false,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            eg_tx.capacity(),
+            64,
+            "TCPResponse still sat in the app channel after one tick"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_peer_queued_response_reaches_the_socket_within_one_tick() {
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+
+        // The peer sends nothing after the request. The response must not
+        // wait for an inbound packet or ACK to be packetized and written.
+        let conn = app_conn();
+        let (_pkts, pkt_rx) = mpsc::channel(4);
+        let (eg_tx, eg_rx) = mpsc::channel(64);
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let certs = Arc::new(RwLock::new(None));
+        tokio::spawn(async move {
+            let _ = crate::quic::endpoint::run_conn(conn, pkt_rx, eg_rx, certs, out_tx).await;
+        });
+        // Let the loop go idle first so only the app message can wake it.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        while out_rx.try_recv().is_ok() {}
+        eg_tx
+            .send(crate::quic::Egress::Stream {
+                id: 4,
+                data: b"tcp-response".to_vec(),
+                fin: false,
+            })
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_millis(30), out_rx.recv()).await;
+        assert!(
+            matches!(got, Ok(Some(_))),
+            "queued TCPResponse was not written within one 25 ms tick"
+        );
+    }
+
+    #[test]
+    fn finished_streams_are_reaped_and_max_streams_raised() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 30;
+        // Twice the initial grant, one stream at a time, like a client
+        // making short TCP requests over one long Hy2 connection.
+        for i in 0..(2 * super::MAX_BIDI) {
+            let id = i * 4;
+            conn.ingest_stream(id, 0, b"req".to_vec(), true);
+            assert!(!conn.closed, "stream {id} was refused");
+            while rx.try_recv().is_ok() {}
+            conn.enqueue_stream(id, b"resp".to_vec(), true);
+            let _ = conn.drain_output();
+            let _ = conn.drain_output();
+            conn.in_flight = 0;
+        }
+        assert!(conn.streams.len() <= 2, "finished streams were kept");
+        assert!(conn.bidi_limit >= 2 * super::MAX_BIDI);
+        // A late retransmit for a reaped stream is ignored, not reopened.
+        conn.ingest_stream(0, 0, b"req".to_vec(), true);
+        assert!(!conn.streams.contains_key(&0));
+        assert!(!conn.closed);
+    }
+
+    #[test]
+    fn stop_sending_drops_queued_data_and_resets() {
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(4, 0, b"req".to_vec(), false);
+        conn.in_flight = 1_000_000;
+        conn.cc.cwnd = 100;
+        conn.enqueue_stream(4, vec![1u8; 5000], false);
+        conn.on_stop_sending(4);
+        assert!(!conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::Stream { id: 4, .. })));
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::ResetStream { id: 4, .. })));
+        conn.enqueue_stream(4, vec![1u8; 100], false);
+        assert!(!conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::Stream { id: 4, .. })));
+    }
+
+    #[test]
+    fn an_empty_fin_after_the_data_is_delivered() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 10_000;
+        conn.ingest_stream(4, 0, b"GET /".to_vec(), false);
+        let Ok(crate::quic::Ingress::Bidi(mut s)) = rx.try_recv() else {
+            panic!("stream not announced");
+        };
+        assert_eq!(s.recv.try_recv().unwrap().data, b"GET /");
+        // quic-go closes the write side with a separate, empty STREAM+FIN.
+        conn.ingest_stream(4, 5, Vec::new(), true);
+        let last = s.recv.try_recv().expect("FIN was dropped");
+        assert!(last.fin && last.data.is_empty());
+        assert!(conn.streams.get(&4).unwrap().fin_recv);
     }
 }

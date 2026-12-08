@@ -240,11 +240,16 @@ impl TlsRead {
     /// Handshake callers copy the result out; the relay uses [`TlsRead::read_into`].
     pub async fn read_some(&mut self) -> Result<Vec<u8>> {
         if !self.pending.is_empty() {
-            return Ok(std::mem::take(&mut self.pending));
+            let out = std::mem::take(&mut self.pending);
+            self.release_idle();
+            return Ok(out);
         }
-        let mut block = self.pool.alloc_wait(Class::B16).await;
-        let n = self.read_into(block.buf_mut()).await?;
-        Ok(block.buf_mut()[..n].to_vec())
+        // Handshake copy. The record blocks are acquired inside `read_into`
+        // before this Vec exists, so we never wait while holding one.
+        let mut dst = vec![0u8; 16 * 1024];
+        let n = self.read_into(&mut dst).await?;
+        dst.truncate(n);
+        Ok(dst)
     }
 
     /// Copy the next plaintext (or direct-mode bytes) into `dst`. The only
@@ -257,6 +262,7 @@ impl TlsRead {
             let n = self.pending.len().min(dst.len());
             dst[..n].copy_from_slice(&self.pending[..n]);
             self.pending.drain(..n);
+            self.release_idle();
             return Ok(n);
         }
         if self.hold_pos < self.hold_len {
@@ -267,8 +273,18 @@ impl TlsRead {
             if self.hold_pos == self.hold_len {
                 self.hold_pos = 0;
                 self.hold_len = 0;
+                self.release_idle();
             }
             return Ok(n);
+        }
+        // An idle connection borrows nothing: wait until the socket has
+        // bytes (or EOF) before taking pool blocks.
+        if self.buffered() == 0 {
+            self.release_idle();
+            // peek parks until a byte (or EOF) arrives and consumes nothing.
+            // readable() can return at once on stale readiness.
+            let mut probe = [0u8; 1];
+            self.sock.peek(&mut probe).await?;
         }
         self.ensure_blocks().await?;
         if self.direct {
@@ -279,6 +295,7 @@ impl TlsRead {
             if n == 0 {
                 return Err(err!("eof"));
             }
+            self.release_idle();
             return Ok(n);
         }
         loop {
@@ -296,9 +313,7 @@ impl TlsRead {
                 continue;
             }
             self.fill_to(total).await?;
-            if self.hold.is_none() {
-                self.hold = Some(self.pool.alloc_wait(Class::B16).await);
-            }
+            self.ensure_pair().await?;
             let keys = TrafficKeys {
                 secret: self.keys.secret,
                 key: self.keys.key,
@@ -328,30 +343,111 @@ impl TlsRead {
             self.hold_len = opened.hold;
             self.hold_pos = 0;
             if opened.dst == 0 {
+                self.release_idle();
                 continue;
             }
+            self.release_idle();
             return Ok(opened.dst);
+        }
+    }
+
+    /// Both record blocks, or neither. Waiting happens only while this
+    /// reader holds no pool memory, so it cannot deadlock with itself.
+    async fn ensure_pair(&mut self) -> Result<()> {
+        if self.raw_block.is_some() && self.hold.is_some() {
+            return Ok(());
+        }
+        if self.raw_block.is_some() || self.hold.is_some() {
+            if self.hold_len == 0 {
+                self.hold = None;
+            }
+            if self.buffered() == 0 {
+                self.raw_block = None;
+                self.raw_len = 0;
+            }
+        }
+        if self.raw_block.is_some() && self.hold.is_some() {
+            return Ok(());
+        }
+        if self.raw_block.is_none() && self.hold.is_none() {
+            let mut blocks = self.pool.alloc_all(&[Class::B16, Class::B16]).await;
+            self.install_raw(blocks.remove(0))?;
+            self.hold = Some(blocks.remove(0));
+            return Ok(());
+        }
+        // A partial record kept one block. Take the other without waiting
+        // if we can; otherwise give the partial back and acquire the pair.
+        if self.raw_block.is_none() {
+            if let Some(b) = self.pool.alloc(Class::B16) {
+                self.install_raw(b)?;
+                return Ok(());
+            }
+        }
+        if self.hold.is_none() {
+            if let Some(b) = self.pool.alloc(Class::B16) {
+                self.hold = Some(b);
+                return Ok(());
+            }
+        }
+        let partial_hold = self.hold_len > 0;
+        let partial_raw = self.buffered() > 0;
+        if !partial_hold {
+            self.hold = None;
+        }
+        if !partial_raw {
+            self.raw_block = None;
+            self.raw_len = 0;
+        }
+        if self.raw_block.is_none() && self.hold.is_none() {
+            let mut blocks = self.pool.alloc_all(&[Class::B16, Class::B16]).await;
+            self.install_raw(blocks.remove(0))?;
+            self.hold = Some(blocks.remove(0));
+        }
+        if self.raw_block.is_none() || self.hold.is_none() {
+            return Err(err!("pool"));
+        }
+        Ok(())
+    }
+
+    fn install_raw(&mut self, mut block: Block) -> Result<()> {
+        if !self.prefix.is_empty() {
+            let n = self.prefix.len().min(block.capacity());
+            block.buf_mut()[..n].copy_from_slice(&self.prefix[..n]);
+            self.raw_len = n;
+            if self.prefix.len() > n {
+                let rest = &self.prefix[n..];
+                if rest.len() > self.spill.len() {
+                    return Err(err!("record too large"));
+                }
+                self.spill[..rest.len()].copy_from_slice(rest);
+                self.spill_len = rest.len();
+            }
+            self.prefix.clear();
+        }
+        self.raw_block = Some(block);
+        Ok(())
+    }
+
+    fn release_idle(&mut self) {
+        if self.buffered() == 0 && self.hold_len == 0 && self.pending.is_empty() {
+            self.raw_block = None;
+            self.raw_len = 0;
+            self.hold = None;
+        } else if self.hold_len == 0 {
+            self.hold = None;
+        } else if self.buffered() == 0 {
+            self.raw_block = None;
+            self.raw_len = 0;
         }
     }
 
     async fn ensure_blocks(&mut self) -> Result<()> {
         if self.raw_block.is_none() {
-            let mut block = self.pool.alloc_wait(Class::B16).await;
-            if !self.prefix.is_empty() {
-                let n = self.prefix.len().min(block.capacity());
-                block.buf_mut()[..n].copy_from_slice(&self.prefix[..n]);
-                self.raw_len = n;
-                if self.prefix.len() > n {
-                    let rest = &self.prefix[n..];
-                    if rest.len() > self.spill.len() {
-                        return Err(err!("record too large"));
-                    }
-                    self.spill[..rest.len()].copy_from_slice(rest);
-                    self.spill_len = rest.len();
-                }
-                self.prefix.clear();
+            self.ensure_pair().await?;
+            if self.raw_block.is_none() {
+                return Err(err!("pool"));
             }
-            self.raw_block = Some(block);
+            return Ok(());
         }
         Ok(())
     }
@@ -529,6 +625,8 @@ impl TlsWrite {
             self.sock.write_all(&seal.buf()[..rec_len]).await?;
             off += n;
         }
+        // Idle writers hold no seal block.
+        self.seal = None;
         Ok(())
     }
 
