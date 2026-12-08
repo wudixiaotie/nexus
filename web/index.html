@@ -835,6 +835,7 @@ document.getElementById("input").addEventListener("paste", function (e) {
 });
 
 function onKey(e) {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 }
 function onSendClick() { if (busy) stop(); else send(); }
@@ -858,6 +859,7 @@ async function send() {
     err.textContent = "还没有可用模型。先给供应商设置默认模型";
     return;
   }
+  setBusy(true);
   const files = pending.slice();
   const title = clip(text) || (files[0] && files[0].name) || "新对话";
   let content;
@@ -873,10 +875,12 @@ async function send() {
   try {
     await ensureConv(title);
   } catch (e) {
+    setBusy(false);
     err.textContent = e.status === 401 ? "登录已失效" : "没能开始对话";
     if (e.status === 401) logout();
     return;
   }
+  if (!busy) return;
   input.value = "";
   autoResize(input);
   pending = [];
@@ -891,7 +895,6 @@ async function send() {
     stream: true
   };
   aborter = new AbortController();
-  setBusy(true);
   const bubble = appendMessage("assistant", "");
   const bodyEl = bubble.querySelector(".body");
   let raw = "";
@@ -914,19 +917,27 @@ async function send() {
       if (step.done) break;
       const chunk = decoder.decode(step.value);
       chunk.split("\n").forEach(function (line) {
-        if (line.indexOf("data: ") === 0 && line !== "data: [DONE]") {
-          try {
-            const data = JSON.parse(line.slice(6));
-            raw += (data.choices && data.choices[0] && data.choices[0].delta && data.choices[0].delta.content) || "";
-          } catch (e) {}
-        }
+        const payload = line.indexOf("data: ") === 0 ? line.slice(6) : (line.trim().charAt(0) === "{" ? line.trim() : "");
+        if (!payload || payload === "[DONE]") return;
+        try {
+          const data = JSON.parse(payload);
+          if (data.error) {
+            err.textContent = (data.error.message || data.error) + "";
+            return;
+          }
+          const delta = data.choices && data.choices[0] && (data.choices[0].delta || data.choices[0].message);
+          raw += (delta && delta.content) || "";
+        } catch (e) {}
       });
       bodyEl.textContent = raw;
       scrollDown();
     }
     bubble._raw = raw;
-    bodyEl.innerHTML = raw ? renderText(raw) : "";
-    if (raw) {
+    if (!raw) {
+      bubble.remove();
+      if (!err.textContent) err.textContent = "没有收到回复";
+    } else {
+      bodyEl.innerHTML = renderText(raw);
       const copy = document.createElement("button");
       copy.type = "button";
       copy.className = "copy";
