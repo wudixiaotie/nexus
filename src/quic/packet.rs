@@ -154,9 +154,20 @@ pub(crate) fn open_datagram(
             continue;
         }
         if buf[off] & 0x80 != 0 {
-            let (pkt, n) = open_long(&buf[off..], spaces, expected)?;
-            off += n;
-            out.push(pkt);
+            match open_long(&buf[off..], spaces, expected) {
+                Ok((pkt, n)) => {
+                    off += n;
+                    out.push(pkt);
+                }
+                // RFC 9000 12.2: a packet that cannot be processed (keys
+                // discarded, or not yet available) does not stop the rest
+                // of the datagram.
+                Err(e) => match long_len(&buf[off..]) {
+                    Some(n) if n > 0 => off += n,
+                    _ if out.is_empty() => return Err(e),
+                    _ => break,
+                },
+            }
         } else {
             match open_short(
                 &buf[off..],
@@ -172,6 +183,24 @@ pub(crate) fn open_datagram(
         }
     }
     Ok(out)
+}
+
+/// Total length of the long-header packet at the start of `buf`, from its
+/// header alone (no keys needed).
+pub(crate) fn long_len(buf: &[u8]) -> Option<usize> {
+    let first = *buf.first()?;
+    let mut i = 5;
+    let dl = *buf.get(i)? as usize;
+    i += 1 + dl;
+    let sl = *buf.get(i)? as usize;
+    i += 1 + sl;
+    if (first >> 4) & 0x03 == 0 {
+        let (tlen, n) = varint_parse(buf.get(i..)?).ok()?;
+        i += n + tlen as usize;
+    }
+    let (length, n) = varint_parse(buf.get(i..)?).ok()?;
+    let total = i + n + length as usize;
+    (total <= buf.len()).then_some(total)
 }
 
 pub(crate) fn open_long(
@@ -449,4 +478,19 @@ baf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b000302030400\
         assert_eq!(opened[0].payload, b"hello");
         assert_eq!(opened[0].pn, 5);
     }
+
+    #[test]
+    fn long_len_measures_a_packet_from_its_header() {
+        // Initial: type 0, dcid 2, scid 1, token len 1 + token, length 3.
+        let mut p = vec![0xc0, 0, 0, 0, 1, 2, 7, 7, 1, 8, 1, 0xaa, 3, 1, 2, 3];
+        assert_eq!(super::long_len(&p), Some(16));
+        p.extend_from_slice(&[0x40, 0, 0, 0, 0]); // a coalesced short packet
+        assert_eq!(super::long_len(&p), Some(16));
+        // Handshake (type 2) has no token field.
+        let h = [0xe0, 0, 0, 0, 1, 0, 0, 2, 9, 9];
+        assert_eq!(super::long_len(&h), Some(10));
+        // A length past the datagram end is not a packet.
+        assert_eq!(super::long_len(&[0xe0, 0, 0, 0, 1, 0, 0, 9, 1]), None);
+    }
+
 }

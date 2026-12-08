@@ -161,4 +161,6 @@ pub enum Egress {
 pub struct QuicSession {
     pub ingress: mpsc::Receiver<Ingress>,
     pub egress: mpsc::Sender<Egress>,
+    /// Client address at connection start (for per-IP auth backoff).
+    pub peer: std::net::SocketAddr,
 }

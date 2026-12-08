@@ -38,6 +38,7 @@ pub(crate) mod code {
     pub(crate) const STREAM_STATE: u64 = 0x05;
     pub(crate) const FINAL_SIZE: u64 = 0x06;
     pub(crate) const FRAME_ENCODING: u64 = 0x07;
+    pub(crate) const TRANSPORT_PARAMETER: u64 = 0x08;
     pub(crate) const PROTOCOL: u64 = 0x0a;
     pub(crate) const CRYPTO_BUFFER: u64 = 0x0d;
     /// CRYPTO_ERROR carrying TLS alert 40 (handshake_failure).
@@ -190,6 +191,8 @@ pub struct Conn {
     tx_credit: Reservation,
     /// Test hook: an upper bound on the congestion window.
     pub(crate) cwnd_cap: Option<usize>,
+    /// min(ours, the client's max_idle_timeout).
+    pub(crate) idle_timeout: Duration,
 }
 
 /// Bytes of application payload a packet holds for retransmission.
@@ -299,6 +302,7 @@ impl Conn {
             peer_max_ack_delay: MAX_ACK_DELAY,
             tx_credit: pool.reservation(),
             cwnd_cap: None,
+            idle_timeout: crate::timer::QUIC_IDLE,
         }
     }
 
@@ -491,8 +495,6 @@ impl Conn {
     ) -> Result<()> {
         // Ingress is limited by the receive window and by the Hysteria-CC-RX
         // value told to the client. Pacing here would delay ACKs.
-        self.bytes_rx += dgram.len();
-        self.last_rx = Instant::now();
         if self.close_code.is_some() {
             // Closing state: answer with the CONNECTION_CLOSE again, backing
             // off to every 2^n-th packet like quic-go's closedLocalConn.
@@ -530,6 +532,13 @@ impl Conn {
                 }
             },
         };
+        // Only an authenticated datagram counts as activity or toward the
+        // anti-amplification budget (L4): garbage sprayed at the
+        // connection ID must not keep it alive or raise our send limit.
+        if !opened.is_empty() {
+            self.bytes_rx += dgram.len();
+            self.last_rx = Instant::now();
+        }
         let now = Instant::now();
         for pkt in opened {
             if pkt.level == Level::Handshake {
@@ -780,7 +789,11 @@ impl Conn {
             }
         };
         self.install_flight(&flight);
-        self.parse_peer_params(hello.quic_params.as_deref());
+        if let Err(e) = self.parse_peer_params(hello.quic_params.as_deref()) {
+            ::log::debug!("quic transport parameters: {e}");
+            self.fail(code::TRANSPORT_PARAMETER);
+            return Ok(());
+        }
         ::log::debug!(
             "peer windows data {} bidi_remote {} bidi_local {} uni {}",
             self.peer_max_data,
@@ -813,8 +826,12 @@ impl Conn {
         self.server_ap_keys = Some(flight.server_ap.clone());
     }
 
-    pub(crate) fn parse_peer_params(&mut self, raw: Option<&[u8]>) {
-        let Some(mut buf) = raw else { return };
+    /// Read the client's transport parameters. Values that RFC 9000 18.2
+    /// forbids, or an initial_source_connection_id that does not match the
+    /// client's Initial (7.3), are a TRANSPORT_PARAMETER_ERROR (L7).
+    pub(crate) fn parse_peer_params(&mut self, raw: Option<&[u8]>) -> Result<()> {
+        let Some(mut buf) = raw else { return Ok(()) };
+        let mut isrc: Option<Vec<u8>> = None;
         while !buf.is_empty() {
             let Ok((id, n1)) = varint_parse(buf) else {
                 break;
@@ -834,16 +851,43 @@ impl Conn {
                 0x05 => self.peer_bidi_local = vint.unwrap_or(0),
                 0x06 => self.peer_bidi_remote = vint.unwrap_or(0),
                 0x07 => self.peer_uni = vint.unwrap_or(0),
-                // Values above 20 / 2^14 ms are a TRANSPORT_PARAMETER_ERROR;
-                // clamp instead of trusting them.
-                0x0a => self.peer_ack_exp = vint.unwrap_or(3).min(20) as u32,
-                0x0b => {
-                    self.peer_max_ack_delay =
-                        Duration::from_millis(vint.unwrap_or(25).min((1 << 14) - 1))
+                0x01 => {
+                    // max_idle_timeout: the smaller nonzero value wins.
+                    let ms = vint.unwrap_or(0);
+                    if ms > 0 {
+                        self.idle_timeout = self.idle_timeout.min(Duration::from_millis(ms));
+                    }
                 }
+                0x03 => {
+                    if vint.unwrap_or(65527) < 1200 {
+                        return Err(err!("max_udp_payload_size below 1200"));
+                    }
+                }
+                0x0a => {
+                    let v = vint.unwrap_or(3);
+                    if v > 20 {
+                        return Err(err!("ack_delay_exponent {v}"));
+                    }
+                    self.peer_ack_exp = v as u32;
+                }
+                0x0b => {
+                    let v = vint.unwrap_or(25);
+                    if v >= 1 << 14 {
+                        return Err(err!("max_ack_delay {v}"));
+                    }
+                    self.peer_max_ack_delay = Duration::from_millis(v);
+                }
+                0x0f => isrc = Some(val.to_vec()),
+                // Only a server may send these.
+                0x00 | 0x02 | 0x10 => return Err(err!("server-only parameter {id:#x}")),
                 _ => {}
             }
             buf = &buf[start + len..];
+        }
+        match isrc {
+            Some(id) if id == self.peer_cid => Ok(()),
+            Some(_) => Err(err!("initial_source_connection_id mismatch")),
+            None => Err(err!("initial_source_connection_id missing")),
         }
     }
 
@@ -1425,6 +1469,16 @@ impl Conn {
         space.last_eliciting_at = None;
         space.probe_ping = false;
         space.crypto_off_sent = space.crypto_out.len();
+        // RFC 9001 4.9: the keys go too (L3). Later packets at this level
+        // are skipped without stopping the rest of their datagram.
+        space.keys = None;
+        space.ack_pending = false;
+        space.ack_deadline = None;
+        match level {
+            Level::Initial => self.server_in_keys = None,
+            Level::Handshake => self.server_hs_keys = None,
+            Level::App => {}
+        }
         self.in_flight = self.in_flight.saturating_sub(gone);
         // RFC 9002 6.2.1: discarding keys resets the PTO backoff.
         self.pto_count = 0;
@@ -1735,12 +1789,13 @@ impl Conn {
         }
         // CRYPTO still queued.
         let space_off = self.spaces[level as usize].crypto_off_sent;
-        let crypto = self.spaces[level as usize].crypto_out.clone();
-        if space_off < crypto.len() {
-            let take = (crypto.len() - space_off).min(1000);
+        // Copy only the slice going into this packet (L3), not the buffer.
+        let crypto_len = self.spaces[level as usize].crypto_out.len();
+        if space_off < crypto_len {
+            let take = (crypto_len - space_off).min(1000);
             frames.push(Frame::Crypto {
                 offset: space_off as u64,
-                data: crypto[space_off..space_off + take].to_vec(),
+                data: self.spaces[level as usize].crypto_out[space_off..space_off + take].to_vec(),
             });
             self.spaces[level as usize].crypto_off_sent = space_off + take;
         }
@@ -2522,4 +2577,29 @@ mod tests {
         conn.input_from(&old, other, &certs).await.unwrap();
         assert_eq!(conn.peer, to);
     }
+
+    fn tp(id: u64, val: &[u8]) -> Vec<u8> {
+        let mut v = vec![id as u8, val.len() as u8];
+        v.extend_from_slice(val);
+        v
+    }
+
+    #[test]
+    fn peer_transport_parameters_are_validated() {
+        let mut conn = app_conn();
+        let isrc = tp(0x0f, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        // Matching initial_source_connection_id, idle timeout 5 s applied.
+        let mut ok = isrc.clone();
+        ok.extend(tp(0x01, &[0x53, 0x88]));
+        conn.parse_peer_params(Some(&ok)).unwrap();
+        assert_eq!(conn.idle_timeout, Duration::from_millis(5000));
+        assert!(conn.parse_peer_params(Some(&tp(0x0f, &[9; 8]))).is_err(), "isrc mismatch");
+        assert!(conn.parse_peer_params(Some(&tp(0x01, &[1]))).is_err(), "isrc missing");
+        for bad in [tp(0x03, &[0x44, 0x00]), tp(0x0a, &[21]), tp(0x0b, &[0x80, 0, 0x40, 0]), tp(0x00, &[1])] {
+            let mut b = isrc.clone();
+            b.extend(bad);
+            assert!(conn.parse_peer_params(Some(&b)).is_err());
+        }
+    }
+
 }

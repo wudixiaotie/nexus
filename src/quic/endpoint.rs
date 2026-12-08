@@ -20,7 +20,7 @@ use super::conn::Conn;
 use super::frame::Frame;
 use super::packet::{peek_dcid, Cid};
 use super::retry::{self, HalfOpen, TokenKey};
-use super::{CertSnap, Egress, Ingress, QuicSession};
+use super::{CertSnap, Egress, QuicSession};
 
 pub async fn endpoint(
     sock: Arc<UdpSocket>,
@@ -147,6 +147,7 @@ pub async fn endpoint(
         let session = QuicSession {
             ingress: ingress_rx,
             egress: egress_tx,
+            peer,
         };
         // A full session queue used to leave the route installed and
         // the connection task unspawned, so every later packet for
@@ -231,7 +232,7 @@ pub(crate) async fn run_conn(
             }
             _ = tick.tick() => {
                 wakes[2] += 1;
-                if conn.last_rx.elapsed() > crate::timer::QUIC_IDLE {
+                if conn.last_rx.elapsed() > conn.idle_timeout {
                     break;
                 }
             }
