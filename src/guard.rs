@@ -7,6 +7,11 @@
 //! reveal its public ingress address to the guest, so that address is
 //! covered by resolving the configured domain instead of guessing it.
 //!
+//! An IPv6 address that carries an IPv4 address (NAT64 64:ff9b::/96, 6to4
+//! 2002::/16, IPv4-compatible ::/96, Teredo 2001::/32) is also checked as
+//! that IPv4 address (M16). Local interface addresses are re-read every
+//! minute.
+//!
 //! `--allow-loopback` permits 127.0.0.0/8 and ::1 only. It does not permit
 //! RFC1918. It is for local interop tests and is off by default.
 
@@ -16,7 +21,7 @@ use std::sync::Mutex;
 
 #[derive(Debug)]
 pub struct Guard {
-    local: HashSet<IpAddr>,
+    local: Mutex<HashSet<IpAddr>>,
     /// Refreshed on the same 10 s cadence as the DNS cache.
     domain: Mutex<HashSet<IpAddr>>,
     allow_loopback: bool,
@@ -24,18 +29,18 @@ pub struct Guard {
 
 impl Guard {
     pub fn collect(allow_loopback: bool) -> Self {
-        let mut local = HashSet::new();
-        for ip in read_local_v4() {
-            local.insert(IpAddr::V4(ip));
-        }
-        for ip in read_local_v6() {
-            local.insert(IpAddr::V6(ip));
-        }
         Guard {
-            local,
+            local: Mutex::new(local_addrs()),
             domain: Mutex::new(HashSet::new()),
             allow_loopback,
         }
+    }
+
+    /// Re-read the interface addresses (an address added after startup,
+    /// e.g. a new IPv6 lease, must be refused too).
+    pub fn refresh_local(&self) {
+        let fresh = local_addrs();
+        *self.local.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
     }
 
     /// Replace the set of addresses the configured domain resolves to.
@@ -54,7 +59,21 @@ impl Guard {
         if is_loopback(ip) {
             return self.allow_loopback;
         }
-        if self.local.contains(&ip) {
+        if let IpAddr::V6(v6) = ip {
+            if let Some(v4) = embedded_v4(v6) {
+                // The translator or relay would deliver to this IPv4
+                // address: it has to pass the same checks.
+                if !self.allowed(IpAddr::V4(v4)) {
+                    return false;
+                }
+            }
+        }
+        if self
+            .local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&ip)
+        {
             return false;
         }
         if self
@@ -79,6 +98,40 @@ pub fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+fn local_addrs() -> HashSet<IpAddr> {
+    let mut local = HashSet::new();
+    for ip in read_local_v4() {
+        local.insert(IpAddr::V4(ip));
+    }
+    for ip in read_local_v6() {
+        local.insert(IpAddr::V6(ip));
+    }
+    local
+}
+
+/// The IPv4 address an IPv6 transition address delivers to.
+pub fn embedded_v4(v: Ipv6Addr) -> Option<Ipv4Addr> {
+    let o = v.octets();
+    let tail = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    // 64:ff9b::/96 well-known NAT64 prefix (RFC 6052).
+    if o[..12] == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
+        return Some(tail);
+    }
+    // 2002::/16 6to4: the IPv4 address is bits 16..48.
+    if o[0] == 0x20 && o[1] == 0x02 {
+        return Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    // 2001:0::/32 Teredo: the client address is the last 32 bits, inverted.
+    if o[..4] == [0x20, 0x01, 0, 0] {
+        return Some(Ipv4Addr::new(!o[12], !o[13], !o[14], !o[15]));
+    }
+    // ::/96 IPv4-compatible (deprecated), excluding :: and ::1.
+    if o[..12] == [0; 12] && u32::from(tail) > 1 {
+        return Some(tail);
+    }
+    None
+}
+
 fn is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
@@ -89,7 +142,7 @@ fn is_loopback(ip: IpAddr) -> bool {
 pub fn is_blocked(ip: IpAddr) -> bool {
     match canonical(ip) {
         IpAddr::V4(v) => blocked_v4(v),
-        IpAddr::V6(v) => blocked_v6(v),
+        IpAddr::V6(v) => blocked_v6(v) || embedded_v4(v).map(blocked_v4).unwrap_or(false),
     }
 }
 
@@ -143,8 +196,17 @@ fn blocked_v6(v: Ipv6Addr) -> bool {
     if o[0] & 0xfe == 0xfc {
         return true;
     }
-    // fe80::/10 link-local
-    if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 {
+    // fe80::/10 link-local, fec0::/10 site-local (deprecated, still routed
+    // inside some networks)
+    if o[0] == 0xfe && (o[1] & 0xc0 == 0x80 || o[1] & 0xc0 == 0xc0) {
+        return true;
+    }
+    // 100::/64 discard-only
+    if o[..8] == [0x01, 0, 0, 0, 0, 0, 0, 0] {
+        return true;
+    }
+    // 64:ff9b:1::/48 local-use NAT64: the translator is inside the network
+    if o[..6] == [0, 0x64, 0xff, 0x9b, 0, 0x01] {
         return true;
     }
     // ff00::/8 multicast
@@ -258,6 +320,15 @@ mod tests {
             "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "2002:c0a8:0101::1",
+            "2002:7f00:1::1",
+            "::10.0.0.1",
+            "2001:0:4136:e378:8000:63bf:f5ff:fffe",
+            "fec0::1",
+            "100::1",
         ];
         for s in bad {
             let ip: IpAddr = s.parse().unwrap();
@@ -268,6 +339,8 @@ mod tests {
             "8.8.8.8",
             "93.184.216.34",
             "2606:4700:4700::1111",
+            "64:ff9b::808:808",
+            "2002:0808:0808::1",
         ];
         for s in good {
             let ip: IpAddr = s.parse().unwrap();
@@ -278,17 +351,17 @@ mod tests {
     #[test]
     fn loopback_flag_is_narrow() {
         let mut g = Guard {
-            local: HashSet::new(),
+            local: Mutex::new(HashSet::new()),
             domain: Mutex::new(HashSet::new()),
             allow_loopback: true,
         };
         assert!(g.allowed("127.0.0.1".parse().unwrap()));
-        g.local.insert("127.0.0.1".parse().unwrap());
+        g.local.get_mut().unwrap().insert("127.0.0.1".parse().unwrap());
         assert!(g.allowed("127.0.0.1".parse().unwrap()));
         assert!(!g.allowed("10.0.0.1".parse().unwrap()));
         g.allow_loopback = false;
         assert!(!g.allowed("127.0.0.1".parse().unwrap()));
-        g.local.insert("1.2.3.4".parse().unwrap());
+        g.local.get_mut().unwrap().insert("1.2.3.4".parse().unwrap());
         assert!(!g.allowed("1.2.3.4".parse().unwrap()));
         g.set_domain_ips(["9.9.9.9".parse::<IpAddr>().unwrap()]);
         assert!(!g.allowed("9.9.9.9".parse().unwrap()));

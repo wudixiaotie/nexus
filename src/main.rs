@@ -63,6 +63,16 @@ fn main() -> ExitCode {
 }
 
 fn dispatch_config(opts: &Opts) -> nexus::Result<()> {
+    let res = dispatch_config_inner(opts);
+    // The daemon reads the DB once at startup (M13).
+    let changes = !matches!(opts.cmd, Command::Check | Command::Show { .. });
+    if res.is_ok() && changes {
+        eprintln!("nexus: saved; restart the service to apply (rc-service nexus restart)");
+    }
+    res
+}
+
+fn dispatch_config_inner(opts: &Opts) -> nexus::Result<()> {
     match &opts.cmd {
         Command::SetDomain(d) => config::cmd_set_domain(&opts.db, d),
         Command::SetBandwidth(up, down) => config::cmd_set_bandwidth(&opts.db, up, down),

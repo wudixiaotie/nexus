@@ -443,6 +443,11 @@ fn authz_path(host: &str, url: &str) -> Result<String> {
     url_path(host, url)
 }
 
+/// One ACME HTTPS exchange.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// A whole order, from account to certificate.
+pub const ORDER_TIMEOUT: Duration = Duration::from_secs(600);
+
 async fn https(
     resolver: &Resolver,
     guard: &Guard,
@@ -461,7 +466,19 @@ async fn https(
             continue;
         }
         match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((ip, port))).await {
-            Ok(Ok(sock)) => return https_on(sock, host, method, path, extra, body).await,
+            Ok(Ok(sock)) => {
+                // M14: the whole exchange (TLS, request, response) has one
+                // deadline; a stalled CA cannot hang renewal forever.
+                return match tokio::time::timeout(
+                    REQUEST_TIMEOUT,
+                    https_on(sock, host, method, path, extra, body),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(err!("acme request timeout ({host}{path})")),
+                };
+            }
             Ok(Err(e)) => last = e.into(),
             Err(_) => last = err!("acme connect timeout"),
         }

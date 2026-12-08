@@ -91,7 +91,12 @@ impl log::Log for RotatingLog {
         let bytes = line.as_bytes();
         if inner.writer.write_all(bytes).is_ok() {
             inner.written += bytes.len();
-            let _ = inner.writer.flush();
+            // M15: one write(2) per line would cost a syscall on every
+            // INFO line; warnings and errors go out at once, the rest on
+            // the 1 s flush tick (server.rs) or when the buffer fills.
+            if record.level() <= log::Level::Warn {
+                let _ = inner.writer.flush();
+            }
         }
     }
 
