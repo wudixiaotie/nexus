@@ -1,6 +1,6 @@
 //! QUIC initial secrets and transport parameters.
 
-use super::{MAX_BIDI, MAX_STREAM_DATA, MAX_UNI_CLIENT};
+use super::{MAX_BIDI, MAX_UNI_CLIENT};
 use crate::crypto::{self, TrafficKeys};
 use crate::timer::QUIC_IDLE_MS;
 use crate::util::{self, varint_write};
@@ -30,10 +30,19 @@ pub(crate) fn put_var_param(p: &mut Vec<u8>, id: u64, v: u64) {
     put_param(p, id, &tmp[..n]);
 }
 
-pub(crate) fn server_params(odcid: &[u8], scid: &[u8], max_data: u64, stream_cap: u64) -> Vec<u8> {
+pub(crate) fn server_params(
+    odcid: &[u8],
+    retry_scid: Option<&[u8]>,
+    scid: &[u8],
+    max_data: u64,
+    stream_cap: u64,
+) -> Vec<u8> {
     let stream = max_data.min(stream_cap);
     let mut p = Vec::new();
     put_param(&mut p, 0x00, odcid);
+    if let Some(r) = retry_scid {
+        put_param(&mut p, 0x10, r);
+    }
     put_var_param(&mut p, 0x01, QUIC_IDLE_MS);
     put_var_param(&mut p, 0x03, 1350);
     put_var_param(&mut p, 0x04, max_data);
@@ -55,7 +64,7 @@ mod tests {
 
     #[test]
     fn idle_timeout_is_thirty_seconds() {
-        let params = server_params(&[1, 2, 3, 4], &[5, 6, 7, 8], 1024 * 1024, MAX_STREAM_DATA);
+        let params = server_params(&[1, 2, 3, 4], None, &[5, 6, 7, 8], 1024 * 1024, super::super::MAX_STREAM_DATA);
         let mut i = 0;
         let mut found = false;
         while i < params.len() {

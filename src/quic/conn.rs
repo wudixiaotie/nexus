@@ -173,6 +173,12 @@ pub struct Conn {
     pub(crate) max_data_local: u64,
     pub(crate) data_delivered: u64,
     pub(crate) recv_credit: Option<Reservation>,
+    pool: Arc<Pool>,
+    /// Held while the handshake is in progress (endpoint half-open limits).
+    pub(crate) half_open: Option<super::retry::HalfOpenSlot>,
+    /// After a Retry: (original DCID, Retry source CID) for the transport
+    /// parameters (RFC 9000 7.3).
+    pub(crate) retry: Option<(Vec<u8>, Vec<u8>)>,
     win_sample_at: Instant,
     win_sample_bytes: u64,
 }
@@ -203,9 +209,11 @@ impl Conn {
             }
             server_in_keys = initial_keys(&odcid, false).ok();
         }
-        let window = pool.quic_recv_window();
-        let recv_credit = pool.reserve(window as usize);
-        let max_data_local = recv_credit.as_ref().map(|c| c.bytes() as u64).unwrap_or(0);
+        // The window is advertised in the handshake but reserved only when
+        // the handshake completes: no 1-RTT data is accepted before that,
+        // so a half-open connection holds no pool memory.
+        let max_data_local = pool.quic_recv_window();
+        let recv_credit = None;
         Conn {
             peer,
             scid,
@@ -261,6 +269,9 @@ impl Conn {
             max_data_local,
             data_delivered: 0,
             recv_credit,
+            pool: Arc::clone(&pool),
+            half_open: None,
+            retry: None,
             win_sample_at: Instant::now(),
             win_sample_bytes: 0,
         }
@@ -669,7 +680,7 @@ impl Conn {
             self.fail(code::REFUSED);
             return Ok(());
         };
-        let key = handshake::p384_from_pkcs8(&snap.key_pkcs8)?;
+        let key = snap.signing_key()?;
         let id = ServerIdentity::P384 {
             key,
             chain: snap.chain.clone(),
@@ -678,8 +689,13 @@ impl Conn {
             self.fail(code::REFUSED);
             return Ok(());
         }
+        let (odcid, retry_scid) = match &self.retry {
+            Some((o, r)) => (o.as_slice(), Some(r.as_slice())),
+            None => (self.odcid.as_slice(), None),
+        };
         let params = server_params(
-            &self.odcid,
+            odcid,
+            retry_scid,
             self.scid.as_slice(),
             self.max_data_local,
             self.stream_cap,
@@ -775,6 +791,7 @@ impl Conn {
             // Reading already uses the client app keys in spaces[2];
             // sending uses server_ap_keys.
             self.hs = Hs::Done;
+            self.on_established();
         } else {
             self.fail(code::DECRYPT_ERROR);
         }
@@ -1163,6 +1180,18 @@ impl Conn {
         if limit > self.bidi_limit {
             self.bidi_limit = limit;
             self.sendq.push_back(Frame::MaxStreamsBidi(limit));
+        }
+    }
+
+    /// Handshake done: leave the half-open table and reserve the receive
+    /// window that was advertised.
+    pub(crate) fn on_established(&mut self) {
+        self.half_open = None;
+        if self.recv_credit.is_none() {
+            match self.pool.reserve(self.max_data_local as usize) {
+                Some(c) => self.recv_credit = Some(c),
+                None => self.fail(code::REFUSED),
+            }
         }
     }
 
@@ -1727,6 +1756,7 @@ mod tests {
         conn.peer_bidi_remote = 1_000_000;
         conn.server_ap_keys = Some(keys.clone());
         conn.spaces[2].keys = Some(keys);
+        conn.on_established();
         (conn, rx)
     }
 

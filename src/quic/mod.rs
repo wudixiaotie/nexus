@@ -15,6 +15,7 @@ mod endpoint;
 mod frame;
 mod packet;
 mod recovery;
+mod retry;
 
 pub use endpoint::endpoint;
 
@@ -50,6 +51,26 @@ pub const MAX_UNI_CLIENT: u64 = 3;
 pub struct CertSnap {
     pub key_pkcs8: Vec<u8>,
     pub chain: Vec<Vec<u8>>,
+    /// Parsed once on first use; every handshake used to re-parse PKCS#8.
+    key: std::sync::OnceLock<p384::ecdsa::SigningKey>,
+}
+
+impl CertSnap {
+    pub fn new(key_pkcs8: Vec<u8>, chain: Vec<Vec<u8>>) -> Self {
+        CertSnap {
+            key_pkcs8,
+            chain,
+            key: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn signing_key(&self) -> crate::Result<p384::ecdsa::SigningKey> {
+        if let Some(k) = self.key.get() {
+            return Ok(k.clone());
+        }
+        let k = crate::tls::handshake::p384_from_pkcs8(&self.key_pkcs8)?;
+        Ok(self.key.get_or_init(|| k).clone())
+    }
 }
 
 #[derive(Debug)]
