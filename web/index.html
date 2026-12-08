@@ -339,7 +339,7 @@ img { max-width: 100%; display: block; }
     </div>
     <div id="conversations"></div>
     <div class="side-foot">
-      <span>模型</span>
+      <span>供应商</span>
       <select id="provider"></select>
       <button id="logout" type="button" onclick="logout()">退出登录</button>
     </div>
@@ -376,6 +376,24 @@ img { max-width: 100%; display: block; }
 const API = '/nexus/api';
 let key = localStorage.getItem('nexus_key') || '';
 let currentConv = null;
+let convChoice = {};
+function selectProvider(name) {
+  const sel = document.getElementById("provider");
+  for (const o of sel.options) {
+    if (o.dataset.provider === name) { sel.value = o.value; return o; }
+  }
+  return null;
+}
+function choiceFromSelect() {
+  const sel = document.getElementById("provider");
+  const opt = sel.options[sel.selectedIndex];
+  return { provider: opt && opt.dataset.provider || "", model: opt && opt.dataset.model || "" };
+}
+function choiceForSend() {
+  const saved = currentConv && convChoice[currentConv];
+  if (saved && saved.provider && saved.model) return saved;
+  return choiceFromSelect();
+}
 let busy = false;
 let aborter = null;
 let pending = [];
@@ -644,6 +662,9 @@ async function loadConversations() {
       row.className = "conv" + (c.id === currentConv ? " active" : "");
       row.dataset.id = c.id;
       row.dataset.title = c.title || "新对话";
+      row.dataset.provider = c.provider || "";
+      row.dataset.model = c.model || "";
+      if (c.provider && c.model) convChoice[c.id] = { provider: c.provider, model: c.model };
       const t = document.createElement("span");
       t.className = "t";
       const name = document.createElement("span");
@@ -697,13 +718,14 @@ async function loadProviders() {
       o.value = m.provider + "\t" + m.id;
       o.dataset.provider = m.provider;
       o.dataset.model = m.id;
-      o.textContent = m.provider + " / " + m.id;
+      o.textContent = m.provider + " · " + m.id;
       sel.appendChild(o);
     });
+    if (currentConv && convChoice[currentConv]) selectProvider(convChoice[currentConv].provider);
     (data.errors || []).forEach(function (e) {
       const o = document.createElement("option");
       o.disabled = true;
-      o.textContent = e.provider + " 拉取失败";
+      o.textContent = e.provider + " " + (e.error || "不可用");
       sel.appendChild(o);
     });
   } catch (e) {}
@@ -711,6 +733,11 @@ async function loadProviders() {
 async function openConv(id, title) {
   currentConv = id;
   setTitle(title);
+  const row = document.querySelector('.conv[data-id="' + CSS.escape(id) + '"]');
+  if (row && row.dataset.provider && row.dataset.model) {
+    convChoice[id] = { provider: row.dataset.provider, model: row.dataset.model };
+    selectProvider(row.dataset.provider);
+  }
   const msgs = await api("/conversations/" + id + "/messages");
   document.getElementById("messages").replaceChildren();
   if (!msgs.length) showEmpty();
@@ -826,12 +853,9 @@ async function send() {
   if (!text && !pending.length) return;
   const err = document.getElementById("sendErr");
   err.textContent = "";
-  const sel = document.getElementById("provider");
-  const opt = sel.options[sel.selectedIndex];
-  const provider = opt && opt.dataset.provider;
-  const model = opt && opt.dataset.model;
-  if (!provider || !model) {
-    err.textContent = "还没有可用模型";
+  const call = choiceForSend();
+  if (!call.provider || !call.model) {
+    err.textContent = "还没有可用模型。先给供应商设置默认模型";
     return;
   }
   const files = pending.slice();
@@ -860,8 +884,8 @@ async function send() {
   appendMessage("user", content);
   scrollDown();
   const body = {
-    model: model,
-    provider: provider,
+    model: call.model,
+    provider: call.provider,
     messages: [{ role: "user", content: content }],
     conversation_id: currentConv,
     stream: true
@@ -934,6 +958,19 @@ window.matchMedia("(max-width: 899px)").addEventListener("change", function (e) 
   applySavedSide();
 });
 document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeDrawer(); });
+document.getElementById("provider").addEventListener("change", async function () {
+  const next = choiceFromSelect();
+  if (!currentConv || !next.provider || !next.model) return;
+  convChoice[currentConv] = next;
+  const row = document.querySelector('.conv[data-id="' + CSS.escape(currentConv) + '"]');
+  if (row) {
+    row.dataset.provider = next.provider;
+    row.dataset.model = next.model;
+  }
+  try {
+    await api("/conversations/" + currentConv, { method: "PATCH", body: JSON.stringify({ provider: next.provider }) });
+  } catch (e) {}
+});
 trySession();
 applySavedSide();
 </script>

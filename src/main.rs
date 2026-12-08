@@ -58,6 +58,10 @@ enum ProviderAction {
     },
     /// Show built-in base URLs
     Presets,
+    /// List models from one provider so you can pick a default
+    Models { name: String },
+    /// Set the one model used for this provider
+    Model { name: String, model: String },
     /// Delete a provider by name
     Del { name: String },
     /// List all providers
@@ -108,7 +112,7 @@ async fn main() -> anyhow::Result<()> {
                 .route("/nexus/api/login", post(login))
                 .route("/nexus/api/chat/completions", post(chat_completions))
                 .route("/nexus/api/conversations", get(list_conversations).post(create_conversation))
-                .route("/nexus/api/conversations/{id}", delete(delete_conversation))
+                .route("/nexus/api/conversations/{id}", delete(delete_conversation).patch(set_conversation_choice))
                 .route("/nexus/api/conversations/{id}/messages", get(get_messages))
                 .route("/nexus/api/models", get(list_models))
                 .route("/health", get(|| async { "ok" }))
@@ -121,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
             axum::serve(listener, app).await?;
         }
         Commands::User { action } => handle_user_cmd(&conn, action)?,
-        Commands::Provider { action } => handle_provider_cmd(&conn, action)?,
+        Commands::Provider { action } => handle_provider_cmd(&conn, action).await?,
     }
 
     Ok(())
@@ -170,6 +174,9 @@ fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     let _ = conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE providers ADD COLUMN default_model TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE conversations ADD COLUMN provider TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE conversations ADD COLUMN model TEXT NOT NULL DEFAULT ''", []);
     Ok(())
 }
 
@@ -222,14 +229,15 @@ fn resolve_provider(name: &str, first: Option<String>, second: Option<String>) -
     }
 }
 
-fn handle_provider_cmd(conn: &Connection, action: ProviderAction) -> anyhow::Result<()> {
+async fn handle_provider_cmd(conn: &Connection, action: ProviderAction) -> anyhow::Result<()> {
     match action {
         ProviderAction::Add { name, base_url, api_key } => {
             let (base_url, api_key) = resolve_provider(&name, base_url, api_key)?;
             let base_url = base_url.trim_end_matches('/').to_string();
             let now = chrono::Utc::now().timestamp();
             conn.execute(
-                "INSERT OR REPLACE INTO providers (name, base_url, api_key, created_at) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO providers (name, base_url, api_key, created_at, default_model) VALUES (?1, ?2, ?3, ?4, '')
+                 ON CONFLICT(name) DO UPDATE SET base_url = excluded.base_url, api_key = excluded.api_key",
                 params![name, base_url, api_key, now],
             )?;
             println!("Added provider: {name}");
@@ -241,6 +249,47 @@ fn handle_provider_cmd(conn: &Connection, action: ProviderAction) -> anyhow::Res
                 println!("{:<12} {url}", name);
             }
         }
+        ProviderAction::Models { name } => {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT base_url, api_key FROM providers WHERE name = ?1",
+                    params![name],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((base_url, api_key)) = row else {
+                anyhow::bail!("没有这个供应商: {name}");
+            };
+            let client = Client::builder().build()?;
+            let resp = client
+                .get(format!("{}/models", base_url.trim_end_matches('/')))
+                .header("authorization", format!("Bearer {api_key}"))
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("拉取模型失败: {e}"))?;
+            if !resp.status().is_success() {
+                anyhow::bail!("拉取模型失败: {}", resp.status());
+            }
+            let body = resp.json::<serde_json::Value>().await.map_err(|e| anyhow::anyhow!(e))?;
+            let ids = model_ids_from_body(&body);
+            if ids.is_empty() {
+                anyhow::bail!("这个供应商没有返回模型列表");
+            }
+            for id in ids {
+                println!("{id}");
+            }
+        }
+        ProviderAction::Model { name, model } => {
+            let n = conn.execute(
+                "UPDATE providers SET default_model = ?1 WHERE name = ?2",
+                params![model, name],
+            )?;
+            if n == 0 {
+                anyhow::bail!("没有这个供应商: {name}");
+            }
+            println!("{name} 默认模型: {model}");
+        }
         ProviderAction::Del { name } => {
             let n = conn.execute("DELETE FROM providers WHERE name = ?1", params![name])?;
             if n == 0 {
@@ -250,14 +299,14 @@ fn handle_provider_cmd(conn: &Connection, action: ProviderAction) -> anyhow::Res
             }
         }
         ProviderAction::List => {
-            let mut stmt = conn.prepare("SELECT name, base_url, created_at FROM providers ORDER BY name")?;
+            let mut stmt = conn.prepare("SELECT name, default_model, base_url FROM providers ORDER BY name")?;
             let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
             })?;
-            println!("{:<16} BASE_URL", "NAME");
+            println!("{:<16} {:<24} BASE_URL", "NAME", "MODEL");
             for row in rows {
-                let (name, url, _) = row?;
-                println!("{:<16} {}", name, url);
+                let (name, model, url) = row?;
+                println!("{:<16} {:<24} {}", name, model, url);
             }
         }
     }
@@ -840,8 +889,8 @@ async fn chat_completions(
             }
         }
         db.execute(
-            "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
-            params![now, conv_id],
+            "UPDATE conversations SET updated_at = ?1, provider = ?2, model = ?3 WHERE id = ?4",
+            params![now, provider_name, req.model, conv_id],
         )
         .ok();
     }
@@ -920,7 +969,7 @@ async fn list_conversations(
     let user_id = auth(&headers, &state.db).await?;
     let db = state.db.lock().await;
     let mut stmt = db
-        .prepare("SELECT id, title, created_at, updated_at FROM conversations WHERE user_id = ?1 ORDER BY updated_at DESC")
+        .prepare("SELECT id, title, created_at, updated_at, provider, model FROM conversations WHERE user_id = ?1 ORDER BY updated_at DESC")
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let rows = stmt
         .query_map(params![user_id], |row| {
@@ -929,11 +978,49 @@ async fn list_conversations(
                 "title": row.get::<_, String>(1)?,
                 "created_at": row.get::<_, i64>(2)?,
                 "updated_at": row.get::<_, i64>(3)?,
+                "provider": row.get::<_, String>(4)?,
+                "model": row.get::<_, String>(5)?,
             }))
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let list = rows.collect::<Result<Vec<_>, _>>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(list))
+}
+
+async fn set_conversation_choice(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let user_id = auth(&headers, &state.db).await?;
+    let provider = body["provider"].as_str().unwrap_or("").trim().to_string();
+    if provider.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = state.db.lock().await;
+    let model: String = db
+        .query_row(
+            "SELECT default_model FROM providers WHERE name = ?1",
+            params![provider],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if model.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let n = db
+        .execute(
+            "UPDATE conversations SET provider = ?1, model = ?2 WHERE id = ?3 AND user_id = ?4",
+            params![provider, model, id, user_id],
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if n == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(serde_json::json!({"provider": provider, "model": model})))
 }
 
 async fn create_conversation(
@@ -1026,47 +1113,23 @@ fn model_ids_from_body(body: &serde_json::Value) -> Vec<String> {
 
 async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, StatusCode> {
     let _user_id = auth(&headers, &state.db).await?;
-    let providers: Vec<(String, String, String)> = {
+    let rows: Vec<(String, String)> = {
         let db = state.db.lock().await;
         let mut stmt = db
-            .prepare("SELECT name, base_url, api_key FROM providers ORDER BY name")
+            .prepare("SELECT name, default_model FROM providers ORDER BY name")
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        let mapped = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        mapped.collect::<Result<Vec<_>, _>>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     };
-
-    let jobs = providers.into_iter().map(|(name, base_url, api_key)| {
-        let http = state.http.clone();
-        async move {
-            let url = format!("{}/models", base_url.trim_end_matches('/'));
-            let result = http
-                .get(&url)
-                .header("authorization", format!("Bearer {api_key}"))
-                .timeout(std::time::Duration::from_secs(8))
-                .send()
-                .await;
-            match result {
-                Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
-                    Ok(body) => (name, model_ids_from_body(&body), None),
-                    Err(_) => (name, Vec::new(), Some("响应不是模型列表".to_string())),
-                },
-                Ok(resp) => (name, Vec::new(), Some(resp.status().as_u16().to_string())),
-                Err(_) => (name, Vec::new(), Some("连不上".to_string())),
-            }
-        }
-    });
-    let fetched = futures_util::future::join_all(jobs).await;
-
     let mut data = Vec::new();
     let mut errors = Vec::new();
-    for (name, ids, err) in fetched {
-        for id in ids {
-            data.push(serde_json::json!({"id": id, "provider": name, "object": "model"}));
-        }
-        if let Some(err) = err {
-            errors.push(serde_json::json!({"provider": name, "error": err}));
+    for (name, model) in rows {
+        if model.is_empty() {
+            errors.push(serde_json::json!({"provider": name, "error": "未设置默认模型"}));
+        } else {
+            data.push(serde_json::json!({"id": model, "provider": name, "object": "model"}));
         }
     }
     Ok(Json(serde_json::json!({"object": "list", "data": data, "errors": errors})).into_response())
