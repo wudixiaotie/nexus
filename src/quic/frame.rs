@@ -8,8 +8,11 @@ use crate::Result;
 pub(crate) enum Frame {
     Padding,
     Ping,
+    /// Ranges are (low, high), highest first. `delay` is the encoded
+    /// ACK Delay field (microseconds shifted right by ack_delay_exponent).
     Ack {
         ranges: Vec<(u64, u64)>,
+        delay: u64,
     },
     Crypto {
         offset: u64,
@@ -262,31 +265,42 @@ pub(crate) fn parse_ack(buf: &[u8]) -> Result<(Frame, usize)> {
     let mut i = 1;
     let (largest, n) = varint_parse(&buf[i..])?;
     i += n;
-    let (_, n) = varint_parse(&buf[i..])?; // delay
+    let (delay, n) = varint_parse(&buf[i..])?;
     i += n;
     let (range_count, n) = varint_parse(&buf[i..])?;
     i += n;
     let (first, n) = varint_parse(&buf[i..])?;
     i += n;
-    let mut ranges = vec![(largest.saturating_sub(first), largest)];
-    let mut cursor = largest.saturating_sub(first);
+    // RFC 9000 19.3.1: a range that runs below packet number 0 is a
+    // FRAME_ENCODING_ERROR.
+    if first > largest {
+        return Err(err!("ack range"));
+    }
+    let mut ranges = vec![(largest - first, largest)];
+    let mut cursor = largest - first;
     for _ in 0..range_count {
         let (gap, n) = varint_parse(&buf[i..])?;
         i += n;
         let (len, n) = varint_parse(&buf[i..])?;
         i += n;
-        if cursor < gap + 2 {
-            break;
+        if cursor < gap.saturating_add(2) {
+            return Err(err!("ack gap"));
         }
         let hi = cursor - gap - 2;
-        let lo = hi.saturating_sub(len);
-        ranges.push((lo, hi));
+        if len > hi {
+            return Err(err!("ack range"));
+        }
+        let lo = hi - len;
+        // Keep at most 64 ranges; the rest are consumed, not stored.
+        if ranges.len() < 64 {
+            ranges.push((lo, hi));
+        }
         cursor = lo;
     }
     if buf[0] == 0x03 {
-        i += skip_varints(&buf[i..], 3).unwrap_or(0);
+        i += skip_varints(&buf[i..], 3)?;
     }
-    Ok((Frame::Ack { ranges }, i.min(buf.len())))
+    Ok((Frame::Ack { ranges, delay }, i.min(buf.len())))
 }
 
 pub(crate) fn encode_frames(frames: &[Frame]) -> Vec<u8> {
@@ -295,14 +309,14 @@ pub(crate) fn encode_frames(frames: &[Frame]) -> Vec<u8> {
         match f {
             Frame::Padding => o.push(0),
             Frame::Ping => o.push(0x01),
-            Frame::Ack { ranges } => {
+            Frame::Ack { ranges, delay } => {
                 if ranges.is_empty() {
                     continue;
                 }
                 o.push(0x02);
                 let (lo, hi) = ranges[0];
                 util::varint_push(&mut o, hi);
-                util::varint_push(&mut o, 0); // delay
+                util::varint_push(&mut o, *delay);
                 util::varint_push(&mut o, ranges.len() as u64 - 1);
                 util::varint_push(&mut o, hi - lo);
                 let mut prev_lo = lo;
@@ -423,5 +437,26 @@ mod tests {
         assert!(!Frame::HandshakeDone.allowed_in_long());
         assert!(!Frame::Datagram(vec![]).allowed_in_long());
         assert!(!Frame::MaxData(1).allowed_in_long());
+    }
+
+    #[test]
+    fn ack_delay_round_trips_and_bad_ranges_are_rejected() {
+        let f = Frame::Ack {
+            ranges: vec![(10, 12), (3, 5), (0, 0)],
+            delay: 777,
+        };
+        let enc = encode_frames(&[f]);
+        let got = parse_frames(&enc).unwrap();
+        match &got[0] {
+            Frame::Ack { ranges, delay } => {
+                assert_eq!(*delay, 777);
+                assert_eq!(ranges, &vec![(10, 12), (3, 5), (0, 0)]);
+            }
+            _ => panic!(),
+        }
+        // largest 2, first range 5: runs below zero.
+        assert!(parse_frames(&[0x02, 2, 0, 0, 5]).is_err());
+        // largest 5, first 0, gap 10: below zero.
+        assert!(parse_frames(&[0x02, 5, 0, 1, 0, 10, 0]).is_err());
     }
 }

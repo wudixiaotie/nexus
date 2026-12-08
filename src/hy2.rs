@@ -140,6 +140,50 @@ pub fn encode_udp(msg: &UdpMessage) -> Vec<u8> {
     o
 }
 
+/// Largest encoded UDP message that fits one QUIC DATAGRAM frame in our
+/// 1100-byte packet budget.
+pub const MAX_UDP_MESSAGE: usize = 1080;
+
+/// Encode `data` for the client, split into fragments when it does not fit
+/// one datagram (hysteria FragUDPMessage). `packet_id` is used only when
+/// fragmenting; it must be nonzero. Returns nothing if it would need more
+/// than 255 fragments or the address alone does not fit.
+pub fn fragment_udp(session: u32, packet_id: u16, addr: &str, data: &[u8]) -> Vec<Vec<u8>> {
+    let header = 4 + 2 + 1 + 1 + util::varint_len(addr.len() as u64) + addr.len();
+    if header + data.len() <= MAX_UDP_MESSAGE {
+        let msg = UdpMessage {
+            session,
+            packet_id: 0,
+            frag_id: 0,
+            frag_count: 1,
+            addr: addr.to_string(),
+            data: data.to_vec(),
+        };
+        return vec![encode_udp(&msg)];
+    }
+    if header >= MAX_UDP_MESSAGE {
+        return Vec::new();
+    }
+    let room = MAX_UDP_MESSAGE - header;
+    let count = data.len().div_ceil(room);
+    if count > 255 {
+        return Vec::new();
+    }
+    data.chunks(room)
+        .enumerate()
+        .map(|(i, chunk)| {
+            encode_udp(&UdpMessage {
+                session,
+                packet_id: packet_id.max(1),
+                frag_id: i as u8,
+                frag_count: count as u8,
+                addr: addr.to_string(),
+                data: chunk.to_vec(),
+            })
+        })
+        .collect()
+}
+
 struct Partial {
     count: u8,
     parts: Vec<Option<Vec<u8>>>,
@@ -313,5 +357,25 @@ mod tests {
             let _ = parse_tcp_request(&buf);
             let _ = parse_udp(&buf);
         }
+    }
+
+    #[test]
+    fn large_udp_replies_are_fragmented_and_reassemble() {
+        let data: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+        let parts = fragment_udp(7, 42, "1.2.3.4:53", &data);
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.len() <= MAX_UDP_MESSAGE));
+        let mut r = Reassembly::new();
+        let mut out = None;
+        for p in parts {
+            out = r.push(parse_udp(&p).unwrap(), Instant::now()).unwrap();
+        }
+        let (addr, got) = out.expect("reassembled");
+        assert_eq!(addr, "1.2.3.4:53");
+        assert_eq!(got, data);
+        // Small replies stay single, unfragmented.
+        let one = fragment_udp(7, 42, "1.2.3.4:53", b"hi");
+        assert_eq!(one.len(), 1);
+        assert_eq!(parse_udp(&one[0]).unwrap().frag_count, 1);
     }
 }

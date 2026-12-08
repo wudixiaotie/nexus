@@ -1,8 +1,10 @@
-//! Sent-packet tracking and ACK range generation.
+//! Sent-packet tracking, ACK generation and RFC 9002 loss recovery helpers.
 //!
-//! Loss is declared when the oldest eliciting packet is still unacknowledged
-//! after 100 ms. The connection requeues that packet's CRYPTO and STREAM
-//! frames. This is a simplified RFC 9002 timer, not a full PTO implementation.
+//! Received packet numbers are kept as merged ranges (at most
+//! `MAX_ACK_RANGES`, oldest dropped first), like quic-go's
+//! receivedPacketHistory. ACKs go out after every second ack-eliciting
+//! packet, at once for reordering and for Initial/Handshake, otherwise
+//! after `MAX_ACK_DELAY`. Packets carrying only ACKs are never acknowledged.
 
 use super::frame::Frame;
 use crate::crypto::TrafficKeys;
@@ -18,11 +20,30 @@ pub(crate) struct Sent {
     pub(crate) frames: Vec<Frame>,
 }
 
+/// Received ranges kept for ACK frames.
+pub(crate) const MAX_ACK_RANGES: usize = 32;
+/// Our max_ack_delay (the transport parameter default, 25 ms).
+pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
+/// ack_delay_exponent we use when encoding (the default, 3).
+pub(crate) const ACK_DELAY_EXPONENT: u32 = 3;
+
 pub(crate) struct Space {
     pub(crate) keys: Option<TrafficKeys>,
     pub(crate) next_pn: u64,
     pub(crate) largest_recv: u64,
-    pub(crate) recvd: Vec<u64>,
+    largest_recv_at: Option<Instant>,
+    /// Received packet numbers as (low, high), ascending, merged.
+    pub(crate) recvd: Vec<(u64, u64)>,
+    /// Ack-eliciting packets received since the last ACK we sent.
+    unacked_eliciting: u32,
+    /// Send an ACK by this time even if nothing else is sent.
+    pub(crate) ack_deadline: Option<Instant>,
+    /// Earliest time a packet in `sent` crosses the time threshold.
+    pub(crate) loss_time: Option<Instant>,
+    /// Send time of the newest ack-eliciting packet (PTO base).
+    pub(crate) last_eliciting_at: Option<Instant>,
+    /// Send a PING in this space on the next emit (PTO probe).
+    pub(crate) probe_ping: bool,
     pub(crate) sent: VecDeque<Sent>,
     pub(crate) crypto_out: Vec<u8>,
     pub(crate) crypto_off_sent: usize,
@@ -42,7 +63,13 @@ impl Space {
             keys: None,
             next_pn: 0,
             largest_recv: 0,
+            largest_recv_at: None,
             recvd: Vec::new(),
+            unacked_eliciting: 0,
+            ack_deadline: None,
+            loss_time: None,
+            last_eliciting_at: None,
+            probe_ping: false,
             sent: VecDeque::new(),
             crypto_out: Vec::new(),
             crypto_off_sent: 0,
@@ -54,48 +81,79 @@ impl Space {
         }
     }
 
-    pub(crate) fn note_recv(&mut self, pn: u64) {
-        if pn > self.largest_recv || self.recvd.is_empty() {
-            self.largest_recv = pn;
+    /// Record a received packet. False for a duplicate (or one too old to
+    /// tell), which the caller drops without processing.
+    pub(crate) fn note_recv(&mut self, pn: u64, eliciting: bool, immediate: bool, now: Instant) -> bool {
+        if self.recvd.iter().any(|&(lo, hi)| pn >= lo && pn <= hi) {
+            return false;
         }
-        self.ack_pending = true;
-        if !self.recvd.contains(&pn) {
-            self.recvd.push(pn);
-            if self.recvd.len() > 64 {
-                self.recvd.sort_unstable();
-                self.recvd.drain(..self.recvd.len() - 64);
-            }
+        if self.recvd.len() >= MAX_ACK_RANGES && pn < self.recvd[0].0 {
+            return false;
+        }
+        let have = !self.recvd.is_empty();
+        // A gap opened above the largest, or a packet filling an old hole:
+        // either way the peer should hear about it now (quic-go).
+        let reordered = have && (pn < self.largest_recv || pn > self.largest_recv + 1);
+        if !have || pn > self.largest_recv {
+            self.largest_recv = pn;
+            self.largest_recv_at = Some(now);
+        }
+        // Insert and merge.
+        let pos = self.recvd.partition_point(|&(lo, _)| lo <= pn);
+        self.recvd.insert(pos, (pn, pn));
+        let mut k = pos;
+        if k > 0 && self.recvd[k - 1].1 + 1 >= pn {
+            self.recvd[k - 1].1 = self.recvd[k - 1].1.max(pn);
+            self.recvd.remove(k);
+            k -= 1;
+        }
+        if k + 1 < self.recvd.len() && self.recvd[k].1 + 1 >= self.recvd[k + 1].0 {
+            self.recvd[k].1 = self.recvd[k].1.max(self.recvd[k + 1].1);
+            self.recvd.remove(k + 1);
+        }
+        if self.recvd.len() > MAX_ACK_RANGES {
+            self.recvd.remove(0);
+        }
+        if !eliciting {
+            return true;
+        }
+        self.unacked_eliciting += 1;
+        if immediate || reordered || self.unacked_eliciting >= 2 {
+            self.ack_pending = true;
+        } else if self.ack_deadline.is_none() {
+            self.ack_deadline = Some(now + MAX_ACK_DELAY);
+        }
+        true
+    }
+
+    /// Promote an expired delayed ACK to "send now".
+    pub(crate) fn ack_timer(&mut self, now: Instant) {
+        if self.ack_deadline.map(|d| now >= d).unwrap_or(false) {
+            self.ack_pending = true;
         }
     }
 
-    pub(crate) fn ack_frame(&self) -> Option<Frame> {
+    /// An ACK frame went out: reset the delayed-ACK state.
+    pub(crate) fn ack_sent(&mut self) {
+        self.ack_pending = false;
+        self.ack_deadline = None;
+        self.unacked_eliciting = 0;
+    }
+
+    pub(crate) fn ack_frame(&self, now: Instant) -> Option<Frame> {
         if self.recvd.is_empty() {
             return None;
         }
-        let mut pns = self.recvd.clone();
-        pns.sort_unstable();
-        pns.dedup();
-        // One contiguous range ending at the largest, plus up to 4 holes.
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        let mut hi = *pns.last().unwrap();
-        let mut lo = hi;
-        for &pn in pns.iter().rev().skip(1) {
-            if pn + 1 == lo {
-                lo = pn;
-            } else {
-                ranges.push((lo, hi));
-                if ranges.len() == 4 {
-                    break;
-                }
-                hi = pn;
-                lo = pn;
-            }
-        }
-        if ranges.last().copied() != Some((lo, hi)) {
-            ranges.push((lo, hi));
-        }
-        ranges.sort_by(|a, b| b.1.cmp(&a.1));
-        Some(Frame::Ack { ranges })
+        let ranges: Vec<(u64, u64)> = self.recvd.iter().rev().copied().collect();
+        let delay = self
+            .largest_recv_at
+            .map(|t| (now.saturating_duration_since(t).as_micros() as u64) >> ACK_DELAY_EXPONENT)
+            .unwrap_or(0);
+        Some(Frame::Ack { ranges, delay })
+    }
+
+    pub(crate) fn has_eliciting_in_flight(&self) -> bool {
+        self.sent.iter().any(|s| s.eliciting)
     }
 }
 
@@ -123,8 +181,11 @@ impl RttEstimate {
         }
     }
 
-    /// RFC 9002 §5. On the first sample, smoothed_rtt = latest and rttvar = latest/2.
-    pub(crate) fn update(&mut self, latest: Duration) {
+    /// RFC 9002 §5. On the first sample, smoothed_rtt = latest and
+    /// rttvar = latest/2. Later samples subtract the peer's ACK delay (capped
+    /// at its max_ack_delay once the handshake is confirmed) unless that
+    /// would go below min_rtt.
+    pub(crate) fn update(&mut self, latest: Duration, ack_delay: Duration, max_ack_delay: Option<Duration>) {
         self.latest = latest;
         if !self.has_sample {
             self.smoothed = latest;
@@ -136,9 +197,18 @@ impl RttEstimate {
         if latest < self.min {
             self.min = latest;
         }
-        let err = abs_duration(self.smoothed, latest);
+        let delay = match max_ack_delay {
+            Some(m) => ack_delay.min(m),
+            None => ack_delay,
+        };
+        let adjusted = if latest >= self.min + delay {
+            latest - delay
+        } else {
+            latest
+        };
+        let err = abs_duration(self.smoothed, adjusted);
         self.var = mul_duration(self.var, 3, 4) + mul_duration(err, 1, 4);
-        self.smoothed = mul_duration(self.smoothed, 7, 8) + mul_duration(latest, 1, 8);
+        self.smoothed = mul_duration(self.smoothed, 7, 8) + mul_duration(adjusted, 1, 8);
     }
 }
 
@@ -157,26 +227,32 @@ pub(crate) fn loss_delay(rtt: &RttEstimate) -> Duration {
     mul_duration(base, 9, 8).max(Duration::from_millis(1))
 }
 
-/// PTO = smoothed_rtt + max(4*rttvar, 1ms) + max_ack_delay, times 2^pto_count.
-/// `max_ack_delay` is included for application data and omitted for the
-/// persistent-congestion baseline.
+/// Longest PTO after backoff (quic-go maxPTODuration).
+pub(crate) const MAX_PTO: Duration = Duration::from_secs(60);
+
+/// PTO = smoothed_rtt + max(4*rttvar, 1ms) + max_ack_delay, times
+/// 2^pto_count, at most `MAX_PTO`. `max_ack_delay` is included for
+/// application data only.
 pub(crate) fn pto_duration(rtt: &RttEstimate, pto_count: u32, max_ack_delay: Duration) -> Duration {
     let gran = Duration::from_millis(1);
     let var4 = mul_duration(rtt.var, 4, 1);
     let base = rtt.smoothed + var4.max(gran) + max_ack_delay;
-    let shift = pto_count.min(4);
-    base.saturating_mul(1u32 << shift)
+    let shift = pto_count.min(20);
+    base.saturating_mul(1u32 << shift).min(MAX_PTO)
 }
 
-/// `kPacketThreshold` is 3. A packet is lost when a later packet is acked and
-/// either three packets have been acked past it, or `loss_delay` has elapsed.
+/// `kPacketThreshold` is 3. A packet below the largest acked is lost when
+/// three later packets were acked past it, or when `delay` has elapsed since
+/// it was sent. Returns the lost packets and, for those not yet lost, the
+/// earliest time one will be (RFC 9002 6.1.2 loss timer).
 pub(crate) fn detect_lost(
     sent: &mut VecDeque<Sent>,
     largest_acked: u64,
     now: Instant,
     delay: Duration,
-) -> Vec<Sent> {
+) -> (Vec<Sent>, Option<Instant>) {
     let mut lost = Vec::new();
+    let mut loss_time: Option<Instant> = None;
     sent.retain(|s| {
         if s.pn >= largest_acked {
             return true;
@@ -187,29 +263,12 @@ pub(crate) fn detect_lost(
             lost.push(s.clone());
             false
         } else {
+            let t = s.at + delay;
+            loss_time = Some(loss_time.map_or(t, |l| l.min(t)));
             true
         }
     });
-    lost
-}
-
-/// RFC 9002 §7.8. Persistent when the lost send times span at least
-/// `pto * (2^3 - 1)` = 7 PTO, using the baseline PTO (no ack delay, no backoff).
-pub(crate) fn is_persistent_congestion(lost: &[Sent], pto_baseline: Duration) -> bool {
-    if lost.len() < 2 || pto_baseline.is_zero() {
-        return false;
-    }
-    let mut first = lost[0].at;
-    let mut last = lost[0].at;
-    for s in lost {
-        if s.at < first {
-            first = s.at;
-        }
-        if s.at > last {
-            last = s.at;
-        }
-    }
-    last.saturating_duration_since(first) >= pto_baseline.saturating_mul(7)
+    (lost, loss_time)
 }
 
 #[cfg(test)]
@@ -230,17 +289,19 @@ mod tests {
     fn packet_threshold_declares_three_in_a_row_lost() {
         let t = Instant::now();
         let mut q = VecDeque::from([sent(0, t), sent(1, t), sent(2, t), sent(3, t)]);
-        let lost = detect_lost(&mut q, 3, t, Duration::from_secs(10));
+        let (lost, timer) = detect_lost(&mut q, 3, t, Duration::from_secs(10));
         let pns: Vec<_> = lost.iter().map(|s| s.pn).collect();
         assert_eq!(pns, vec![0]);
         assert!(q.iter().all(|s| s.pn != 0));
+        // 1 and 2 are below the largest but not yet lost: the loss timer runs.
+        assert_eq!(timer, Some(t + Duration::from_secs(10)));
     }
 
     #[test]
     fn time_threshold_declares_an_older_packet_lost() {
         let t = Instant::now();
         let mut q = VecDeque::from([sent(1, t), sent(2, t + Duration::from_millis(10))]);
-        let lost = detect_lost(
+        let (lost, _) = detect_lost(
             &mut q,
             2,
             t + Duration::from_millis(40),
@@ -260,20 +321,78 @@ mod tests {
     }
 
     #[test]
-    fn persistent_congestion_needs_seven_pto() {
-        let t = Instant::now();
-        let pto = Duration::from_millis(100);
-        let close = [sent(1, t), sent(2, t + Duration::from_millis(50))];
-        assert!(!is_persistent_congestion(&close, pto));
-        let wide = [sent(1, t), sent(2, t + pto * 7)];
-        assert!(is_persistent_congestion(&wide, pto));
+    fn first_rtt_sample_sets_smoothed_and_half_variance() {
+        let mut r = RttEstimate::new();
+        r.update(Duration::from_millis(80), Duration::ZERO, None);
+        assert_eq!(r.smoothed, Duration::from_millis(80));
+        assert_eq!(r.var, Duration::from_millis(40));
     }
 
     #[test]
-    fn first_rtt_sample_sets_smoothed_and_half_variance() {
+    fn ack_delay_is_subtracted_but_not_below_min_rtt() {
         let mut r = RttEstimate::new();
-        r.update(Duration::from_millis(80));
-        assert_eq!(r.smoothed, Duration::from_millis(80));
-        assert_eq!(r.var, Duration::from_millis(40));
+        r.update(Duration::from_millis(50), Duration::ZERO, None);
+        // 90 ms sample with 40 ms of peer delay is a 50 ms path.
+        r.update(Duration::from_millis(90), Duration::from_millis(40), Some(Duration::from_millis(25)));
+        // Capped at max_ack_delay: adjusted 65 ms.
+        let want = Duration::from_millis(50) * 7 / 8 + Duration::from_millis(65) / 8;
+        assert_eq!(r.smoothed, want);
+        // A delay that would go below min_rtt is ignored.
+        let mut r = RttEstimate::new();
+        r.update(Duration::from_millis(50), Duration::ZERO, None);
+        r.update(Duration::from_millis(60), Duration::from_millis(30), None);
+        assert_eq!(r.smoothed, Duration::from_millis(50) * 7 / 8 + Duration::from_millis(60) / 8);
+    }
+
+    #[test]
+    fn pto_backoff_is_capped_at_sixty_seconds() {
+        let rtt = RttEstimate::new();
+        assert_eq!(pto_duration(&rtt, 30, Duration::ZERO), MAX_PTO);
+        assert!(pto_duration(&rtt, 5, Duration::ZERO) > Duration::from_secs(10));
+    }
+
+    #[test]
+    fn received_ranges_merge_and_cap() {
+        let t = Instant::now();
+        let mut s = Space::new();
+        for pn in [0, 1, 2, 5, 4, 7] {
+            assert!(s.note_recv(pn, true, false, t));
+        }
+        assert_eq!(s.recvd, vec![(0, 2), (4, 5), (7, 7)]);
+        assert!(!s.note_recv(4, true, false, t), "duplicate");
+        for k in 0..40u64 {
+            s.note_recv(100 + 2 * k, false, false, t);
+        }
+        assert_eq!(s.recvd.len(), MAX_ACK_RANGES);
+        match s.ack_frame(t + Duration::from_millis(8)).unwrap() {
+            Frame::Ack { ranges, delay } => {
+                assert_eq!(ranges[0], (178, 178));
+                assert_eq!(ranges.len(), MAX_ACK_RANGES);
+                assert_eq!(delay, 8000 >> ACK_DELAY_EXPONENT);
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn acks_every_second_eliciting_packet_and_never_ack_only() {
+        let t = Instant::now();
+        let mut s = Space::new();
+        s.note_recv(0, false, false, t);
+        assert!(!s.ack_pending && s.ack_deadline.is_none(), "ACK-only packets are not acked");
+        s.note_recv(1, true, false, t);
+        assert!(!s.ack_pending);
+        assert_eq!(s.ack_deadline, Some(t + MAX_ACK_DELAY));
+        s.note_recv(2, true, false, t);
+        assert!(s.ack_pending);
+        s.ack_sent();
+        // Reordering: immediate.
+        s.note_recv(5, true, false, t);
+        assert!(s.ack_pending);
+        s.ack_sent();
+        s.note_recv(6, true, false, t);
+        assert!(!s.ack_pending);
+        s.ack_timer(t + MAX_ACK_DELAY);
+        assert!(s.ack_pending);
     }
 }

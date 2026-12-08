@@ -41,7 +41,7 @@ pub async fn endpoint(
             "udp buffer below 7 MiB (recv {recv} send {send}); SO_RCVBUFFORCE needs CAP_NET_ADMIN"
         );
     }
-    let mut routes: HashMap<Cid, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut routes: HashMap<Cid, mpsc::Sender<(SocketAddr, Vec<u8>)>> = HashMap::new();
     let mut dropped: u64 = 0;
     let (out_tx, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(2048);
     let send_sock = Arc::clone(&sock);
@@ -101,7 +101,7 @@ pub async fn endpoint(
             None => continue,
         };
         if let Some(tx) = routes.get(&dcid) {
-            if tx.try_send(pkt).is_err() {
+            if tx.try_send((peer, pkt)).is_err() {
                 dropped = dropped.saturating_add(1);
                 if dropped == 1 || dropped % 1000 == 0 {
                     ::log::warn!("udp demux dropped {dropped} datagrams; conn queue full");
@@ -141,7 +141,7 @@ pub async fn endpoint(
             continue;
         };
         let scid = Cid::new(&util::random::<8>()).unwrap();
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
+        let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
         let (ingress_tx, ingress_rx) = mpsc::channel(128);
         let (egress_tx, egress_rx) = mpsc::channel(64);
         let session = QuicSession {
@@ -156,7 +156,7 @@ pub async fn endpoint(
         }
         routes.insert(dcid.clone(), tx.clone());
         routes.insert(scid.clone(), tx.clone());
-        let _ = tx.try_send(pkt);
+        let _ = tx.try_send((peer, pkt));
         let mut conn = Conn::new(peer, scid.clone(), Vec::new(), ingress_tx, Arc::clone(&quic_pool), Arc::clone(&bw));
         conn.half_open = Some(slot);
         if let Some(r) = retried {
@@ -196,13 +196,16 @@ fn take_egress(conn: &mut Conn, msg: Egress) {
 
 pub(crate) async fn run_conn(
     mut conn: Conn,
-    mut pkts: mpsc::Receiver<Vec<u8>>,
+    mut pkts: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     mut egress: mpsc::Receiver<Egress>,
     certs: Arc<RwLock<Option<CertSnap>>>,
     out: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> Result<()> {
-    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    // Loss, PTO and delayed-ACK deadlines come from the connection
+    // (`next_timeout`). The interval is only a fallback and the idle check.
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut timer = std::pin::pin!(tokio::time::sleep(Duration::from_secs(3600)));
     // quic-go's pacingDeadline. Pending means "no pacer timer armed".
     let mut pace_sleep = std::pin::pin!(tokio::time::sleep(Duration::from_secs(3600)));
     // Packets already counted in flight, waiting for the UDP writer. The
@@ -214,9 +217,9 @@ pub(crate) async fn run_conn(
     let mut wake_log = tokio::time::Instant::now();
     loop {
         tokio::select! {
-            Some(pkt) = pkts.recv() => {
+            Some((from, pkt)) = pkts.recv() => {
                 wakes[0] += 1;
-                conn.input(&pkt, &certs).await?;
+                conn.input_from(&pkt, from, &certs).await?;
             }
             // Always drain app writes. Gating this on sendq.len() left a
             // TCPResponse unread while the client sat silent waiting for it:
@@ -234,6 +237,9 @@ pub(crate) async fn run_conn(
             }
             _ = &mut pace_sleep => {
                 wakes[3] += 1;
+            }
+            _ = &mut timer => {
+                wakes[2] += 1;
             }
             else => break,
         }
@@ -294,6 +300,11 @@ pub(crate) async fn run_conn(
                 .as_mut()
                 .reset(tokio::time::Instant::now() + Duration::from_secs(3600));
         }
+        let next = conn
+            .next_timeout()
+            .map(tokio::time::Instant::from_std)
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
+        timer.as_mut().reset(next);
         if conn.closed {
             break;
         }
