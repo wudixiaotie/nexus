@@ -3,5 +3,7 @@
 .DS_Store
 fuzz/target
 fuzz/Cargo.lock
+fuzz/artifacts
+fuzz/corpus
 *.conf
 /tmp

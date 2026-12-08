@@ -91,6 +91,19 @@ pub async fn serve(opts: Opts) -> Result<()> {
     tokio::spawn(async move {
         acme_loop(renew, udp_addr).await;
     });
+    if std::env::var_os("NEXUS_POOL_LOG").is_some() {
+        let watch = Arc::clone(&shared);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                ::log::info!(
+                    "pool vless {} quic {}",
+                    watch.vless_pool.used(),
+                    watch.quic_pool.used()
+                );
+            }
+        });
+    }
     loop {
         let (sock, peer) = tcp.accept().await?;
         let shared = Arc::clone(&shared);
@@ -158,7 +171,7 @@ async fn spawn_udp(shared: Arc<Shared>, addr: SocketAddr) {
             ::log::info!("udp {addr}");
             let certs = certs_view(Arc::clone(&shared)).await;
             let quic_pool = Arc::clone(&shared.quic_pool);
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<QuicSession>(8);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<QuicSession>(64);
             tokio::spawn(async move {
                 if let Err(e) = quic::endpoint(Arc::new(sock), certs, quic_pool, tx).await {
                     ::log::error!("udp endpoint: {e}");

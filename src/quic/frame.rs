@@ -173,7 +173,10 @@ pub(crate) fn parse_frames(mut buf: &[u8]) -> Result<Vec<Frame>> {
                 }
                 8
             }
-            _ => return Err(err!("unsupported frame {b}")),
+            // Keep the ACK (and anything else) already parsed. Dropping the
+            // whole packet because of a trailing frame we do not implement
+            // left the sender's packets in flight forever.
+            _ => break,
         };
         buf = &buf[1 + used..];
     }

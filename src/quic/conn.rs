@@ -14,13 +14,15 @@ use crate::tls::handshake::{self, ServerFlight, ServerIdentity};
 use crate::util::varint_parse;
 use crate::Result;
 
-use super::cc::{Brutal, NewReno};
+use super::cc::{Bbr, Brutal};
 use super::crypto_keys::{initial_keys, server_params};
 use super::frame::{encode_frames, parse_frames, Frame};
 use super::packet::{
     open_datagram, peek_dcid, protect_long, protect_short, short_key_phase, Cid, Level, Opened,
 };
-use super::recovery::{Sent, Space};
+use super::recovery::{
+    detect_lost, is_persistent_congestion, loss_delay, pto_duration, RttEstimate, Sent, Space,
+};
 use super::{BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_STREAM_DATA, MAX_UNI_CLIENT};
 
 pub(crate) struct StreamState {
@@ -30,6 +32,8 @@ pub(crate) struct StreamState {
     pub(crate) send_max: u64,
     pub(crate) fin_recv: bool,
     pub(crate) fin_sent: bool,
+    /// Highest stream offset handed to the peer, for connection flow control.
+    pub(crate) sent_hi: u64,
     pub(crate) uni_checked: bool,
     pub(crate) uni_ignore: bool,
     pub(crate) uni_prefix: Vec<u8>,
@@ -43,6 +47,7 @@ pub(crate) fn fresh_stream(send_max: u64) -> StreamState {
         send_max,
         fin_recv: false,
         fin_sent: false,
+        sent_hi: 0,
         uni_checked: false,
         uni_ignore: false,
         uni_prefix: Vec::new(),
@@ -61,14 +66,23 @@ pub struct Conn {
     pub(crate) hs: Hs,
     pub(crate) peer_max_data: u64,
     pub(crate) peer_bidi_local: u64,
+    /// `initial_max_stream_data_bidi_remote`: how much we may send on a
+    /// client-opened bidirectional stream (the Hysteria TCP stream).
+    pub(crate) peer_bidi_remote: u64,
     pub(crate) peer_uni: u64,
+    pub(crate) peer_data_sent: u64,
     pub(crate) streams: HashMap<u64, StreamState>,
     pub(crate) data_recvd: u64,
     pub(crate) data_sent: u64,
     pub(crate) closed: bool,
     pub(crate) handshake_done_sent: bool,
     pub(crate) brutal: Option<Brutal>,
-    pub(crate) cc: NewReno,
+    pub(crate) cc: Bbr,
+    pub(crate) rtt: RttEstimate,
+    pub(crate) pto_count: u32,
+    /// The next application packet is a PTO probe and may exceed the window.
+    pub(crate) pto_probe: bool,
+    pub(crate) stat_at: Instant,
     pub(crate) in_flight: usize,
     pub(crate) last_rx: Instant,
     pub(crate) app_ingress: mpsc::Sender<Ingress>,
@@ -127,17 +141,20 @@ impl Conn {
             hs: Hs::Start,
             peer_max_data: 0,
             peer_bidi_local: 0,
+            peer_bidi_remote: 0,
             peer_uni: 0,
+            peer_data_sent: 0,
             streams: HashMap::new(),
             data_recvd: 0,
             data_sent: 0,
             closed: false,
             handshake_done_sent: false,
             brutal: None,
-            cc: NewReno {
-                cwnd: 10 * 1200,
-                ssthresh: usize::MAX,
-            },
+            cc: Bbr::new(Instant::now()),
+            rtt: RttEstimate::new(),
+            pto_count: 0,
+            pto_probe: false,
+            stat_at: Instant::now(),
             in_flight: 0,
             last_rx: Instant::now(),
             app_ingress: ingress,
@@ -155,10 +172,17 @@ impl Conn {
     }
 
     pub(crate) fn enqueue_stream(&mut self, id: u64, data: Vec<u8>, fin: bool) {
-        let send_max = if id % 4 == 0 {
-            self.peer_bidi_local.max(MAX_STREAM_DATA)
+        let advertised = match id % 4 {
+            0 => self.peer_bidi_remote,
+            1 => self.peer_bidi_local,
+            _ => self.peer_uni,
+        };
+        // A missing parameter still has to carry the small Hysteria reply.
+        // MAX_STREAM_DATA raises the limit afterwards.
+        let send_max = if advertised == 0 {
+            64 * 1024
         } else {
-            self.peer_uni.max(MAX_STREAM_DATA)
+            advertised
         };
         let st = self
             .streams
@@ -208,6 +232,18 @@ impl Conn {
 
     pub(crate) fn can_send(&mut self, now: Instant, nbytes: usize) -> bool {
         if let Some(b) = &mut self.brutal {
+            // Cap in-flight so a high declared rate cannot dump a megabyte
+            // into a socket buffer before the first ACK, which drops the
+            // second packet and leaves the stream gapped.
+            let cap = if self.rtt.has_sample {
+                let bdp = (b.rate * self.rtt.smoothed.as_secs_f64() * 2.0) as usize;
+                bdp.clamp(64 * super::cc::MSS, 2 * 1024 * 1024)
+            } else {
+                64 * super::cc::MSS
+            };
+            if self.in_flight.saturating_add(nbytes) > cap && !self.pto_probe {
+                return false;
+            }
             let dt = now.saturating_duration_since(b.last).as_secs_f64();
             b.last = now;
             b.tokens = (b.tokens + dt * b.rate).min(b.rate / 10.0 + 1200.0);
@@ -437,6 +473,13 @@ impl Conn {
         };
         self.install_flight(&flight);
         self.parse_peer_params(hello.quic_params.as_deref());
+        ::log::debug!(
+            "peer windows data {} bidi_remote {} bidi_local {} uni {}",
+            self.peer_max_data,
+            self.peer_bidi_remote,
+            self.peer_bidi_local,
+            self.peer_uni
+        );
         self.hs = Hs::WaitFin {
             hash: flight.transcript_hash,
             client_secret: flight.client_hs.secret,
@@ -481,6 +524,7 @@ impl Conn {
             match id {
                 0x04 => self.peer_max_data = vint.unwrap_or(0),
                 0x05 => self.peer_bidi_local = vint.unwrap_or(0),
+                0x06 => self.peer_bidi_remote = vint.unwrap_or(0),
                 0x07 => self.peer_uni = vint.unwrap_or(0),
                 _ => {}
             }
@@ -583,7 +627,7 @@ impl Conn {
                 return;
             }
         }
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(64);
         let fresh = !self.announced.contains(&id);
         if fresh {
             self.announced.insert(id);
@@ -595,13 +639,24 @@ impl Conn {
             // The receiver must be handed to the app before data. We send the
             // handle and keep `tx` to push this chunk. Store tx.
             self.stream_tx.insert(id, tx.clone());
-            let _ = self.app_ingress.try_send(kind);
+            if self.app_ingress.send(kind).await.is_err() {
+                self.closed = true;
+                return;
+            }
         }
         if let Some(tx) = self.stream_tx.get(&id) {
-            let _ = tx.try_send(BytesIn {
-                data: deliver.clone(),
-                fin: fin_now,
-            });
+            // Await so a full stream channel backpressures instead of
+            // dropping bytes the peer will not retransmit as new data.
+            if tx
+                .send(BytesIn {
+                    data: deliver.clone(),
+                    fin: fin_now,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
         self.note_delivered(deliver.len() as u64);
     }
@@ -622,25 +677,123 @@ impl Conn {
     }
 
     pub(crate) fn on_ack(&mut self, level: Level, ranges: &[(u64, u64)]) {
+        let now = Instant::now();
         let mut acked_bytes = 0usize;
-        let mut n_acked = 0usize;
+        let mut newest: Option<Sent> = None;
+        let mut largest = 0u64;
         self.spaces[level as usize].sent.retain(|s| {
             let acked = ranges.iter().any(|(lo, hi)| s.pn >= *lo && s.pn <= *hi);
             if acked {
                 acked_bytes += s.size;
-                n_acked += 1;
+                if newest.as_ref().map(|n| s.pn > n.pn).unwrap_or(true) {
+                    newest = Some(s.clone());
+                }
+                if s.pn > largest {
+                    largest = s.pn;
+                }
             }
             !acked
         });
         self.in_flight = self.in_flight.saturating_sub(acked_bytes);
-        if self.brutal.is_none() {
-            for _ in 0..n_acked {
-                if self.cc.cwnd < self.cc.ssthresh {
-                    self.cc.cwnd += 1200;
-                } else {
-                    self.cc.cwnd += 1200 * 1200 / self.cc.cwnd.max(1200);
-                }
+        let space = &mut self.spaces[level as usize];
+        if acked_bytes > 0 && (largest > space.largest_acked || !space.has_ack) {
+            space.largest_acked = largest;
+            space.has_ack = true;
+        }
+        if let Some(s) = newest {
+            let latest = now.saturating_duration_since(s.at);
+            // A multi-second sample is a stalled ack, not a path RTT. Keeping
+            // it would push the PTO out so far that lost data is never resent.
+            if !latest.is_zero() && latest < Duration::from_secs(2) {
+                self.rtt.update(latest);
             }
+        }
+        self.pto_count = 0;
+        if acked_bytes > 0 && self.brutal.is_none() {
+            self.cc.on_ack(acked_bytes, now, self.rtt.latest);
+        }
+        self.declare_lost(level, now);
+    }
+
+    fn declare_lost(&mut self, level: Level, now: Instant) {
+        let delay = loss_delay(&self.rtt);
+        let baseline = pto_duration(&self.rtt, 0, Duration::ZERO);
+        let lost = {
+            let space = &mut self.spaces[level as usize];
+            if !space.has_ack {
+                return;
+            }
+            detect_lost(&mut space.sent, space.largest_acked, now, delay)
+        };
+        let persistent = is_persistent_congestion(&lost, baseline);
+        for pkt in lost {
+            self.in_flight = self.in_flight.saturating_sub(pkt.size);
+            self.requeue(level, pkt.frames);
+        }
+        if persistent && self.brutal.is_none() {
+            self.cc.on_persistent_congestion();
+        }
+    }
+
+    fn requeue(&mut self, level: Level, frames: Vec<Frame>) {
+        for f in frames.into_iter().rev() {
+            match f {
+                Frame::Ack { .. } | Frame::Padding => {}
+                Frame::HandshakeDone => self.handshake_done_sent = false,
+                // CRYPTO lives in the per-level buffer. Replaying it on the
+                // application send queue delivers EncryptedExtensions again
+                // after the handshake, which the client rejects.
+                Frame::Crypto { offset, .. } => {
+                    let space = &mut self.spaces[level as usize];
+                    if (offset as usize) < space.crypto_off_sent {
+                        space.crypto_off_sent = offset as usize;
+                    }
+                }
+                other => self.sendq.push_front(other),
+            }
+        }
+    }
+
+    /// Tail-loss probe. RFC 9002 §6.2. Every ack-eliciting packet older than
+    /// the backed-off PTO is sent again, not only the single oldest one, so a
+    /// lost prefix cannot pin the rest of the queue.
+    fn maybe_pto(&mut self, now: Instant) {
+        let max_ack = if matches!(self.hs, Hs::Done) {
+            Duration::from_millis(25)
+        } else {
+            Duration::ZERO
+        };
+        let timeout =
+            pto_duration(&self.rtt, self.pto_count, max_ack).min(Duration::from_millis(500));
+        let mut fired = false;
+        for level in [Level::Initial, Level::Handshake, Level::App] {
+            let due: Vec<Sent> = {
+                let space = &mut self.spaces[level as usize];
+                let mut keep = VecDeque::new();
+                let mut due = Vec::new();
+                while let Some(pkt) = space.sent.pop_front() {
+                    if pkt.eliciting
+                        && now.saturating_duration_since(pkt.at) >= timeout
+                        && due.len() < 8
+                    {
+                        due.push(pkt);
+                    } else {
+                        keep.push_back(pkt);
+                    }
+                }
+                space.sent = keep;
+                due
+            };
+            for pkt in due {
+                self.in_flight = self.in_flight.saturating_sub(pkt.size);
+                self.requeue(level, pkt.frames);
+                fired = true;
+            }
+        }
+        if fired {
+            self.sendq.push_front(Frame::Ping);
+            self.pto_count = self.pto_count.saturating_add(1);
+            self.pto_probe = true;
         }
     }
 
@@ -649,25 +802,36 @@ impl Conn {
         if self.closed {
             return pkts;
         }
-        // Retransmit the oldest unacked eliciting packet after 50 ms.
         let now = Instant::now();
-        for level in [Level::Initial, Level::Handshake, Level::App] {
-            let space = &mut self.spaces[level as usize];
-            if let Some(old) = space.sent.front() {
-                if old.eliciting && now.duration_since(old.at) > Duration::from_millis(50) {
-                    let frames = old.frames.clone();
-                    let _ = frames;
-                    // fall through; the crypto_out cursor is not rewound. A
-                    // simple PING elicits an ACK so the peer can move on, and
-                    // lost CRYPTO is resent because crypto_off_sent only
-                    // advances when we build a packet that is later acked.
-                }
-            }
+        if std::env::var_os("NEXUS_POOL_LOG").is_some()
+            && now.saturating_duration_since(self.stat_at) >= Duration::from_secs(2)
+            && !self.sendq.is_empty()
+        {
+            self.stat_at = now;
+            ::log::info!(
+                "sendq {} in_flight {} cwnd {} peer_sent {} bidi_max {} pto {} ack {}",
+                self.sendq.len(),
+                self.in_flight,
+                self.cc.cwnd,
+                self.peer_data_sent,
+                self.streams.values().map(|s| s.send_max).max().unwrap_or(0),
+                self.pto_count,
+                self.spaces[2].has_ack
+            );
         }
+        self.maybe_pto(now);
         self.emit(Level::Initial, &mut pkts);
         self.emit(Level::Handshake, &mut pkts);
         if matches!(self.hs, Hs::Done) {
-            self.emit(Level::App, &mut pkts);
+            // One packet per tick caps throughput at a few hundred KB/s.
+            // Keep emitting while the pacer and the window allow it.
+            for _ in 0..64 {
+                let before = pkts.len();
+                self.emit(Level::App, &mut pkts);
+                if pkts.len() == before {
+                    break;
+                }
+            }
         }
         pkts
     }
@@ -694,29 +858,62 @@ impl Conn {
             });
             self.spaces[level as usize].crypto_off_sent = space_off + take;
         }
+        let mut handshake_done_in_pkt = false;
         if level == Level::App && matches!(self.hs, Hs::Done) && !self.handshake_done_sent {
             frames.push(Frame::HandshakeDone);
-            self.handshake_done_sent = true;
+            handshake_done_in_pkt = true;
         }
         if level == Level::App {
-            while frames.len() < 8 {
+            // Stay under the 1350-byte max_udp_payload we advertise. A single
+            // 8 KiB datagram is dropped by the peer and the stream gaps.
+            let mut deferred = Vec::new();
+            let mut looked = 0;
+            let mut budget = 1100usize;
+            while looked < 32 && budget > 32 {
                 let Some(f) = self.sendq.pop_front() else {
                     break;
                 };
+                looked += 1;
+                if !self.frame_within_window(&f) {
+                    deferred.push(f);
+                    continue;
+                }
+                let need = match &f {
+                    Frame::Stream { data, .. } => data.len() + 16,
+                    Frame::Datagram(d) => d.len() + 8,
+                    _ => 8,
+                };
+                if need > budget && !frames.is_empty() {
+                    deferred.push(f);
+                    break;
+                }
+                budget = budget.saturating_sub(need);
                 frames.push(f);
+            }
+            for f in deferred.into_iter().rev() {
+                self.sendq.push_front(f);
             }
         }
         if frames.is_empty() {
             return;
         }
         let payload = encode_frames(&frames);
-        if !self.validated && self.bytes_tx + payload.len() + 50 > self.bytes_rx.saturating_mul(3) {
+        let probe = level == Level::App && self.pto_probe;
+        let blocked = (!self.validated
+            && self.bytes_tx + payload.len() + 50 > self.bytes_rx.saturating_mul(3))
+            || (level == Level::App && !probe && !self.can_send(now, payload.len() + 40));
+        if blocked {
             self.spaces[level as usize].crypto_off_sent = space_off;
+            // CRYPTO is still in crypto_out because the cursor was rewound.
+            // STREAM and DATAGRAM have nowhere else to live, so they go back.
+            self.restore_unsent(frames);
             return;
         }
-        if !self.can_send(now, payload.len() + 40) && level == Level::App {
-            self.spaces[level as usize].crypto_off_sent = space_off;
-            return;
+        if handshake_done_in_pkt {
+            self.handshake_done_sent = true;
+        }
+        if probe {
+            self.pto_probe = false;
         }
         let keys = match level {
             Level::Initial => self.server_in_keys.clone(),
@@ -744,6 +941,7 @@ impl Conn {
             let eliciting = frames
                 .iter()
                 .any(|f| !matches!(f, Frame::Ack { .. } | Frame::Padding));
+            self.note_stream_progress(&frames);
             self.spaces[level as usize].sent.push_back(Sent {
                 pn,
                 at: now,
@@ -752,6 +950,58 @@ impl Conn {
                 frames: frames.clone(),
             });
             out.push(pkt);
+        } else {
+            self.spaces[level as usize].crypto_off_sent = space_off;
+            self.restore_unsent(frames);
+        }
+    }
+
+    fn restore_unsent(&mut self, frames: Vec<Frame>) {
+        for f in frames.into_iter().rev() {
+            match f {
+                Frame::Ack { .. } | Frame::Padding | Frame::Crypto { .. } => {}
+                Frame::HandshakeDone => self.handshake_done_sent = false,
+                other => self.sendq.push_front(other),
+            }
+        }
+    }
+
+    fn frame_within_window(&self, f: &Frame) -> bool {
+        let Frame::Stream {
+            id, offset, data, ..
+        } = f
+        else {
+            return true;
+        };
+        let limit = self.streams.get(id).map(|s| s.send_max).unwrap_or(u64::MAX);
+        if offset.saturating_add(data.len() as u64) > limit {
+            return false;
+        }
+        if self.peer_max_data == 0 {
+            return true;
+        }
+        let new_end = offset.saturating_add(data.len() as u64);
+        let already = self.streams.get(id).map(|s| s.sent_hi).unwrap_or(0);
+        let fresh = new_end.saturating_sub(already.max(*offset));
+        self.peer_data_sent.saturating_add(fresh) <= self.peer_max_data
+    }
+
+    fn note_stream_progress(&mut self, frames: &[Frame]) {
+        for f in frames {
+            let Frame::Stream {
+                id, offset, data, ..
+            } = f
+            else {
+                continue;
+            };
+            let new_end = offset.saturating_add(data.len() as u64);
+            if let Some(st) = self.streams.get_mut(id) {
+                if new_end > st.sent_hi {
+                    let fresh = new_end - st.sent_hi;
+                    st.sent_hi = new_end;
+                    self.peer_data_sent = self.peer_data_sent.saturating_add(fresh);
+                }
+            }
         }
     }
 }

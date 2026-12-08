@@ -1,7 +1,7 @@
 //! QUIC server subset: Initial, Handshake, 1-RTT, ACK, loss recovery,
 //! flow control, 3x anti-amplification, and datagrams.
 //!
-//! 0-RTT and connection migration are disabled. Congestion is NewReno unless
+//! 0-RTT and connection migration are disabled. Congestion is BBR unless
 //! the Hysteria2 layer installs a Brutal rate. Client unidirectional streams
 //! are limited to the three HTTP/3 requires (control, QPACK encoder, QPACK
 //! decoder). `max_idle_timeout` is 30 seconds.
@@ -21,6 +21,23 @@ pub use endpoint::endpoint;
 /// Parser entry used by the short fuzz runs. Errors are the expected result
 /// for random bytes; a panic is not.
 pub fn fuzz_frames(data: &[u8]) {
+    let _ = frame::parse_frames(data);
+}
+
+/// Open a datagram with a key derived from the input, then parse frames.
+/// Used by the libFuzzer packet target. Errors are expected.
+pub fn fuzz_packet(data: &[u8]) {
+    let mut keys = [None, None, None];
+    if data.len() >= 16 {
+        let mut secret = [0u8; 32];
+        let n = data.len().min(32);
+        secret[..n].copy_from_slice(&data[..n]);
+        if let Ok(k) = crate::crypto::TrafficKeys::from_secret(secret, true) {
+            keys[0] = Some(k);
+            keys[2] = Some(k);
+        }
+    }
+    let _ = packet::open_datagram(data, &keys, &[0, 0, 0], 8);
     let _ = frame::parse_frames(data);
 }
 
@@ -59,7 +76,7 @@ pub enum Egress {
         fin: bool,
     },
     Datagram(Vec<u8>),
-    /// Switch the sender to Brutal at `bytes_per_sec`. Zero keeps NewReno.
+    /// Switch the sender to Brutal at `bytes_per_sec`. Zero keeps BBR.
     Rate(u64),
     Close,
 }

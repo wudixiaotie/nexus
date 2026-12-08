@@ -48,16 +48,22 @@ pub async fn endpoint(
                     continue;
                 }
                 let scid = Cid::new(&util::random::<8>()).unwrap();
-                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
-                routes.insert(dcid.clone(), tx.clone());
-                routes.insert(scid.clone(), tx.clone());
-                let _ = tx.try_send(pkt);
-                let (ingress_tx, ingress_rx) = mpsc::channel(32);
-                let (egress_tx, egress_rx) = mpsc::channel(32);
-                let session = QuicSession { ingress: ingress_rx, egress: egress_tx };
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
+                let (ingress_tx, ingress_rx) = mpsc::channel(128);
+                let (egress_tx, egress_rx) = mpsc::channel(64);
+                let session = QuicSession {
+                    ingress: ingress_rx,
+                    egress: egress_tx,
+                };
+                // A full session queue used to leave the route installed and
+                // the connection task unspawned, so every later packet for
+                // that CID was discarded and the client timed out.
                 if session_tx.try_send(session).is_err() {
                     continue;
                 }
+                routes.insert(dcid.clone(), tx.clone());
+                routes.insert(scid.clone(), tx.clone());
+                let _ = tx.try_send(pkt);
                 let certs_c = Arc::clone(&certs);
                 let pool_c = Arc::clone(&quic_pool);
                 let out = out_tx.clone();
@@ -94,7 +100,7 @@ pub(crate) async fn drive_conn(
             Some(pkt) = pkts.recv() => {
                 conn.input(&pkt, &certs).await?;
             }
-            Some(msg) = egress.recv() => {
+            Some(msg) = egress.recv(), if conn.sendq.len() < 48 => {
                 match msg {
                     Egress::Stream { id, data, fin } => conn.enqueue_stream(id, data, fin),
                     Egress::Datagram(d) => conn.sendq.push_back(Frame::Datagram(d)),

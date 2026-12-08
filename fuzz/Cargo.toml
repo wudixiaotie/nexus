@@ -1,12 +1,57 @@
 [package]
 name = "nexus-fuzz"
-version = "0.1.0"
-edition = "2021"
+version = "0.0.0"
 publish = false
+edition = "2021"
 
-[[bin]]
-name = "parsers"
-path = "parsers.rs"
+[package.metadata]
+cargo-fuzz = true
 
 [dependencies]
+libfuzzer-sys = "0.4"
 nexus = { path = ".." }
+
+[[bin]]
+name = "clienthello"
+path = "fuzz_targets/clienthello.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "quic_packet"
+path = "fuzz_targets/quic_packet.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "h3_qpack"
+path = "fuzz_targets/h3_qpack.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "hpack"
+path = "fuzz_targets/hpack.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "hy2"
+path = "fuzz_targets/hy2.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "vless"
+path = "fuzz_targets/vless.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "vision"
+path = "fuzz_targets/vision.rs"
+test = false
+doc = false
+
+[profile.release]
+debug = 1

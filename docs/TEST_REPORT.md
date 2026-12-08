@@ -1,38 +1,75 @@
 # Test report
 
-Release binary under test: `cargo build --release` (x86_64, LTO, panic=abort).
-The musl binary is a separate check, recorded below.
+Release binary: `cargo build --release` (x86_64, LTO, panic=abort).
+Musl release binary: stripped static-pie ELF, 2.7 MiB.
 
 ## Status
 
 | Item | Status | What was run |
 | --- | --- | --- |
-| 1. QUIC split, H3, Hy2 | done, tested | `src/quic/` is packet, frame, crypto, recovery, cc, conn, endpoint. Official hysteria v2.6.3 completed a QUIC handshake, a TCP curl (`origin-ok`), and a UDP echo (`echo:ping`). |
-| 2. Official-client interop | done, tested | Xray 25.10.15, VLESS + Reality + `xtls-rprx-vision`, curl through SOCKS returned `origin-ok`. Hysteria TCP curl returned `origin-ok`. Hysteria UDP returned `echo:after-wait` and `echo:n1` / `echo:n2`. `curl --http1.1` and `curl --http2` against the fallback both returned HTTP 200 and the static page. A hysteria client with the wrong password exited with `authentication error, HTTP status code: 404`. |
-| 3. ACME against Pebble | done, tested | Pebble v2.7.0, tls-alpn-01, 180 s certificate. First issuance logged `certificate committed` and only then bound UDP 443 (the socket was free before that line and busy after it). A later check logged a second `certificate committed` with a new `not_after`. Injected failure (directory on a closed port) logged backoff 1 s, 2 s, 4 s, 8 s with `NEXUS_ACME_BACKOFF_DIV=3600` and did not bind UDP. The undivided schedule is 1 h, 2 h, 4 h, 8 h, then 12 h (`timer::acme_backoff`, unit tested). |
-| 4. Fuzz and CI | done, tested | `nexus::fuzz::exercise` feeds every parser. `cargo test` runs 200 random inputs. `fuzz/parsers` ran 300 more without a panic. `.github/workflows/ci.yml` runs fmt, clippy, test, that fuzz binary, and `cargo build --release --target x86_64-unknown-linux-musl`. The local release musl binary is a stripped static-pie ELF, 2.7 MiB. |
-| 5. Load | tested | 128/128 VLESS curls through one Xray SOCKS succeeded. 30/32 Hysteria TCP curls succeeded; 32 Hysteria QUIC handshakes were up before the transfer and two curls timed out. Peak and idle RSS are below. |
-| 6. This report | done | Committed as `docs/TEST_REPORT.md`. |
+| Hy2 32/32 | done, tested | On the release server, five back-to-back runs of 32 concurrent Hysteria TCP curls were 32/32, 32/32, 32/32, 32/32, 32/32. |
+| QUIC loss recovery and congestion | done, tested | RFC 9002 packet threshold, time threshold, PTO with backoff, and persistent congestion are unit tested. Default sender is BBR. A positive `Hysteria-CC-RX` selects Brutal. Throughput under loss is below. |
+| Bulk soak | done, tested | 128 VLESS + 32 Hy2 sessions each downloaded 50 MiB. 160/160 finished. No error log, process stayed up. RSS below. |
+| libFuzzer | done, tested | Seven `cargo fuzz` targets, each for 180 seconds, exit 0, no crash. Counts below. |
+| Earlier interop and ACME | done, tested | Xray Reality+Vision curl, Hysteria TCP and UDP, HTTP/1.1 and HTTP/2 fallback, HTTP/3 404, Pebble issuance and renewal. Unchanged from the previous report. |
 
-## RSS
+## Why 2 of 32 Hysteria curls timed out
 
-Process: `target/release/nexus`, 128 VLESS sessions plus the Hy2 sessions above, each holding one HTTP request open and then finishing.
+Three bugs, all on the server:
+
+1. The QUIC session queue held 8 slots and used `try_send`. Past that, the route was installed and the connection task was never spawned, so every later packet for that connection ID was discarded.
+2. `emit` took STREAM frames off the send queue and, when the pacer refused the packet, did not put them back. Loss recovery then discarded the saved frames. A refused or lost response was gone, and curl waited until its timeout.
+3. Retransmitted handshake CRYPTO was queued onto the application send path, so some clients aborted with `unexpected handshake message of type encryptedExtensions`.
+
+Cold-starting 32 clients also failed until (3) was fixed. After the three fixes, the five runs above passed. A separate bulk-transfer bug (QUIC datagrams packed to about 8 KiB, which the peer drops) was fixed by keeping each packet under the advertised 1350-byte payload. That is what made multi-megabyte downloads move.
+
+## Loss and delay
+
+This kernel has no `sch_netem` qdisc (`tc qdisc add ... netem` returns "unknown qdisc"). The same conditions were applied in a single-threaded UDP forwarder: 50 ms delay in each direction (100 ms RTT) and an independent 5% drop in each direction. Official hysteria v2.6.3, 20 MiB download:
+
+| Sender | Client config | Time | Goodput |
+| --- | --- | ---: | ---: |
+| Brutal | `bandwidth` 100 mbps (declares `Hysteria-CC-RX`) | 4.59 s | 36.5 Mbit/s |
+| BBR | no bandwidth block | 4.64 s | 36.2 Mbit/s |
+
+Both completed the 20 MiB object. The forwarder counted drops while the Brutal run was in progress, so the loss path was active.
+
+## Soak RSS
+
+`target/release/nexus`, 128 VLESS and 32 Hy2, 50 MiB each, all 160 finished.
 
 | Measurement | KiB | MiB |
 | --- | ---: | ---: |
-| Peak RSS (VmHWM) | 13828 | 13.5 |
-| Highest 50 ms sample | 13860 | 13.5 |
-| RSS after the clients exited | 11224 | 11.0 |
+| Peak RSS (50 ms sample) | 161388 | 157.6 |
+| Peak RSS (VmHWM) | 161288 | 157.5 |
+| RSS when the transfers finished | 73296 | 71.6 |
+| RSS one minute later | 46688 | 45.6 |
 
-Both figures are under the 200 MiB ceiling. The test transferred a few bytes per session and then closed them. It is not a bulk-throughput soak.
+QUIC pool high-water during the run was 32 MiB of the 48 MiB budget. The VLESS pool stayed under 16 KiB (the TCP relay uses short-lived buffers outside that pool). Neither budget was exceeded. The log has no `ERROR` line and the process was still running after the minute wait.
+
+## libFuzzer
+
+`cargo +nightly fuzz run <target> -- -max_total_time=180`. All exited 0.
+
+| Target | Executions | Coverage features |
+| --- | ---: | ---: |
+| clienthello | 75,153,456 | cov 258 |
+| quic_packet | 7,609,218 | cov 584 |
+| h3_qpack | 4,387,676 | cov 315 |
+| hpack | 2,508,950 | cov 191 |
+| hy2 | 65,841,057 | cov 228 |
+| vless | 71,619,100 | cov 143 |
+| vision | 48,917,876 | cov 97 |
+
+The short deterministic pass over every parser remains in `cargo test` (`fuzz::tests::short_random_runs_do_not_panic`).
 
 ## Lines
 
 | Module | Lines |
 | --- | ---: |
-| `src/server.rs` | 1153 |
+| `src/server.rs` | 1166 |
+| `src/quic/conn.rs` | 1007 |
 | `src/acme.rs` | 804 |
-| `src/quic/conn.rs` | 757 |
 | `src/config.rs` | 570 |
 | `src/tls/clienthello.rs` | 564 |
 | `src/hpack.rs` | 552 |
@@ -46,29 +83,23 @@ Both figures are under the 200 MiB ceiling. The test transferred a few bytes per
 | `src/dns.rs` | 307 |
 | `src/hy2.rs` | 306 |
 | `src/guard.rs` | 297 |
-| `src/quic/frame.rs` | 294 |
+| `src/quic/frame.rs` | 297 |
 | `src/crypto.rs` | 276 |
+| `src/quic/recovery.rs` | 281 |
+| `src/quic/cc.rs` | 230 |
 | `src/reality.rs` | 197 |
 | `src/vless.rs` | 193 |
 | `src/http.rs` | 191 |
 | `src/log.rs` | 174 |
 | `src/cli.rs` | 169 |
 | `src/h3.rs` | 132 |
-| `src/quic/endpoint.rs` | 122 |
-| `src/quic/recovery.rs` | 93 |
+| `src/quic/endpoint.rs` | 128 |
+| `src/fuzz.rs` | 113 |
+| `src/quic/mod.rs` | 87 |
 | `src/timer.rs` | 82 |
 | `src/quic/crypto_keys.rs` | 74 |
-| `src/quic/mod.rs` | 70 |
-| `src/fuzz.rs` | 67 |
-| `src/quic/cc.rs` | 64 |
 | `src/main.rs` | 62 |
 | `src/error.rs` | 40 |
 | `src/lib.rs` | 36 |
 | `src/tls/mod.rs` | 14 |
-| **total** | **10341** |
-
-## Notes
-
-- Clippy in CI denies warnings except a fixed allow-list (argument count, `clone` on `Copy`, deprecated `generic-array` helpers, and unused-item noise). New warnings outside that list fail the job.
-- `NEXUS_ACME_ROOT` adds a PEM trust anchor for a private ACME directory. Unset, the client uses the public webpki roots.
-- `NEXUS_ACME_BACKOFF_DIV` and `NEXUS_ACME_CHECK_SECS` exist so a local Pebble run can observe renewal and backoff without waiting hours. Unset, backoff is the hour schedule and the certificate is rechecked every 6 hours.
+| **total** | **11030** |
