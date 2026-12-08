@@ -19,6 +19,7 @@ use crate::Result;
 use super::conn::Conn;
 use super::frame::Frame;
 use super::packet::{peek_dcid, Cid};
+use super::retry::{self, HalfOpen, TokenKey};
 use super::{CertSnap, Egress, Ingress, QuicSession};
 
 pub async fn endpoint(
@@ -58,9 +59,39 @@ pub async fn endpoint(
             }
         }
     });
+    // A finished connection task reports its CIDs here so the route table
+    // does not grow forever (quic-go connIDManager / packetHandlerMap).
+    let (gone_tx, mut gone_rx) = mpsc::unbounded_channel::<(Cid, Cid)>();
+    let half = Arc::new(HalfOpen::default());
+    let tokens = TokenKey::random();
+    let mut recv_errors: u64 = 0;
     let mut buf = vec![0u8; 2048];
     loop {
-        let (n, peer) = sock.recv_from(&mut buf).await?;
+        let (n, peer) = tokio::select! {
+            r = sock.recv_from(&mut buf) => match r {
+                Ok(v) => {
+                    recv_errors = 0;
+                    v
+                }
+                // A failed recvmsg (ICMP error queued on the socket, ENOMEM)
+                // is not fatal: log and keep reading, backing off if it
+                // repeats, instead of ending the endpoint for good.
+                Err(e) => {
+                    recv_errors = recv_errors.saturating_add(1);
+                    if recv_errors == 1 || recv_errors % 1000 == 0 {
+                        ::log::warn!("udp recv: {e} ({recv_errors} in a row)");
+                    }
+                    let wait = Duration::from_millis(recv_errors.min(1000));
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+            },
+            Some((a, b)) = gone_rx.recv() => {
+                routes.remove(&a);
+                routes.remove(&b);
+                continue;
+            }
+        };
         let pkt = buf[..n].to_vec();
         if pkt.is_empty() {
             continue;
@@ -78,10 +109,37 @@ pub async fn endpoint(
             }
             continue;
         }
-        // New Initial only.
-        if pkt[0] & 0xc0 != 0xc0 {
+        // A new connection starts with a client Initial of at least 1200
+        // bytes (RFC 9000 14.1) and a DCID of at least 8 bytes (7.2).
+        if n < MIN_INITIAL {
             continue;
         }
+        let Some(hdr) = retry::parse_initial(&pkt) else {
+            continue;
+        };
+        if hdr.dcid.len() < 8 {
+            continue;
+        }
+        let now = util::now_unix();
+        let retried = if hdr.token.is_empty() {
+            None
+        } else {
+            tokens
+                .check(&hdr.token, peer.ip(), &hdr.dcid, now)
+                .map(|odcid| (odcid, hdr.dcid.clone()))
+        };
+        // Under handshake load, make new clients prove their address first.
+        if retried.is_none() && half.total() >= RETRY_ABOVE {
+            let retry_scid = util::random::<8>();
+            let token = tokens.mint(peer.ip(), &hdr.dcid, &retry_scid, now);
+            if let Some(p) = retry::build_retry(&hdr.scid, &retry_scid, &hdr.dcid, &token) {
+                let _ = out_tx.try_send((peer, p));
+            }
+            continue;
+        }
+        let Some(slot) = half.take(peer, HALF_OPEN_MAX, HALF_OPEN_PER_IP) else {
+            continue;
+        };
         let scid = Cid::new(&util::random::<8>()).unwrap();
         let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
         let (ingress_tx, ingress_rx) = mpsc::channel(128);
@@ -99,37 +157,32 @@ pub async fn endpoint(
         routes.insert(dcid.clone(), tx.clone());
         routes.insert(scid.clone(), tx.clone());
         let _ = tx.try_send(pkt);
+        let mut conn = Conn::new(peer, scid.clone(), Vec::new(), ingress_tx, Arc::clone(&quic_pool), Arc::clone(&bw));
+        conn.half_open = Some(slot);
+        if let Some(r) = retried {
+            // The client proved its address: no anti-amplification limit.
+            conn.validated = true;
+            conn.retry = Some(r);
+        }
         let certs_c = Arc::clone(&certs);
-        let pool_c = Arc::clone(&quic_pool);
-        let bw_c = Arc::clone(&bw);
         let out = out_tx.clone();
+        let gone = gone_tx.clone();
         tokio::spawn(async move {
-            if let Err(e) = drive_conn(
-                peer, scid, rx, ingress_tx, egress_rx, certs_c, pool_c, bw_c, out,
-            )
-            .await
-            {
+            if let Err(e) = run_conn(conn, rx, egress_rx, certs_c, out).await {
                 ::log::info!("quic conn: {e}");
             }
+            let _ = gone.send((dcid, scid));
         });
     }
 }
 
-pub(crate) async fn drive_conn(
-    peer: SocketAddr,
-    scid: Cid,
-    pkts: mpsc::Receiver<Vec<u8>>,
-    ingress: mpsc::Sender<Ingress>,
-    egress: mpsc::Receiver<Egress>,
-    certs: Arc<RwLock<Option<CertSnap>>>,
-    pool: Arc<Pool>,
-    bw: Arc<Bandwidth>,
-    out: mpsc::Sender<(SocketAddr, Vec<u8>)>,
-) -> Result<()> {
-    // The original DCID is learned from the first packet inside `input`.
-    let conn = Conn::new(peer, scid, Vec::new(), ingress, pool, bw);
-    run_conn(conn, pkts, egress, certs, out).await
-}
+/// Smallest datagram that may open a connection (RFC 9000 14.1).
+const MIN_INITIAL: usize = 1200;
+/// Handshakes in progress at once, and from one source.
+const HALF_OPEN_MAX: usize = 256;
+const HALF_OPEN_PER_IP: u32 = 16;
+/// Above this many open handshakes new clients get a Retry first.
+const RETRY_ABOVE: usize = 32;
 
 fn take_egress(conn: &mut Conn, msg: Egress) {
     match msg {

@@ -4,7 +4,8 @@
 //! certificate is committed. Handshake slots, VLESS sessions, and Hysteria2
 //! sessions are capped with semaphores.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,6 +48,10 @@ pub struct Shared {
     pub bw: Arc<Bandwidth>,
     pub per_conn: usize,
     pub hs: Arc<Semaphore>,
+    /// Concurrent handshakes and decoy pages per source (/64 for IPv6).
+    pub per_ip: std::sync::Mutex<HashMap<IpAddr, u32>>,
+    /// Decoy-page exchanges in progress, separate from handshake slots.
+    pub fallback: Arc<Semaphore>,
     pub vless: Arc<Semaphore>,
     pub hy2: Arc<Semaphore>,
     pub allow_loopback: bool,
@@ -155,10 +160,7 @@ impl Shared {
         );
         let cert = if cfg.cert_valid(util::now_unix()) {
             match (&cfg.cert_key_pkcs8, cfg.certs.first()) {
-                (Some(k), Some(_)) => Some(Arc::new(CertSnap {
-                    key_pkcs8: k.clone(),
-                    chain: cfg.certs.clone(),
-                })),
+                (Some(k), Some(_)) => Some(Arc::new(CertSnap::new(k.clone(), cfg.certs.clone()))),
                 _ => None,
             }
         } else {
@@ -178,7 +180,11 @@ impl Shared {
             quic_pool,
             bw: Bandwidth::new(plan.bw_up, plan.bw_down),
             per_conn: plan.per_conn as usize,
-            hs: Arc::new(Semaphore::new(plan.vless_sessions.max(8) as usize)),
+            // Reading a ClientHello needs only a few KiB, so slots are cheap;
+            // the per-IP limit keeps one source from holding them all.
+            hs: Arc::new(Semaphore::new(HS_SLOTS)),
+            per_ip: std::sync::Mutex::new(HashMap::new()),
+            fallback: Arc::new(Semaphore::new(FALLBACK_SLOTS)),
             vless: Arc::new(Semaphore::new(plan.vless_sessions as usize)),
             hy2: Arc::new(Semaphore::new(plan.hy2_sessions as usize)),
             allow_loopback: opts.allow_loopback,
@@ -211,9 +217,23 @@ async fn spawn_udp(shared: Arc<Shared>, addr: SocketAddr) {
             let quic_pool = Arc::clone(&shared.quic_pool);
             let bw = Arc::clone(&shared.bw);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<QuicSession>(64);
+            // The endpoint only returns on a setup error. Restart it on the
+            // same socket rather than leaving UDP dead with udp_started set.
+            let sock = Arc::new(sock);
             tokio::spawn(async move {
-                if let Err(e) = quic::endpoint(Arc::new(sock), certs, quic_pool, bw, tx).await {
-                    ::log::error!("udp endpoint: {e}");
+                loop {
+                    let r = quic::endpoint(
+                        Arc::clone(&sock),
+                        Arc::clone(&certs),
+                        Arc::clone(&quic_pool),
+                        Arc::clone(&bw),
+                        tx.clone(),
+                    )
+                    .await;
+                    if let Err(e) = r {
+                        ::log::error!("udp endpoint: {e}; restarting in 1 s");
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             });
             let shared2 = Arc::clone(&shared);
@@ -248,7 +268,18 @@ async fn certs_view(shared: Arc<Shared>) -> Arc<RwLock<Option<CertSnap>>> {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let cur = shared.cert.read().await.clone();
-            *dst.write().await = cur.map(|c| (*c).clone());
+            let same = {
+                let have = dst.read().await;
+                match (have.as_ref(), cur.as_ref()) {
+                    (Some(a), Some(b)) => a.key_pkcs8 == b.key_pkcs8 && a.chain == b.chain,
+                    (None, None) => true,
+                    _ => false,
+                }
+            };
+            // Replace only on change so the parsed signing key stays cached.
+            if !same {
+                *dst.write().await = cur.map(|c| (*c).clone());
+            }
         }
     });
     lock
@@ -310,20 +341,83 @@ async fn run_issue(shared: &Shared) -> Result<()> {
     cfg.cert_not_before = Some(issued.not_before);
     cfg.cert_not_after = Some(issued.not_after);
     cfg.store(&shared.db_path)?;
-    let snap = Arc::new(CertSnap {
-        key_pkcs8: issued.cert_key_pkcs8,
-        chain: issued.chain,
-    });
+    let snap = Arc::new(CertSnap::new(issued.cert_key_pkcs8, issued.chain));
     *shared.cert.write().await = Some(snap);
     *shared.cert_times.write().await = (Some(issued.not_before), Some(issued.not_after));
     ::log::info!("certificate committed, not_after {}", issued.not_after);
     Ok(())
 }
 
+/// Handshakes in progress (ClientHello read, Reality check, ACME).
+const HS_SLOTS: usize = 256;
+/// Handshakes plus decoy pages from one source address.
+const PER_IP_SLOTS: u32 = 16;
+/// Decoy pages served at once.
+const FALLBACK_SLOTS: usize = 32;
+/// A scanner that connects and sends nothing is dropped after this.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// One per-source slot; released on drop.
+struct IpSlot {
+    shared: Arc<Shared>,
+    key: IpAddr,
+}
+
+impl IpSlot {
+    fn take(shared: &Arc<Shared>, ip: IpAddr) -> Option<IpSlot> {
+        let key = ip_key(ip);
+        let mut map = shared.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.entry(key).or_insert(0);
+        if *n >= PER_IP_SLOTS {
+            return None;
+        }
+        *n += 1;
+        Some(IpSlot {
+            shared: Arc::clone(shared),
+            key,
+        })
+    }
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut map = self.shared.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// IPv4 address, or the /64 of an IPv6 address (one subscriber's prefix).
+fn ip_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
+    }
+}
+
 async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> Result<()> {
+    let Some(ip_slot) = IpSlot::take(&shared, peer.ip()) else {
+        return Ok(());
+    };
     let Ok(permit) = shared.hs.clone().try_acquire_owned() else {
         return Ok(());
     };
+    if tokio::time::timeout(FIRST_BYTE_TIMEOUT, sock.readable())
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
     let incoming = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         clienthello::take_hello(sock, peer, &shared.vless_pool),
@@ -374,6 +468,7 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
         } else {
             drop(replay);
             drop(permit);
+            drop(ip_slot);
             let Ok(vpermit) = shared.vless.clone().try_acquire_owned() else {
                 return Ok(());
             };
@@ -382,9 +477,7 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
                 key: shared.reality.signing_key().clone(),
                 cert,
             };
-            let target = fallback_flight_len(&shared, &hello)
-                .await
-                .max(flight_len_of_reality(&hello, &shared).await);
+            let target = pad_target(&shared, &hello).await;
             let (r, w) = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
                 finish_tls(
@@ -406,9 +499,14 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
     } else {
         drop(replay);
     }
-    // The fallback page keeps its handshake slot and has one deadline for
-    // the whole exchange, so idle probes cannot pile up past the limit.
-    let _permit = permit;
+    // The decoy page has its own small slot count, keeps the per-IP slot,
+    // and has one deadline for the whole exchange, so idle probes cannot
+    // pile up or hold handshake slots.
+    drop(permit);
+    let Ok(_fb) = shared.fallback.clone().try_acquire_owned() else {
+        return Ok(());
+    };
+    let _ip_slot = ip_slot;
     tokio::time::timeout(FALLBACK_TIMEOUT, serve_fallback(incoming.sock, incoming.prefix, hello, shared))
         .await
         .map_err(|_| err!("fallback timeout"))?
@@ -430,24 +528,13 @@ async fn serve_fallback(
             .await
             .clone()
             .ok_or_else(|| err!("cert"))?;
-        let key = handshake::p384_from_pkcs8(&snap.key_pkcs8)?;
+        let key = snap.signing_key()?;
         let id = ServerIdentity::P384 {
             key,
             chain: snap.chain.clone(),
         };
-        let alpn: &[u8] = if hello.offers_alpn(b"h2") {
-            b"h2"
-        } else {
-            b"http/1.1"
-        };
-        let chosen = if hello.alpn.is_empty() {
-            None
-        } else {
-            Some(alpn)
-        };
-        let target = fallback_flight_len(&shared, &hello)
-            .await
-            .max(flight_len_of_reality(&hello, &shared).await);
+        let chosen = fallback_alpn(&hello);
+        let target = pad_target(&shared, &hello).await;
         let (r, w) = finish_tls(
             sock,
             prefix,
@@ -468,41 +555,29 @@ async fn serve_fallback(
     Ok(())
 }
 
-async fn fallback_flight_len(shared: &Shared, hello: &ClientHello) -> usize {
-    let Some(snap) = shared.cert.read().await.clone() else {
-        return crate::tls::FALLBACK_FLIGHT_TARGET;
+/// Encrypted-flight length both Reality and the decoy page pad to: the
+/// longer of the two at maximum signature size. No signing happens here.
+async fn pad_target(shared: &Shared, hello: &ClientHello) -> usize {
+    let sni = hello.sni.is_some();
+    let fallback = match shared.cert.read().await.as_ref() {
+        Some(snap) => handshake::flight_len_max(sni, fallback_alpn(hello), &snap.chain, true),
+        None => crate::tls::FALLBACK_FLIGHT_TARGET,
     };
-    let Ok(key) = handshake::p384_from_pkcs8(&snap.key_pkcs8) else {
-        return crate::tls::FALLBACK_FLIGHT_TARGET;
-    };
-    let id = ServerIdentity::P384 {
-        key,
-        chain: snap.chain.clone(),
-    };
-    let alpn: &[u8] = if hello.offers_alpn(b"h2") {
-        b"h2"
-    } else {
-        b"http/1.1"
-    };
-    let chosen = if hello.alpn.is_empty() {
-        None
-    } else {
-        Some(alpn)
-    };
-    handshake::accept(hello, &id, chosen, None)
-        .map(|f| f.handshake_flight.len())
-        .unwrap_or(crate::tls::FALLBACK_FLIGHT_TARGET)
+    let reality_cert = vec![0u8; shared.reality.cert_len()];
+    let reality = handshake::flight_len_max(sni, None, &[reality_cert], false);
+    fallback.max(reality)
 }
 
-async fn flight_len_of_reality(hello: &ClientHello, shared: &Shared) -> usize {
-    let cert = shared.reality.cert_for(&[0u8; 32]);
-    let id = ServerIdentity::Ed25519 {
-        key: shared.reality.signing_key().clone(),
-        cert,
-    };
-    handshake::accept(hello, &id, None, None)
-        .map(|f| f.handshake_flight.len())
-        .unwrap_or(0)
+/// ALPN the decoy page selects: h2 when offered, else http/1.1, none if
+/// the client sent no ALPN extension.
+fn fallback_alpn(hello: &ClientHello) -> Option<&'static [u8]> {
+    if hello.alpn.is_empty() {
+        None
+    } else if hello.offers_alpn(b"h2") {
+        Some(b"h2")
+    } else {
+        Some(b"http/1.1")
+    }
 }
 
 async fn finish_tls(
@@ -1406,6 +1481,17 @@ fn pool_class() -> Class {
 mod tests {
     use super::*;
     use crate::quic::{BytesIn, StreamOut};
+
+    #[test]
+    fn per_ip_key_groups_ipv6_by_slash64_and_unmaps_v4() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(ip_key(a), ip_key(b));
+        assert_ne!(ip_key(a), ip_key(c));
+        let m: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        assert_eq!(ip_key(m), "192.0.2.7".parse::<IpAddr>().unwrap());
+    }
 
     #[tokio::test]
     async fn idle_wait_fires_only_after_the_idle_timeout() {
