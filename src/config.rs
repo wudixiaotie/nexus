@@ -138,7 +138,9 @@ impl Config {
         body.push(flags);
         if let Some(sk) = &self.reality_sk {
             body.extend_from_slice(sk);
-            let sid = self.short_id.ok_or_else(|| err!("reality key without short_id"))?;
+            let sid = self
+                .short_id
+                .ok_or_else(|| err!("reality key without short_id"))?;
             body.extend_from_slice(&sid);
         }
         if self.users.len() > u16::MAX as usize {
@@ -220,13 +222,17 @@ impl Config {
             return Err(err!("domain is missing or not a hostname"));
         }
         if self.reality_sk.is_none() {
-            return Err(err!("reality private key is missing (nexus config gen reality)"));
+            return Err(err!(
+                "reality private key is missing (nexus config gen reality)"
+            ));
         }
         if self.short_id.is_none() {
             return Err(err!("reality short_id is missing"));
         }
         if self.users.is_empty() {
-            return Err(err!("at least one user is required (nexus config gen user <name>)"));
+            return Err(err!(
+                "at least one user is required (nexus config gen user <name>)"
+            ));
         }
         Ok(())
     }
@@ -246,7 +252,12 @@ impl Config {
     }
 
     pub fn cert_valid(&self, now: u64) -> bool {
-        match (self.cert_not_before, self.cert_not_after, self.certs.first(), &self.cert_key_pkcs8) {
+        match (
+            self.cert_not_before,
+            self.cert_not_after,
+            self.certs.first(),
+            &self.cert_key_pkcs8,
+        ) {
             (Some(b), Some(a), Some(_), Some(_)) => now >= b && now + 60 < a,
             _ => false,
         }
@@ -449,7 +460,14 @@ pub fn cmd_check(path: &Path) -> Result<()> {
 
 pub fn cmd_show(path: &Path) -> Result<()> {
     let cfg = Config::load(path)?;
-    println!("domain {}", if cfg.domain.is_empty() { "-" } else { &cfg.domain });
+    println!(
+        "domain {}",
+        if cfg.domain.is_empty() {
+            "-"
+        } else {
+            &cfg.domain
+        }
+    );
     match cfg.reality_public() {
         Some(pk) => println!("reality_public {}", hex_encode(&pk)),
         None => println!("reality_public -"),
@@ -460,10 +478,17 @@ pub fn cmd_show(path: &Path) -> Result<()> {
     }
     println!(
         "acme_account {}",
-        if cfg.acme_sk_pkcs8.is_some() { "present" } else { "absent" }
+        if cfg.acme_sk_pkcs8.is_some() {
+            "present"
+        } else {
+            "absent"
+        }
     );
     match (cfg.cert_not_before, cfg.cert_not_after) {
-        (Some(b), Some(a)) => println!("cert not_before {b} not_after {a} chain {}", cfg.certs.len()),
+        (Some(b), Some(a)) => println!(
+            "cert not_before {b} not_after {a} chain {}",
+            cfg.certs.len()
+        ),
         _ => println!("cert absent"),
     }
     println!("reality_private redacted");

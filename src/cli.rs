@@ -89,7 +89,9 @@ impl Opts {
 }
 
 fn need<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str> {
-    args.get(i).map(|s| s.as_str()).ok_or_else(|| err!("{flag} needs a value"))
+    args.get(i)
+        .map(|s| s.as_str())
+        .ok_or_else(|| err!("{flag} needs a value"))
 }
 
 fn parse_listen(s: &str) -> Result<SocketAddr> {

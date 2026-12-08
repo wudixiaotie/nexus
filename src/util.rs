@@ -1,7 +1,7 @@
 //! Hex, base64, QUIC varints, and clock helpers. No heap growth on the
 //! varint writers: callers pass a fixed buffer.
 
-use crate::{Error, Result};
+use crate::Result;
 
 pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
@@ -268,7 +268,9 @@ pub fn uuid_format(u: &[u8; 16]) -> String {
 pub fn gen_password() -> String {
     const ALPH: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
     let raw = random::<24>();
-    raw.iter().map(|b| ALPH[(b % 64) as usize] as char).collect()
+    raw.iter()
+        .map(|b| ALPH[(b % 64) as usize] as char)
+        .collect()
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -286,9 +288,12 @@ pub fn valid_domain(domain: &str) -> bool {
     if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
         return false;
     }
-    domain.bytes().all(|c| {
-        c.is_ascii_alphanumeric() || c == b'.' || c == b'-'
-    }) && !domain.split('.').any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-') || l.len() > 63)
+    domain
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
+        && !domain
+            .split('.')
+            .any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-') || l.len() > 63)
 }
 
 #[cfg(test)]

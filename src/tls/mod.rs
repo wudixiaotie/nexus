@@ -11,4 +11,4 @@ pub mod record;
 
 pub use clienthello::ClientHello;
 pub use handshake::{accept, verify_client_finished, ServerFlight, ServerIdentity};
-pub use record::{seal_records, seal_records_padded, FALLBACK_FLIGHT_TARGET, TlsRead, TlsWrite};
+pub use record::{seal_records, seal_records_padded, TlsRead, TlsWrite, FALLBACK_FLIGHT_TARGET};

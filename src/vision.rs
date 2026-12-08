@@ -13,7 +13,7 @@
 //! and switches the record layer to direct copy.
 
 use crate::util;
-use crate::{Error, Result};
+use crate::Result;
 
 pub const CMD_CONTINUE: u8 = 0x00;
 pub const CMD_END: u8 = 0x01;
@@ -188,10 +188,12 @@ impl Pad {
             self.packets_left -= 1;
         }
         if content.len() >= 6 {
-            if content[0] == 0x16 && content[1] == 0x03 && content[2] == 0x03 && content[5] == 0x02 {
+            if content[0] == 0x16 && content[1] == 0x03 && content[2] == 0x03 && content[5] == 0x02
+            {
                 self.tls12_or_above = true;
                 self.is_tls = true;
-                self.remain_server_hello = (u16::from_be_bytes([content[3], content[4]]) as i32) + 5;
+                self.remain_server_hello =
+                    (u16::from_be_bytes([content[3], content[4]]) as i32) + 5;
                 if content.len() >= 79 && self.remain_server_hello >= 79 {
                     let sid_len = content[43] as usize;
                     let at = 43 + sid_len + 1;
@@ -209,7 +211,10 @@ impl Pad {
         }
         if self.remain_server_hello > 0 {
             let end = (self.remain_server_hello as usize).min(content.len());
-            if content[..end].windows(6).any(|w| w == [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]) {
+            if content[..end]
+                .windows(6)
+                .any(|w| w == [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04])
+            {
                 // CCM-8 is the one TLS 1.3 suite Xray refuses to splice.
                 if self.cipher != 0x1305 {
                     self.enable_xtls = true;
@@ -236,7 +241,11 @@ impl Pad {
         let mut command = CMD_CONTINUE;
         let mut long = self.is_tls;
         if self.is_tls && content.len() >= 6 && content[..3] == TLS_APP && complete_tls_app {
-            command = if self.enable_xtls { CMD_DIRECT } else { CMD_END };
+            command = if self.enable_xtls {
+                CMD_DIRECT
+            } else {
+                CMD_END
+            };
             self.padding = false;
             long = true;
             if command == CMD_DIRECT {
@@ -274,7 +283,7 @@ impl Pad {
         // Padding bytes are unspecified. Fill from the system RNG in chunks.
         let mut i = 0;
         while i < pad.len() {
-            let mut b = util::random::<32>();
+            let b = util::random::<32>();
             let n = (pad.len() - i).min(32);
             // overwrite via a second buffer
             let _ = b;

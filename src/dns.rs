@@ -12,8 +12,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
-use crate::util::{self, now_unix};
-use crate::{Error, Result};
+use crate::util::{self};
+use crate::Result;
 
 /// Addresses listed for `host` in `/etc/hosts`. A stub that skipped this
 /// file would send ACME and the domain blacklist at the public DNS for names
@@ -34,7 +34,9 @@ fn hosts_in(text: &str, host: &str) -> Vec<IpAddr> {
         let line = line.split('#').next().unwrap_or("");
         let mut parts = line.split_whitespace();
         let Some(ip) = parts.next() else { continue };
-        let Ok(ip) = ip.parse::<IpAddr>() else { continue };
+        let Ok(ip) = ip.parse::<IpAddr>() else {
+            continue;
+        };
         if parts.any(|name| name.eq_ignore_ascii_case(host)) {
             out.push(ip);
         }
@@ -229,7 +231,12 @@ pub fn parse_response(buf: &[u8], id: u16, qtype: u16) -> Result<Vec<IpAddr>> {
             return Err(err!("dns rdata overrun"));
         }
         if typ == qtype && typ == 1 && rdlen == 4 {
-            out.push(IpAddr::V4(Ipv4Addr::new(buf[i], buf[i + 1], buf[i + 2], buf[i + 3])));
+            out.push(IpAddr::V4(Ipv4Addr::new(
+                buf[i],
+                buf[i + 1],
+                buf[i + 2],
+                buf[i + 3],
+            )));
         } else if typ == qtype && typ == 28 && rdlen == 16 {
             let mut o = [0u8; 16];
             o.copy_from_slice(&buf[i..i + 16]);
@@ -276,7 +283,9 @@ mod tests {
         pkt[6] = 0;
         pkt[7] = 1;
         // answer: pointer to offset 12, type A, class IN, ttl 60, rdlen 4, addr
-        pkt.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04]);
+        pkt.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04,
+        ]);
         pkt.extend_from_slice(&[93, 184, 216, 34]);
         let got = parse_response(&pkt, 0x1234, 1).unwrap();
         assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);

@@ -57,7 +57,12 @@ impl Guard {
         if self.local.contains(&ip) {
             return false;
         }
-        if self.domain.lock().unwrap_or_else(|e| e.into_inner()).contains(&ip) {
+        if self
+            .domain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&ip)
+        {
             return false;
         }
         !is_blocked(ip)
@@ -66,7 +71,10 @@ impl Guard {
 
 pub fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
         v4 => v4,
     }
 }
@@ -165,7 +173,11 @@ fn read_local_v4() -> Vec<Ipv4Addr> {
             continue;
         }
         let prev = lines[i - 1].trim();
-        let ip = prev.trim_start_matches('|').trim().trim_start_matches("--").trim();
+        let ip = prev
+            .trim_start_matches('|')
+            .trim()
+            .trim_start_matches("--")
+            .trim();
         if let Ok(v) = ip.parse::<Ipv4Addr>() {
             out.push(v);
         }
@@ -251,7 +263,12 @@ mod tests {
             let ip: IpAddr = s.parse().unwrap();
             assert!(is_blocked(ip), "{s} should be blocked");
         }
-        let good = ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"];
+        let good = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ];
         for s in good {
             let ip: IpAddr = s.parse().unwrap();
             assert!(!is_blocked(ip), "{s} should be allowed");

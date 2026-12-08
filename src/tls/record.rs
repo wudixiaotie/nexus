@@ -12,7 +12,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::crypto::{self, TrafficKeys};
 use crate::pool::{Block, Class, Pool};
-use crate::{Error, Result};
+use crate::Result;
 
 const MAX_PLAIN: usize = 8192;
 
@@ -21,7 +21,13 @@ const MAX_PLAIN: usize = 8192;
 /// encrypted extensions, CertificateVerify, and Finished.
 pub const FALLBACK_FLIGHT_TARGET: usize = 3072;
 
-pub fn seal_record(keys: &TrafficKeys, seq: u64, content_type: u8, plain: &[u8], out: &mut Vec<u8>) -> Result<()> {
+pub fn seal_record(
+    keys: &TrafficKeys,
+    seq: u64,
+    content_type: u8,
+    plain: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     seal_record_padded(keys, seq, content_type, plain, 0, out)
 }
 
@@ -49,7 +55,11 @@ pub fn seal_record_padded(
     Ok(())
 }
 
-pub fn open_record<'a>(keys: &TrafficKeys, seq: u64, record: &'a mut [u8]) -> Result<(u8, &'a [u8])> {
+pub fn open_record<'a>(
+    keys: &TrafficKeys,
+    seq: u64,
+    record: &'a mut [u8],
+) -> Result<(u8, &'a [u8])> {
     if record.len() < 5 + 16 {
         return Err(err!("record short"));
     }
@@ -76,7 +86,12 @@ pub fn open_record<'a>(keys: &TrafficKeys, seq: u64, record: &'a mut [u8]) -> Re
 }
 
 /// Encrypt `messages` as one or more handshake records.
-pub fn seal_records(keys: &TrafficKeys, seq0: u64, content_type: u8, messages: &[u8]) -> Result<(Vec<u8>, u64)> {
+pub fn seal_records(
+    keys: &TrafficKeys,
+    seq0: u64,
+    content_type: u8,
+    messages: &[u8],
+) -> Result<(Vec<u8>, u64)> {
     seal_records_padded(keys, seq0, content_type, messages, messages.len())
 }
 
@@ -97,7 +112,11 @@ pub fn seal_records_padded(
         let chunk = (target - off).min(MAX_PLAIN);
         let start = off.min(messages.len());
         let end = (off + chunk).min(messages.len());
-        let content = if start < end { &messages[start..end] } else { &[] };
+        let content = if start < end {
+            &messages[start..end]
+        } else {
+            &[]
+        };
         let pad = chunk - content.len();
         seal_record_padded(keys, seq, content_type, content, pad, &mut out)?;
         seq += 1;
@@ -142,7 +161,12 @@ pub struct TlsWrite {
 }
 
 impl TlsRead {
-    pub fn new(sock: OwnedReadHalf, keys: TrafficKeys, prefix: Vec<u8>, pool: std::sync::Arc<Pool>) -> Self {
+    pub fn new(
+        sock: OwnedReadHalf,
+        keys: TrafficKeys,
+        prefix: Vec<u8>,
+        pool: std::sync::Arc<Pool>,
+    ) -> Self {
         TlsRead {
             sock,
             keys,
@@ -284,10 +308,15 @@ impl TlsWrite {
     }
 
     pub async fn write_handshake_flight(&mut self, messages: &[u8]) -> Result<()> {
-        self.write_handshake_flight_padded(messages, messages.len()).await
+        self.write_handshake_flight_padded(messages, messages.len())
+            .await
     }
 
-    pub async fn write_handshake_flight_padded(&mut self, messages: &[u8], target: usize) -> Result<()> {
+    pub async fn write_handshake_flight_padded(
+        &mut self,
+        messages: &[u8],
+        target: usize,
+    ) -> Result<()> {
         let (bytes, seq) = seal_records_padded(&self.keys, self.seq, 0x16, messages, target)?;
         self.seq = seq;
         self.sock.write_all(&bytes).await?;
@@ -328,7 +357,11 @@ pub async fn read_handshake_message(r: &mut TlsRead) -> Result<Vec<u8>> {
 // Satisfy the compiler if a future change wants the Read trait. The server
 // uses read_some / write_all directly so buffer ownership stays visible.
 impl AsyncRead for TlsRead {
-    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         Poll::Pending
     }
 }
@@ -359,7 +392,8 @@ mod tests {
     #[test]
     fn padded_flights_share_record_lengths() {
         let keys = TrafficKeys::from_secret([9u8; 32], false).unwrap();
-        let short = seal_records_padded(&keys, 0, 0x16, b"reality-cert", FALLBACK_FLIGHT_TARGET).unwrap();
+        let short =
+            seal_records_padded(&keys, 0, 0x16, b"reality-cert", FALLBACK_FLIGHT_TARGET).unwrap();
         let long = vec![7u8; FALLBACK_FLIGHT_TARGET];
         let full = seal_records_padded(&keys, 0, 0x16, &long, FALLBACK_FLIGHT_TARGET).unwrap();
         assert_eq!(record_lengths(&short.0), record_lengths(&full.0));

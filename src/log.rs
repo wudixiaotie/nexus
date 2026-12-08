@@ -78,12 +78,7 @@ impl log::Log for RotatingLog {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let line = format!(
-            "{} {} {}\n",
-            chrono_stamp(),
-            record.level(),
-            record.args()
-        );
+        let line = format!("{} {} {}\n", chrono_stamp(), record.level(), record.args());
         let mut inner = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -138,9 +133,8 @@ pub fn init(path: &Path) -> std::io::Result<()> {
     LOGGER.set(logger).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::AlreadyExists, "logger already set")
     })?;
-    log::set_logger(LOGGER.get().expect("logger")).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
-    })?;
+    log::set_logger(LOGGER.get().expect("logger"))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     log::set_max_level(log::LevelFilter::Info);
     Ok(())
 }

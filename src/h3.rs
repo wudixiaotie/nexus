@@ -3,7 +3,7 @@
 
 use crate::hpack::{self, Header};
 use crate::util::varint_parse;
-use crate::{Error, Result};
+use crate::Result;
 
 pub const FRAME_DATA: u64 = 0x00;
 pub const FRAME_HEADERS: u64 = 0x01;

@@ -7,7 +7,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
-use crate::{Error, Result};
+use crate::Result;
 
 pub type HmacSha256 = Hmac<Sha256>;
 pub type HmacSha512 = Hmac<Sha512>;
@@ -105,7 +105,12 @@ impl TrafficKeys {
             hkdf_expand_label(&secret, "key", b"", &mut key)?;
             hkdf_expand_label(&secret, "iv", b"", &mut iv)?;
         }
-        Ok(TrafficKeys { secret, key, iv, hp })
+        Ok(TrafficKeys {
+            secret,
+            key,
+            iv,
+            hp,
+        })
     }
 }
 
@@ -164,7 +169,12 @@ pub fn aes256_open(
     let mut buf = ct.to_vec();
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| err!("aes key"))?;
     cipher
-        .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, &mut buf, Tag::from_slice(tag))
+        .decrypt_in_place_detached(
+            Nonce::from_slice(nonce),
+            aad,
+            &mut buf,
+            Tag::from_slice(tag),
+        )
         .map_err(|_| err!("aes open"))?;
     Ok(buf)
 }

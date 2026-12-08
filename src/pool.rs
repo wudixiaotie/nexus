@@ -273,7 +273,12 @@ impl Reservation {
         let mut cur = self.bytes.load(Ordering::Relaxed);
         loop {
             let take = n.min(cur);
-            match self.bytes.compare_exchange_weak(cur, cur - take, Ordering::AcqRel, Ordering::Relaxed) {
+            match self.bytes.compare_exchange_weak(
+                cur,
+                cur - take,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => {
                     if take > 0 {
                         self.pool.used.fetch_sub(take, Ordering::AcqRel);

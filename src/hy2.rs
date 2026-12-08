@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::util::{self, varint_parse};
-use crate::{Error, Result};
+use crate::Result;
 
 pub const TCP_REQUEST: u64 = 0x401;
 pub const MAX_ADDR: usize = 2048;
@@ -158,7 +158,8 @@ impl Reassembly {
         if msg.frag_count == 1 {
             return Ok(Some((msg.addr, msg.data)));
         }
-        if self.slots.len() >= MAX_INCOMPLETE && !self.slots.contains_key(&(msg.session, msg.packet_id))
+        if self.slots.len() >= MAX_INCOMPLETE
+            && !self.slots.contains_key(&(msg.session, msg.packet_id))
         {
             return Err(err!("too many udp fragments"));
         }

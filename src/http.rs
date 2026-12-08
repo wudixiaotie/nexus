@@ -5,7 +5,7 @@
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::hpack::{self, Header};
-use crate::{Error, Result};
+use crate::Result;
 
 pub const PAGE: &[u8] = b"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Notes</title></head><body><h1>Notes</h1><p>Nothing else is published here.</p></body></html>";
 
@@ -145,7 +145,9 @@ async fn handle_h2_frame<W: AsyncWriteExt + Unpin>(write: &mut W, frame: &H2Fram
         }
         0x6 => {
             // PING. Echo with ACK.
-            write.write_all(&h2_frame(0x6, 0x1, 0, &frame.payload)).await?;
+            write
+                .write_all(&h2_frame(0x6, 0x1, 0, &frame.payload))
+                .await?;
         }
         0x1 => {
             let mut payload = frame.payload.as_slice();

@@ -1,10 +1,10 @@
 //! QUIC initial secrets and transport parameters.
 
+use super::{MAX_BIDI, MAX_STREAM_DATA, MAX_UNI_CLIENT};
 use crate::crypto::{self, TrafficKeys};
 use crate::timer::QUIC_IDLE_MS;
 use crate::util::{self, varint_write};
 use crate::Result;
-use super::{MAX_BIDI, MAX_DATA, MAX_STREAM_DATA, MAX_UNI_CLIENT};
 
 pub(crate) const INITIAL_SALT: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,

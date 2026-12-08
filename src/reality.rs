@@ -23,7 +23,6 @@ use crate::crypto::{self, aes256_open};
 use crate::tls::clienthello::ClientHello;
 use crate::tls::der;
 use crate::util::{self, ct_eq};
-use crate::Result;
 
 pub struct Identity {
     key: SigningKey,
@@ -59,7 +58,9 @@ pub struct Replay {
 
 impl Replay {
     pub fn new() -> Self {
-        Replay { map: HashMap::new() }
+        Replay {
+            map: HashMap::new(),
+        }
     }
 
     fn prune(&mut self, now: u64) {
@@ -154,7 +155,14 @@ mod tests {
         plain[4..8].copy_from_slice(&(now as u32).to_be_bytes());
         plain[8..16].copy_from_slice(&short_id);
 
-        let mut hello_raw = build_client_hello(&random, &[0u8; 32], &client_pk, "example.com", &[b"h2"], None);
+        let mut hello_raw = build_client_hello(
+            &random,
+            &[0u8; 32],
+            &client_pk,
+            "example.com",
+            &[b"h2"],
+            None,
+        );
         let draft = ClientHello::parse(&hello_raw).unwrap();
         let aad = draft.reality_aad();
         let shared = crypto::x25519_shared(&client_sk, &server_pk);

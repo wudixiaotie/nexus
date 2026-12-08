@@ -4,7 +4,7 @@
 //! rejected by the caller. The response header is `[0x00, 0x00]`.
 
 use crate::util::{read_u16, varint_parse};
-use crate::{Error, Result};
+use crate::Result;
 
 pub const CMD_TCP: u8 = 0x01;
 pub const CMD_UDP: u8 = 0x02;

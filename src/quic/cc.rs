@@ -8,7 +8,6 @@
 
 use std::time::Instant;
 
-
 pub(crate) struct Brutal {
     pub(crate) rate: f64,
     pub(crate) tokens: f64,
@@ -43,7 +42,10 @@ pub(crate) struct NewReno {
 
 impl NewReno {
     pub(crate) fn new() -> Self {
-        NewReno { cwnd: 10 * 1200, ssthresh: usize::MAX }
+        NewReno {
+            cwnd: 10 * 1200,
+            ssthresh: usize::MAX,
+        }
     }
 
     pub(crate) fn on_ack(&mut self, n: usize) {

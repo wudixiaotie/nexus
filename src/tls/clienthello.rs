@@ -8,9 +8,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
 
 use crate::pool::{Block, Pool};
-use crate::timer::HANDSHAKE_TIMEOUT;
 use crate::util::{read_u16, read_u24};
-use crate::{Error, Result};
+use crate::Result;
 
 pub const X25519: u16 = 0x001d;
 pub const X25519MLKEM768: u16 = 0x11ec;
@@ -296,7 +295,11 @@ pub struct IncomingHello {
 
 /// Read one ClientHello. Starts in a 4 KiB block. If a record or the
 /// handshake message does not fit, allocate one 16 KiB block and finish.
-pub async fn take_hello(sock: TcpStream, peer: SocketAddr, pool: &std::sync::Arc<Pool>) -> Result<IncomingHello> {
+pub async fn take_hello(
+    sock: TcpStream,
+    peer: SocketAddr,
+    pool: &std::sync::Arc<Pool>,
+) -> Result<IncomingHello> {
     let mut sock = sock;
     let hello = read_records(&mut sock, pool).await?;
     Ok(IncomingHello {
@@ -307,7 +310,10 @@ pub async fn take_hello(sock: TcpStream, peer: SocketAddr, pool: &std::sync::Arc
     })
 }
 
-async fn read_records(sock: &mut TcpStream, pool: &std::sync::Arc<Pool>) -> Result<(ClientHello, Vec<u8>)> {
+async fn read_records(
+    sock: &mut TcpStream,
+    pool: &std::sync::Arc<Pool>,
+) -> Result<(ClientHello, Vec<u8>)> {
     let mut block = pool
         .alloc_at_least(4096)
         .ok_or_else(|| err!("pool exhausted reading client hello"))?;
@@ -359,10 +365,9 @@ async fn read_records(sock: &mut TcpStream, pool: &std::sync::Arc<Pool>) -> Resu
         let header_at = filled;
         block = ensure_capacity(pool, block, filled, filled + 5)?;
         filled = read_at_least(sock, block.as_mut(), filled, header_at + 5).await?;
-        let rlen = u16::from_be_bytes([
-            block.as_mut()[header_at + 3],
-            block.as_mut()[header_at + 4],
-        ]) as usize;
+        let rlen =
+            u16::from_be_bytes([block.as_mut()[header_at + 3], block.as_mut()[header_at + 4]])
+                as usize;
         if rlen > 16384 {
             return Err(err!("record too large"));
         }
@@ -371,7 +376,12 @@ async fn read_records(sock: &mut TcpStream, pool: &std::sync::Arc<Pool>) -> Resu
     }
 }
 
-fn ensure_capacity(pool: &std::sync::Arc<Pool>, mut block: Block, filled: usize, need: usize) -> Result<Block> {
+fn ensure_capacity(
+    pool: &std::sync::Arc<Pool>,
+    mut block: Block,
+    filled: usize,
+    need: usize,
+) -> Result<Block> {
     if need > 16384 {
         return Err(err!("client hello does not fit in 16 KiB"));
     }
@@ -495,14 +505,23 @@ mod tests {
         let random = [3u8; 32];
         let sid = [9u8; 32];
         let share = [4u8; 32];
-        let msg = build_client_hello(&random, &sid, &share, "Example.COM", &[b"h2", b"http/1.1"], None);
+        let msg = build_client_hello(
+            &random,
+            &sid,
+            &share,
+            "Example.COM",
+            &[b"h2", b"http/1.1"],
+            None,
+        );
         let ch = ClientHello::parse(&msg).unwrap();
         assert_eq!(ch.sni.as_deref(), Some("example.com"));
         assert_eq!(ch.x25519_share(), Some(share));
         assert!(ch.offers_alpn(b"h2"));
         assert_eq!(ch.session_id, sid);
         let aad = ch.reality_aad();
-        assert!(aad[ch.session_off..ch.session_off + 32].iter().all(|b| *b == 0));
+        assert!(aad[ch.session_off..ch.session_off + 32]
+            .iter()
+            .all(|b| *b == 0));
         assert_eq!(&ch.raw[ch.session_off..ch.session_off + 4], &sid[..4]);
     }
 

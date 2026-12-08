@@ -7,7 +7,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
@@ -28,8 +28,8 @@ use crate::tls::clienthello::{self, ClientHello};
 use crate::tls::handshake::{self, ServerIdentity};
 use crate::tls::record::{read_handshake_message, TlsRead, TlsWrite};
 use crate::util::{self, ct_eq};
-use crate::vless::{self, Addr};
 use crate::vision::{self, Pad, Unpad};
+use crate::vless::{self, Addr};
 use crate::{Error, Result};
 
 pub struct Shared {
@@ -288,8 +288,20 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
         if let Some(ch) = shared.challenge.lock().await.clone() {
             if ch.domain.eq_ignore_ascii_case(&shared.domain) {
                 let key = handshake::p384_from_pkcs8(&ch.key_pkcs8)?;
-                let id = ServerIdentity::P384 { key, chain: vec![ch.cert] };
-                let _ = finish_tls(incoming.sock, incoming.prefix, &hello, &id, Some(b"acme-tls/1"), Arc::clone(&shared.vless_pool), None).await?;
+                let id = ServerIdentity::P384 {
+                    key,
+                    chain: vec![ch.cert],
+                };
+                let _ = finish_tls(
+                    incoming.sock,
+                    incoming.prefix,
+                    &hello,
+                    &id,
+                    Some(b"acme-tls/1"),
+                    Arc::clone(&shared.vless_pool),
+                    None,
+                )
+                .await?;
                 drop(permit);
                 return Ok(());
             }
@@ -317,8 +329,19 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
                 key: shared.reality.signing_key().clone(),
                 cert,
             };
-            let target = fallback_flight_len(&shared, &hello).await.max(flight_len_of_reality(&hello, &shared).await);
-            let (r, w) = finish_tls(incoming.sock, incoming.prefix, &hello, &id, None, Arc::clone(&shared.vless_pool), Some(target)).await?;
+            let target = fallback_flight_len(&shared, &hello)
+                .await
+                .max(flight_len_of_reality(&hello, &shared).await);
+            let (r, w) = finish_tls(
+                incoming.sock,
+                incoming.prefix,
+                &hello,
+                &id,
+                None,
+                Arc::clone(&shared.vless_pool),
+                Some(target),
+            )
+            .await?;
             let res = vless_session(r, w, Arc::clone(&shared)).await;
             drop(vpermit);
             return res;
@@ -328,14 +351,45 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
     }
     drop(permit);
     if shared.has_cert().await {
-        let snap = shared.cert.read().await.clone().ok_or_else(|| err!("cert"))?;
+        let snap = shared
+            .cert
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| err!("cert"))?;
         let key = handshake::p384_from_pkcs8(&snap.key_pkcs8)?;
-        let id = ServerIdentity::P384 { key, chain: snap.chain.clone() };
-        let alpn: &[u8] = if hello.offers_alpn(b"h2") { b"h2" } else { b"http/1.1" };
-        let chosen = if hello.alpn.is_empty() { None } else { Some(alpn) };
-        let target = fallback_flight_len(&shared, &hello).await.max(flight_len_of_reality(&hello, &shared).await);
-        let (r, w) = finish_tls(incoming.sock, incoming.prefix, &hello, &id, chosen, Arc::clone(&shared.vless_pool), Some(target)).await?;
-        let speak = if hello.offers_alpn(b"h2") { b"h2".as_slice() } else { b"http/1.1".as_slice() };
+        let id = ServerIdentity::P384 {
+            key,
+            chain: snap.chain.clone(),
+        };
+        let alpn: &[u8] = if hello.offers_alpn(b"h2") {
+            b"h2"
+        } else {
+            b"http/1.1"
+        };
+        let chosen = if hello.alpn.is_empty() {
+            None
+        } else {
+            Some(alpn)
+        };
+        let target = fallback_flight_len(&shared, &hello)
+            .await
+            .max(flight_len_of_reality(&hello, &shared).await);
+        let (r, w) = finish_tls(
+            incoming.sock,
+            incoming.prefix,
+            &hello,
+            &id,
+            chosen,
+            Arc::clone(&shared.vless_pool),
+            Some(target),
+        )
+        .await?;
+        let speak = if hello.offers_alpn(b"h2") {
+            b"h2".as_slice()
+        } else {
+            b"http/1.1".as_slice()
+        };
         return serve_page(speak, r, w).await;
     }
     Ok(())
@@ -348,9 +402,20 @@ async fn fallback_flight_len(shared: &Shared, hello: &ClientHello) -> usize {
     let Ok(key) = handshake::p384_from_pkcs8(&snap.key_pkcs8) else {
         return crate::tls::FALLBACK_FLIGHT_TARGET;
     };
-    let id = ServerIdentity::P384 { key, chain: snap.chain.clone() };
-    let alpn: &[u8] = if hello.offers_alpn(b"h2") { b"h2" } else { b"http/1.1" };
-    let chosen = if hello.alpn.is_empty() { None } else { Some(alpn) };
+    let id = ServerIdentity::P384 {
+        key,
+        chain: snap.chain.clone(),
+    };
+    let alpn: &[u8] = if hello.offers_alpn(b"h2") {
+        b"h2"
+    } else {
+        b"http/1.1"
+    };
+    let chosen = if hello.alpn.is_empty() {
+        None
+    } else {
+        Some(alpn)
+    };
     handshake::accept(hello, &id, chosen, None)
         .map(|f| f.handshake_flight.len())
         .unwrap_or(crate::tls::FALLBACK_FLIGHT_TARGET)
@@ -377,11 +442,14 @@ async fn finish_tls(
     pad_to: Option<usize>,
 ) -> Result<(TlsRead, TlsWrite)> {
     let flight = handshake::accept(hello, id, alpn, None)?;
-    let target = pad_to.unwrap_or(flight.handshake_flight.len()).max(flight.handshake_flight.len());
+    let target = pad_to
+        .unwrap_or(flight.handshake_flight.len())
+        .max(flight.handshake_flight.len());
     let (rh, mut wh) = sock.into_split();
     write_plain(&mut wh, &flight.server_hello).await?;
     let mut w = TlsWrite::new(wh, flight.server_hs);
-    w.write_handshake_flight_padded(&flight.handshake_flight, target).await?;
+    w.write_handshake_flight_padded(&flight.handshake_flight, target)
+        .await?;
     let mut r = TlsRead::new(rh, flight.client_hs, prefix, pool);
     let fin = read_handshake_message(&mut r).await?;
     handshake::verify_client_finished(&flight.client_hs.secret, &flight.transcript_hash, &fin)?;
@@ -414,7 +482,8 @@ async fn vless_session(mut read: TlsRead, mut write: TlsWrite, shared: Arc<Share
         match vless::parse(&buf)? {
             Some(r) => break r,
             None => {
-                let chunk = tokio::time::timeout(Duration::from_secs(15), read.read_some()).await
+                let chunk = tokio::time::timeout(Duration::from_secs(15), read.read_some())
+                    .await
                     .map_err(|_| err!("vless timeout"))??;
                 buf.extend_from_slice(&chunk);
             }
@@ -427,7 +496,10 @@ async fn vless_session(mut read: TlsRead, mut write: TlsWrite, shared: Arc<Share
         return Err(err!("unsupported flow"));
     }
     let users = shared.users.read().await;
-    let user = users.iter().find(|u| ct_eq(&u.uuid, &req.uuid)).ok_or_else(|| err!("vless user"))?;
+    let user = users
+        .iter()
+        .find(|u| ct_eq(&u.uuid, &req.uuid))
+        .ok_or_else(|| err!("vless user"))?;
     let uuid = user.uuid;
     drop(users);
     let host = match &req.addr {
@@ -552,7 +624,9 @@ async fn relay(
     let idle_task = async {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
-            if millis().saturating_sub(idle.load(Ordering::Relaxed)) > IDLE_TIMEOUT.as_millis() as u64 {
+            if millis().saturating_sub(idle.load(Ordering::Relaxed))
+                > IDLE_TIMEOUT.as_millis() as u64
+            {
                 break;
             }
         }
@@ -574,7 +648,10 @@ fn shared_buf() -> Vec<u8> {
 
 fn millis() -> u64 {
     use std::time::SystemTime;
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 async fn serve_page(alpn: &[u8], mut read: TlsRead, mut write: TlsWrite) -> Result<()> {
@@ -617,7 +694,9 @@ async fn serve_page(alpn: &[u8], mut read: TlsRead, mut write: TlsWrite) -> Resu
                     (b"content-type", b"text/html; charset=utf-8"),
                     (b"content-length", PAGE.len().to_string().as_bytes()),
                 ]));
-                write.write_all(&h2_frame(0x1, 0x04, stream, &block)).await?;
+                write
+                    .write_all(&h2_frame(0x1, 0x04, stream, &block))
+                    .await?;
                 write.write_all(&h2_frame(0x0, 0x01, stream, PAGE)).await?;
                 return Ok(());
             }
@@ -659,7 +738,8 @@ async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()
         let mut b = crate::h3::uni_stream_header(0);
         b.extend(crate::h3::settings_frame());
         b
-    }).await?;
+    })
+    .await?;
     send_uni(&session.egress, 7, &crate::h3::uni_stream_header(0x02)).await?;
     send_uni(&session.egress, 11, &crate::h3::uni_stream_header(0x03)).await?;
     let authed = Arc::new(AtomicBool::new(false));
@@ -731,7 +811,9 @@ impl Hy2Udp {
                 Err(_) => return,
             }
         };
-        let Some((addr, payload)) = assembled else { return };
+        let Some((addr, payload)) = assembled else {
+            return;
+        };
         if self.ensure_socket(session, &addr).await.is_err() {
             return;
         }
@@ -780,7 +862,9 @@ impl Hy2Udp {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 1500];
                 loop {
-                    let Ok(n) = reader.recv(&mut buf).await else { break };
+                    let Ok(n) = reader.recv(&mut buf).await else {
+                        break;
+                    };
                     if n == 0 {
                         break;
                     }
@@ -792,7 +876,9 @@ impl Hy2Udp {
                         addr: addr_owned.clone(),
                         data: buf[..n].to_vec(),
                     };
-                    let _ = egress.send(Egress::Datagram(crate::hy2::encode_udp(&msg))).await;
+                    let _ = egress
+                        .send(Egress::Datagram(crate::hy2::encode_udp(&msg)))
+                        .await;
                 }
             });
             self.inner.lock().await.socks.insert(
@@ -809,7 +895,13 @@ impl Hy2Udp {
 }
 
 async fn send_uni(tx: &tokio::sync::mpsc::Sender<Egress>, id: u64, data: &[u8]) -> Result<()> {
-    tx.send(Egress::Stream { id, data: data.to_vec(), fin: false }).await.map_err(|_| err!("egress"))?;
+    tx.send(Egress::Stream {
+        id,
+        data: data.to_vec(),
+        fin: false,
+    })
+    .await
+    .map_err(|_| err!("egress"))?;
     Ok(())
 }
 
@@ -822,7 +914,9 @@ async fn hy2_bidi(
 ) -> Result<()> {
     let mut buf = Vec::new();
     while buf.len() < 1 {
-        let Some(chunk) = stream.recv.recv().await else { return Ok(()) };
+        let Some(chunk) = stream.recv.recv().await else {
+            return Ok(());
+        };
         buf.extend_from_slice(&chunk.data);
         if chunk.fin {
             break;
@@ -837,14 +931,23 @@ async fn hy2_bidi(
         while !authed.load(Ordering::Acquire) {
             if start.elapsed() > Duration::from_secs(5) {
                 let resp = crate::hy2::encode_tcp_response(0x01, "unauthorized", &[]);
-                egress.send(Egress::Stream { id: stream.id, data: resp, fin: true }).await.ok();
+                egress
+                    .send(Egress::Stream {
+                        id: stream.id,
+                        data: resp,
+                        fin: true,
+                    })
+                    .await
+                    .ok();
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // Wait until more bytes arrive, then proxy.
         while crate::hy2::parse_tcp_request(&buf)?.is_none() {
-            let Some(chunk) = stream.recv.recv().await else { return Ok(()) };
+            let Some(chunk) = stream.recv.recv().await else {
+                return Ok(());
+            };
             buf.extend_from_slice(&chunk.data);
             if buf.len() > 8192 {
                 return Err(err!("hy2 request"));
@@ -855,12 +958,26 @@ async fn hy2_bidi(
         match connect_out(&shared, host, port).await {
             Ok(dest) => {
                 let resp = crate::hy2::encode_tcp_response(0x00, "", &util::random::<8>());
-                egress.send(Egress::Stream { id: stream.id, data: resp, fin: false }).await.map_err(|_| err!("egress"))?;
+                egress
+                    .send(Egress::Stream {
+                        id: stream.id,
+                        data: resp,
+                        fin: false,
+                    })
+                    .await
+                    .map_err(|_| err!("egress"))?;
                 relay_quic(stream, dest, req.consumed, buf, egress).await?;
             }
             Err(e) => {
                 let resp = crate::hy2::encode_tcp_response(0x01, &e.0, &[]);
-                egress.send(Egress::Stream { id: stream.id, data: resp, fin: true }).await.ok();
+                egress
+                    .send(Egress::Stream {
+                        id: stream.id,
+                        data: resp,
+                        fin: true,
+                    })
+                    .await
+                    .ok();
             }
         }
         return Ok(());
@@ -873,7 +990,9 @@ async fn hy2_bidi(
         if let Ok(Some(h)) = crate::h3::parse_headers(&buf) {
             break h;
         }
-        let Some(chunk) = stream.recv.recv().await else { return Ok(()) };
+        let Some(chunk) = stream.recv.recv().await else {
+            return Ok(());
+        };
         buf.extend_from_slice(&chunk.data);
         if buf.len() > 16384 {
             return Err(err!("h3 headers"));
@@ -885,7 +1004,9 @@ async fn hy2_bidi(
     let cc = crate::hpack::header(&headers.headers, "hysteria-cc-rx").unwrap_or(b"0");
     let ok = method == b"POST" && path == b"/auth" && {
         let s = String::from_utf8_lossy(authz);
-        let Some((name, pass)) = s.split_once(':') else { return serve_h3_404(&egress, stream.id).await };
+        let Some((name, pass)) = s.split_once(':') else {
+            return serve_h3_404(&egress, stream.id).await;
+        };
         let users = shared.users.read().await;
         users.iter().any(|u| u.name == name && u.password == pass)
     };
@@ -903,14 +1024,24 @@ async fn hy2_bidi(
                 if rate > 0 {
                     egress.send(Egress::Rate(rate)).await.ok();
                 }
-                let pad: String = util::random::<12>().iter().map(|b| (b'a' + (b % 26)) as char).collect();
+                let pad: String = util::random::<12>()
+                    .iter()
+                    .map(|b| (b'a' + (b % 26)) as char)
+                    .collect();
                 let hdr = crate::h3::headers_frame(&[
                     (b":status", b"233"),
                     (b"hysteria-udp", b"true"),
                     (b"hysteria-cc-rx", b"auto"),
                     (b"hysteria-padding", pad.as_bytes()),
                 ]);
-                egress.send(Egress::Stream { id, data: hdr, fin: true }).await.ok();
+                egress
+                    .send(Egress::Stream {
+                        id,
+                        data: hdr,
+                        fin: true,
+                    })
+                    .await
+                    .ok();
             }
             Err(_) => {
                 if authed.load(Ordering::Acquire) {
@@ -921,7 +1052,14 @@ async fn hy2_bidi(
                         (b"hysteria-cc-rx", b"auto"),
                         (b"hysteria-padding", b"x"),
                     ]);
-                    egress.send(Egress::Stream { id, data: hdr, fin: true }).await.ok();
+                    egress
+                        .send(Egress::Stream {
+                            id,
+                            data: hdr,
+                            fin: true,
+                        })
+                        .await
+                        .ok();
                 } else {
                     serve_h3_404(&egress, stream.id).await?;
                 }
@@ -942,7 +1080,14 @@ async fn serve_h3_404(egress: &tokio::sync::mpsc::Sender<Egress>, id: u64) -> Re
     let data = crate::h3::data_frame(PAGE);
     let mut body = hdr;
     body.extend(data);
-    egress.send(Egress::Stream { id, data: body, fin: true }).await.map_err(|_| err!("egress"))?;
+    egress
+        .send(Egress::Stream {
+            id,
+            data: body,
+            fin: true,
+        })
+        .await
+        .map_err(|_| err!("egress"))?;
     Ok(())
 }
 
@@ -974,10 +1119,23 @@ async fn relay_quic(
         loop {
             let n = dr.read(&mut buf).await?;
             if n == 0 {
-                let _ = egress.send(Egress::Stream { id, data: Vec::new(), fin: true }).await;
+                let _ = egress
+                    .send(Egress::Stream {
+                        id,
+                        data: Vec::new(),
+                        fin: true,
+                    })
+                    .await;
                 break;
             }
-            egress.send(Egress::Stream { id, data: buf[..n].to_vec(), fin: false }).await.map_err(|_| err!("egress"))?;
+            egress
+                .send(Egress::Stream {
+                    id,
+                    data: buf[..n].to_vec(),
+                    fin: false,
+                })
+                .await
+                .map_err(|_| err!("egress"))?;
         }
         Ok::<(), Error>(())
     };

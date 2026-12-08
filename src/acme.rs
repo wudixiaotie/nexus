@@ -19,7 +19,7 @@ use crate::guard::Guard;
 use crate::tls::der::{self, Alg, CertSpec, Spki};
 use crate::tls::handshake::{self, p384_from_pkcs8, p384_to_pkcs8, p384_xy};
 use crate::util::{self, b64url_decode, b64url_encode};
-use crate::{Error, Result};
+use crate::Result;
 
 #[derive(Clone)]
 pub struct ChallengeCert {
@@ -61,9 +61,20 @@ pub async fn issue(
     let (host, port, path_prefix) = parse_https(directory)?;
     let resolver = Resolver::from_system();
     let guard = Guard::collect(allow_loopback);
-    let dir_json = http_json(&resolver, &guard, &host, port, "GET", &path_prefix, None, &[]).await?;
+    let dir_json = http_json(
+        &resolver,
+        &guard,
+        &host,
+        port,
+        "GET",
+        &path_prefix,
+        None,
+        &[],
+    )
+    .await?;
     let new_nonce = json_str(&dir_json, "newNonce").ok_or_else(|| err!("directory newNonce"))?;
-    let new_account = json_str(&dir_json, "newAccount").ok_or_else(|| err!("directory newAccount"))?;
+    let new_account =
+        json_str(&dir_json, "newAccount").ok_or_else(|| err!("directory newAccount"))?;
     let new_order = json_str(&dir_json, "newOrder").ok_or_else(|| err!("directory newOrder"))?;
     let mut nonce = fetch_nonce(&resolver, &guard, &host, port, new_nonce).await?;
 
@@ -101,12 +112,27 @@ pub async fn issue(
         .or_else(|| first_string_after(&order_json, "authorizations"))
         .ok_or_else(|| err!("order authorizations"))?
         .to_string();
-    let finalize = json_str(&order_json, "finalize").ok_or_else(|| err!("order finalize"))?.to_string();
+    let finalize = json_str(&order_json, "finalize")
+        .ok_or_else(|| err!("order finalize"))?
+        .to_string();
 
-    let authz = http_json(&resolver, &guard, &host, port, "POST", &authz_path(&host, &authz_url)?, Some((&key, kid.as_str(), &mut nonce)), &[]).await?;
+    let authz = http_json(
+        &resolver,
+        &guard,
+        &host,
+        port,
+        "POST",
+        &authz_path(&host, &authz_url)?,
+        Some((&key, kid.as_str(), &mut nonce)),
+        &[],
+    )
+    .await?;
     // authz GET is actually POST-as-GET. http_json with an account does that.
     let _ = authz;
-    let authz_json = post_as_get(&resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce).await?;
+    let authz_json = post_as_get(
+        &resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce,
+    )
+    .await?;
     // A reused authorization is already valid. Posting to its challenge is an error.
     if !json_status(&authz_json, "valid") {
         let token = challenge_field(&authz_json, "token").ok_or_else(|| err!("challenge token"))?;
@@ -141,7 +167,10 @@ pub async fn issue(
 
         for _ in 0..30 {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let body = post_as_get(&resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce).await?;
+            let body = post_as_get(
+                &resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce,
+            )
+            .await?;
             if json_status(&body, "valid") {
                 break;
             }
@@ -151,7 +180,10 @@ pub async fn issue(
             }
         }
         if !json_status(
-            &post_as_get(&resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce).await?,
+            &post_as_get(
+                &resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce,
+            )
+            .await?,
             "valid",
         ) {
             *challenge.lock().await = None;
@@ -200,7 +232,10 @@ pub async fn issue(
             break;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let body = post_as_get(&resolver, &guard, &host, port, &order_url, &key, &kid, &mut nonce).await?;
+        let body = post_as_get(
+            &resolver, &guard, &host, port, &order_url, &key, &kid, &mut nonce,
+        )
+        .await?;
         if let Some(u) = json_str(&body, "certificate") {
             cert_url = Some(u.to_string());
         }
@@ -210,26 +245,30 @@ pub async fn issue(
         }
     }
     let cert_url = cert_url.ok_or_else(|| err!("no certificate url"))?;
-    let pem = post_as_get(&resolver, &guard, &host, port, &cert_url, &key, &kid, &mut nonce).await?;
+    let pem = post_as_get(
+        &resolver, &guard, &host, port, &cert_url, &key, &kid, &mut nonce,
+    )
+    .await?;
     *challenge.lock().await = None;
     let chain = if pem.contains("BEGIN CERTIFICATE") {
         der::pem_certs(&pem)?
     } else {
         vec![b64url_decode(pem.trim()).or_else(|_| util::b64_decode(pem.trim()))?]
     };
-    let (nb, na) = cert_times(chain.first().map(Vec::as_slice).unwrap_or(&[])).unwrap_or((
-        util::now_unix(),
-        util::now_unix() + 90 * 24 * 3600,
-    ));
-    let _ = (Alg::EcdsaP384, CertSpec {
-        serial: &[1],
-        not_before: nb,
-        not_after: na,
-        spki: &spki,
-        alg: Alg::EcdsaP384,
-        dns: &[domain],
-        acme: None,
-    });
+    let (nb, na) = cert_times(chain.first().map(Vec::as_slice).unwrap_or(&[]))
+        .unwrap_or((util::now_unix(), util::now_unix() + 90 * 24 * 3600));
+    let _ = (
+        Alg::EcdsaP384,
+        CertSpec {
+            serial: &[1],
+            not_before: nb,
+            not_after: na,
+            spki: &spki,
+            alg: Alg::EcdsaP384,
+            dns: &[domain],
+            acme: None,
+        },
+    );
     Ok(Issued {
         account_pkcs8: account,
         chain,
@@ -258,9 +297,7 @@ fn jws(
 ) -> Result<Vec<u8>> {
     let (x, y) = p384_xy(key);
     let protected = if let Some(kid) = kid {
-        format!(
-            r#"{{"alg":"ES384","kid":"{kid}","nonce":"{nonce}","url":"{url}"}}"#
-        )
+        format!(r#"{{"alg":"ES384","kid":"{kid}","nonce":"{nonce}","url":"{url}"}}"#)
     } else {
         format!(
             r#"{{"alg":"ES384","jwk":{{"crv":"P-384","kty":"EC","x":"{}","y":"{}"}},"nonce":"{nonce}","url":"{url}"}}"#,
@@ -292,7 +329,18 @@ async fn post_jws(
     nonce: &str,
     payload: &str,
 ) -> Result<(Option<String>, String)> {
-    let (body, nonce, loc) = post_jws_body(resolver, guard, host, port, url, key, kid, nonce, payload.as_bytes()).await?;
+    let (body, nonce, loc) = post_jws_body(
+        resolver,
+        guard,
+        host,
+        port,
+        url,
+        key,
+        kid,
+        nonce,
+        payload.as_bytes(),
+    )
+    .await?;
     let _ = body;
     Ok((loc, nonce))
 }
@@ -312,9 +360,17 @@ async fn post_jws_body(
     let mut nonce = nonce.to_string();
     for _ in 0..6 {
         let body = jws(key, url, &nonce, kid, payload)?;
-        let (status, headers, resp) = https(resolver, guard, host, port, "POST", &path, &[
-            ("Content-Type", "application/jose+json"),
-        ], &body).await?;
+        let (status, headers, resp) = https(
+            resolver,
+            guard,
+            host,
+            port,
+            "POST",
+            &path,
+            &[("Content-Type", "application/jose+json")],
+            &body,
+        )
+        .await?;
         let new_nonce = header(&headers, "replay-nonce").unwrap_or_default();
         let text = String::from_utf8_lossy(&resp);
         if status == 400 && text.contains("badNonce") && !new_nonce.is_empty() {
@@ -343,12 +399,19 @@ async fn post_as_get(
     kid: &str,
     nonce: &mut String,
 ) -> Result<String> {
-    let (body, next, _) = post_jws_body(resolver, guard, host, port, url, key, Some(kid), nonce, b"").await?;
+    let (body, next, _) =
+        post_jws_body(resolver, guard, host, port, url, key, Some(kid), nonce, b"").await?;
     *nonce = next;
     Ok(body)
 }
 
-async fn fetch_nonce(resolver: &Resolver, guard: &Guard, host: &str, port: u16, url: &str) -> Result<String> {
+async fn fetch_nonce(
+    resolver: &Resolver,
+    guard: &Guard,
+    host: &str,
+    port: u16,
+    url: &str,
+) -> Result<String> {
     let path = url_path(host, url)?;
     let (_status, headers, _) = https(resolver, guard, host, port, "HEAD", &path, &[], &[]).await?;
     header(&headers, "replay-nonce").ok_or_else(|| err!("newNonce"))
@@ -412,7 +475,8 @@ async fn https_on(
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| err!("sni"))?;
+    let name =
+        rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| err!("sni"))?;
     let mut conn = rustls::ClientConnection::new(Arc::new(config), name)?;
     let mut sock = sock;
     drive_handshake(&mut conn, &mut sock).await?;
@@ -454,7 +518,11 @@ async fn drive_handshake(conn: &mut rustls::ClientConnection, sock: &mut TcpStre
     Ok(())
 }
 
-async fn write_tls(conn: &mut rustls::ClientConnection, sock: &mut TcpStream, data: &[u8]) -> Result<()> {
+async fn write_tls(
+    conn: &mut rustls::ClientConnection,
+    sock: &mut TcpStream,
+    data: &[u8],
+) -> Result<()> {
     let mut off = 0;
     while off < data.len() {
         let n = conn.writer().write(&data[off..])?;
@@ -468,7 +536,10 @@ async fn write_tls(conn: &mut rustls::ClientConnection, sock: &mut TcpStream, da
     Ok(())
 }
 
-async fn read_tls_all(conn: &mut rustls::ClientConnection, sock: &mut TcpStream) -> Result<Vec<u8>> {
+async fn read_tls_all(
+    conn: &mut rustls::ClientConnection,
+    sock: &mut TcpStream,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -493,7 +564,12 @@ fn parse_http(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
     let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| err!("http"))?;
     let mut lines = head.lines();
     let status_line = lines.next().ok_or_else(|| err!("status"))?;
-    let status = status_line.split_whitespace().nth(1).unwrap_or("0").parse::<u16>().unwrap_or(0);
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse::<u16>()
+        .unwrap_or(0);
     let mut headers = Vec::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -510,11 +586,16 @@ fn parse_http(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
 }
 
 fn header(headers: &[(String, String)], name: &str) -> Option<String> {
-    headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.clone())
 }
 
 fn parse_https(url: &str) -> Result<(String, u16, String)> {
-    let rest = url.strip_prefix("https://").ok_or_else(|| err!("acme url"))?;
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| err!("acme url"))?;
     let (hostport, path) = rest.split_once('/').unwrap_or((rest, ""));
     let path = format!("/{path}");
     let (host, port) = if let Some((h, p)) = hostport.split_once(':') {
@@ -587,7 +668,10 @@ fn json_status(body: &str, status: &str) -> bool {
 fn json_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let pat = format!("\"{key}\"");
     let i = json.find(&pat)?;
-    let rest = json[i + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = json[i + pat.len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
     let rest = rest.strip_prefix('"')?;
     let end = rest.find('"')?;
     Some(&rest[..end])
@@ -694,7 +778,14 @@ mod tests {
     #[test]
     fn jws_is_three_part() {
         let key = p384::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-        let body = jws(&key, "https://example.com/acme/new-acct", "nonce", None, b"{}").unwrap();
+        let body = jws(
+            &key,
+            "https://example.com/acme/new-acct",
+            "nonce",
+            None,
+            b"{}",
+        )
+        .unwrap();
         let s = String::from_utf8(body).unwrap();
         assert!(s.contains("\"protected\""));
         assert!(s.contains("\"payload\""));

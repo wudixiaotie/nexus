@@ -8,14 +8,29 @@ use crate::Result;
 pub(crate) enum Frame {
     Padding,
     Ping,
-    Ack { ranges: Vec<(u64, u64)> },
-    Crypto { offset: u64, data: Vec<u8> },
-    Stream { id: u64, offset: u64, data: Vec<u8>, fin: bool },
+    Ack {
+        ranges: Vec<(u64, u64)>,
+    },
+    Crypto {
+        offset: u64,
+        data: Vec<u8>,
+    },
+    Stream {
+        id: u64,
+        offset: u64,
+        data: Vec<u8>,
+        fin: bool,
+    },
     MaxData(u64),
-    MaxStreamData { id: u64, max: u64 },
+    MaxStreamData {
+        id: u64,
+        max: u64,
+    },
     HandshakeDone,
     Datagram(Vec<u8>),
-    Close { code: u64 },
+    Close {
+        code: u64,
+    },
     Other,
 }
 
@@ -78,7 +93,12 @@ pub(crate) fn parse_frames(mut buf: &[u8]) -> Result<Vec<Frame>> {
             } else {
                 (buf[i..].to_vec(), buf.len() - i)
             };
-            out.push(Frame::Stream { id, offset, data, fin });
+            out.push(Frame::Stream {
+                id,
+                offset,
+                data,
+                fin,
+            });
             buf = &buf[i + nlen..];
             continue;
         }
@@ -230,7 +250,12 @@ pub(crate) fn encode_frames(frames: &[Frame]) -> Vec<u8> {
                 util::varint_push(&mut o, data.len() as u64);
                 o.extend_from_slice(data);
             }
-            Frame::Stream { id, offset, data, fin } => {
+            Frame::Stream {
+                id,
+                offset,
+                data,
+                fin,
+            } => {
                 let mut ty = 0x08 | 0x04 | 0x02;
                 if *fin {
                     ty |= 0x01;

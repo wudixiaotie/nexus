@@ -4,10 +4,10 @@
 //! after 100 ms. The connection requeues that packet's CRYPTO and STREAM
 //! frames. This is a simplified RFC 9002 timer, not a full PTO implementation.
 
-use std::collections::VecDeque;
-use std::time::Instant;
 use super::frame::Frame;
 use crate::crypto::TrafficKeys;
+use std::collections::VecDeque;
+use std::time::Instant;
 
 pub(crate) struct Sent {
     pub(crate) pn: u64,

@@ -9,7 +9,7 @@ use crate::crypto::{self, TrafficKeys};
 use crate::tls::clienthello::ClientHello;
 use crate::tls::der::{self, Alg, CertSpec, Spki};
 use crate::util;
-use crate::{Error, Result};
+use crate::Result;
 
 pub const SIG_ECDSA_P384: u16 = 0x0503;
 pub const SIG_ED25519: u16 = 0x0807;
@@ -99,7 +99,8 @@ pub fn accept(
     flight.extend_from_slice(&fin);
     let transcript_hash: [u8; 32] = hash_of(&th);
 
-    let (client_ap_secret, server_ap_secret) = application_secrets(&shared, &ch_sh, &transcript_hash)?;
+    let (client_ap_secret, server_ap_secret) =
+        application_secrets(&shared, &ch_sh, &transcript_hash)?;
     let server_ap = TrafficKeys::from_secret(server_ap_secret, quic_params.is_some())?;
     let client_ap = TrafficKeys::from_secret(client_ap_secret, quic_params.is_some())?;
 
@@ -289,7 +290,11 @@ pub fn finished_verify(secret: &[u8; 32], transcript_hash: &[u8; 32]) -> Result<
 }
 
 /// P-384 self-signed leaf used by tests and by the tls-alpn-01 challenge.
-pub fn self_signed_p384(dns: &str, acme: Option<[u8; 32]>, seconds: u64) -> Result<(p384::ecdsa::SigningKey, Vec<u8>, u64, u64)> {
+pub fn self_signed_p384(
+    dns: &str,
+    acme: Option<[u8; 32]>,
+    seconds: u64,
+) -> Result<(p384::ecdsa::SigningKey, Vec<u8>, u64, u64)> {
     let key = p384::ecdsa::SigningKey::random(&mut rand_core::OsRng);
     let (x, y) = p384_xy(&key);
     let spki = Spki::P384 { x, y };
@@ -369,7 +374,8 @@ mod tests {
 
     #[test]
     fn rejects_missing_share() {
-        let mut msg = build_client_hello(&[1u8; 32], &[2u8; 32], &[3u8; 32], "example.com", &[], None);
+        let mut msg =
+            build_client_hello(&[1u8; 32], &[2u8; 32], &[3u8; 32], "example.com", &[], None);
         // Corrupt the key share group so the parser still succeeds but the
         // share is not X25519. Easier: parse then clear shares via a rebuild
         // that we then edit. Build and replace group id 0x001d with 0x0017.
