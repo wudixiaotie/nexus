@@ -21,7 +21,7 @@
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --side-w: 280px;
-  --thread: 42rem;
+  --thread: 100%;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: 100%; }
@@ -91,7 +91,7 @@ img { max-width: 100%; display: block; }
 }
 #login button[type="submit"]:active { transform: translateY(1px); }
 
-#app { display: none; height: 100dvh; min-height: 0; }
+#app { display: none; width: 100%; height: 100dvh; min-height: 0; }
 #overlay {
   position: fixed; inset: 0;
   background: rgba(0,0,0,.48);
@@ -114,6 +114,7 @@ img { max-width: 100%; display: block; }
 }
 #sidebar.open { transform: none; }
 .side-top { padding: 16px 14px 8px; }
+.side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .brand { font-family: var(--serif); font-size: 22px; letter-spacing: -.03em; }
 #newchat {
   margin-top: 14px;
@@ -153,7 +154,7 @@ img { max-width: 100%; display: block; }
 }
 #logout { margin-top: 10px; color: var(--muted); font-size: 13px; height: 36px; }
 
-.main { height: 100dvh; min-width: 0; display: flex; flex-direction: column; }
+.main { flex: 1; min-width: 0; min-height: 0; height: 100%; display: flex; flex-direction: column; }
 #topbar {
   height: calc(52px + env(safe-area-inset-top));
   padding: env(safe-area-inset-top) 8px 0;
@@ -289,7 +290,10 @@ img { max-width: 100%; display: block; }
   #sidebar { position: relative; transform: none; width: var(--side-w); flex-shrink: 0; }
   #overlay { display: none !important; }
   .menu { display: none; }
+  #app.side-hidden .menu { display: grid; }
+  #app.side-hidden #sidebar { display: none; }
   #topbar { padding-left: 22px; }
+  #app.side-hidden #topbar { padding-left: 8px; }
   #messages { padding: 12px 28px; }
   .dock { padding: 0 24px 18px; }
 }
@@ -325,7 +329,12 @@ img { max-width: 100%; display: block; }
   <div id="overlay" onclick="closeDrawer()"></div>
   <aside id="sidebar">
     <div class="side-top">
-      <div class="brand">Nexus</div>
+      <div class="side-head">
+        <div class="brand">Nexus</div>
+        <button class="iconbtn" type="button" onclick="toggleSidebar()" aria-label="隐藏列表">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 3.5h12v11H3zM7 3.5v11"/></svg>
+        </button>
+      </div>
       <button id="newchat" type="button" onclick="newChat()">新对话</button>
     </div>
     <div id="conversations"></div>
@@ -407,10 +416,20 @@ function closeDrawer() {
   document.getElementById("sidebar").classList.remove("open");
   document.getElementById("overlay").classList.remove("show");
 }
+function applySavedSide() {
+  const hidden = !narrow() && localStorage.getItem("nexus_side") === "hidden";
+  document.getElementById("app").classList.toggle("side-hidden", hidden);
+}
 function toggleSidebar() {
-  if (!narrow()) return;
-  document.getElementById("sidebar").classList.toggle("open");
-  document.getElementById("overlay").classList.toggle("show");
+  if (narrow()) {
+    document.getElementById("sidebar").classList.toggle("open");
+    document.getElementById("overlay").classList.toggle("show");
+    return;
+  }
+  const app = document.getElementById("app");
+  const hidden = !app.classList.contains("side-hidden");
+  app.classList.toggle("side-hidden", hidden);
+  localStorage.setItem("nexus_side", hidden ? "hidden" : "open");
 }
 function setTitle(t) { document.getElementById("topTitle").textContent = t || "Nexus"; }
 function autoResize(el) {
@@ -910,9 +929,13 @@ async function send() {
   }
 }
 
-window.matchMedia("(max-width: 899px)").addEventListener("change", function (e) { if (!e.matches) closeDrawer(); });
+window.matchMedia("(max-width: 899px)").addEventListener("change", function (e) {
+  if (!e.matches) closeDrawer();
+  applySavedSide();
+});
 document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeDrawer(); });
 trySession();
+applySavedSide();
 </script>
 </body>
 </html>
