@@ -220,13 +220,14 @@ async fn acme_loop(shared: Arc<Shared>, udp_addr: SocketAddr) {
                 }
                 Err(e) => {
                     failures += 1;
-                    ::log::error!("acme: {e}");
-                    tokio::time::sleep(crate::timer::acme_backoff(failures)).await;
+                    let wait = crate::timer::acme_backoff(failures);
+                    ::log::error!("acme: {e}; backoff {}s", wait.as_secs());
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
             }
         }
-        tokio::time::sleep(crate::timer::ACME_CHECK).await;
+        tokio::time::sleep(crate::timer::acme_check_interval()).await;
     }
 }
 

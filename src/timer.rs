@@ -20,14 +20,8 @@ pub const ACME_CHECK: Duration = Duration::from_secs(6 * 60 * 60);
 pub const REPLAY_TTL_SECS: u64 = 120;
 
 /// Backoff after a failed ACME order: 1h, 2h, 4h, 8h, then 12h repeating.
-/// True when the wall clock is before this binary was compiled. Reality's
-/// ±60 s check and ACME both fail closed on a clock that far off.
-pub fn clock_looks_wrong(now: u64) -> bool {
-    let built = option_env!("NEXUS_BUILD_UNIX").unwrap_or("0");
-    let built = built.parse::<u64>().unwrap_or(0);
-    now < built
-}
-
+/// `NEXUS_ACME_BACKOFF_DIV` shortens that schedule for a local test. Unset, the
+/// divisor is 1 and the hours above are what the daemon sleeps.
 pub fn acme_backoff(failures: u32) -> Duration {
     let hours = match failures {
         0 | 1 => 1,
@@ -36,7 +30,34 @@ pub fn acme_backoff(failures: u32) -> Duration {
         4 => 8,
         _ => 12,
     };
-    Duration::from_secs(hours * 60 * 60)
+    let div = std::env::var("NEXUS_ACME_BACKOFF_DIV")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|d| *d > 0)
+        .unwrap_or(1);
+    Duration::from_secs((hours * 60 * 60 / div).max(1))
+}
+
+/// How often a healthy certificate is rechecked. `NEXUS_ACME_CHECK_SECS`
+/// overrides the 6 hour default so a short-lived Pebble certificate can be
+/// renewed in a test.
+pub fn acme_check_interval() -> Duration {
+    if let Ok(s) = std::env::var("NEXUS_ACME_CHECK_SECS") {
+        if let Ok(n) = s.parse::<u64>() {
+            if n > 0 {
+                return Duration::from_secs(n);
+            }
+        }
+    }
+    ACME_CHECK
+}
+
+/// True when the wall clock is before this binary was compiled. Reality's
+/// ±60 s check and ACME both fail closed on a clock that far off.
+pub fn clock_looks_wrong(now: u64) -> bool {
+    let built = option_env!("NEXUS_BUILD_UNIX").unwrap_or("0");
+    let built = built.parse::<u64>().unwrap_or(0);
+    now < built
 }
 
 #[cfg(test)]

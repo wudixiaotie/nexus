@@ -83,7 +83,7 @@ pub async fn issue(
     let kid = kid.ok_or_else(|| err!("account location"))?;
 
     let order_body = format!(r#"{{"identifiers":[{{"type":"dns","value":"{domain}"}}]}}"#);
-    let (order_json, nonce2, _) = post_jws_body(
+    let (order_json, nonce2, order_loc) = post_jws_body(
         &resolver,
         &guard,
         &host,
@@ -96,6 +96,7 @@ pub async fn issue(
     )
     .await?;
     nonce = nonce2;
+    let order_url = order_loc.ok_or_else(|| err!("order location"))?;
     let authz_url = json_str(&order_json, "authorizations")
         .or_else(|| first_string_after(&order_json, "authorizations"))
         .ok_or_else(|| err!("order authorizations"))?
@@ -106,46 +107,55 @@ pub async fn issue(
     // authz GET is actually POST-as-GET. http_json with an account does that.
     let _ = authz;
     let authz_json = post_as_get(&resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce).await?;
-    let token = json_str(&authz_json, "token").ok_or_else(|| err!("challenge token"))?;
-    let chall_url = challenge_url(&authz_json).ok_or_else(|| err!("tls-alpn-01 url"))?;
+    // A reused authorization is already valid. Posting to its challenge is an error.
+    if !json_status(&authz_json, "valid") {
+        let token = challenge_field(&authz_json, "token").ok_or_else(|| err!("challenge token"))?;
+        let chall_url = challenge_url(&authz_json).ok_or_else(|| err!("tls-alpn-01 url"))?;
 
-    let thumb = jwk_thumbprint(&key)?;
-    let key_auth = format!("{token}.{}", b64url_encode(&thumb));
-    let digest = crypto::sha256(key_auth.as_bytes());
-    let (ckey, cert, _, _) = handshake::self_signed_p384(domain, Some(digest), 3600)?;
-    let ckey_der = p384_to_pkcs8(&ckey)?;
-    {
-        let mut slot = challenge.lock().await;
-        *slot = Some(ChallengeCert {
-            domain: domain.to_string(),
-            cert,
-            key_pkcs8: ckey_der,
-        });
-    }
-    let (_empty, nonce2, _) = post_jws_body(
-        &resolver,
-        &guard,
-        &host,
-        port,
-        &chall_url,
-        &key,
-        Some(&kid),
-        &nonce,
-        b"{}",
-    )
-    .await?;
-    nonce = nonce2;
-
-    // Poll authorization.
-    for _ in 0..30 {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let body = post_as_get(&resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce).await?;
-        if body.contains("\"status\":\"valid\"") {
-            break;
+        let thumb = jwk_thumbprint(&key)?;
+        let key_auth = format!("{token}.{}", b64url_encode(&thumb));
+        let digest = crypto::sha256(key_auth.as_bytes());
+        let (ckey, cert, _, _) = handshake::self_signed_p384(domain, Some(digest), 3600)?;
+        let ckey_der = p384_to_pkcs8(&ckey)?;
+        {
+            let mut slot = challenge.lock().await;
+            *slot = Some(ChallengeCert {
+                domain: domain.to_string(),
+                cert,
+                key_pkcs8: ckey_der,
+            });
         }
-        if body.contains("\"status\":\"invalid\"") {
+        let (_empty, nonce2, _) = post_jws_body(
+            &resolver,
+            &guard,
+            &host,
+            port,
+            &chall_url,
+            &key,
+            Some(&kid),
+            &nonce,
+            b"{}",
+        )
+        .await?;
+        nonce = nonce2;
+
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let body = post_as_get(&resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce).await?;
+            if json_status(&body, "valid") {
+                break;
+            }
+            if json_status(&body, "invalid") {
+                *challenge.lock().await = None;
+                return Err(err!("authorization invalid: {body}"));
+            }
+        }
+        if !json_status(
+            &post_as_get(&resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce).await?,
+            "valid",
+        ) {
             *challenge.lock().await = None;
-            return Err(err!("authorization invalid"));
+            return Err(err!("authorization not valid"));
         }
     }
 
@@ -157,7 +167,8 @@ pub async fn issue(
     let sig: p384::ecdsa::Signature = cert_key.sign(&info);
     let csr = der::certification_request(&info, sig.to_der().as_bytes());
     let fin_body = format!(r#"{{"csr":"{}"}}"#, b64url_encode(&csr));
-    let (fin_json, nonce2, _) = post_jws_body(
+    let mut cert_url = None;
+    match post_jws_body(
         &resolver,
         &guard,
         &host,
@@ -168,23 +179,34 @@ pub async fn issue(
         &nonce,
         fin_body.as_bytes(),
     )
-    .await?;
-    nonce = nonce2;
-    let order_url = json_str(&fin_json, "url").unwrap_or("");
-    let mut cert_url = json_str(&fin_json, "certificate").map(|s| s.to_string());
-    let poll_url = if order_url.is_empty() { finalize.clone() } else { order_url.to_string() };
+    .await
+    {
+        Ok((fin_json, nonce2, _)) => {
+            nonce = nonce2;
+            cert_url = json_str(&fin_json, "certificate").map(|s| s.to_string());
+        }
+        Err(e) => {
+            // A retried finalize can observe an order that the first POST
+            // already completed. The order URL still has the certificate.
+            let msg = e.to_string();
+            if !msg.contains("orderNotReady") {
+                *challenge.lock().await = None;
+                return Err(e);
+            }
+        }
+    }
     for _ in 0..30 {
         if cert_url.is_some() {
             break;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let body = post_as_get(&resolver, &guard, &host, port, &poll_url, &key, &kid, &mut nonce).await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let body = post_as_get(&resolver, &guard, &host, port, &order_url, &key, &kid, &mut nonce).await?;
         if let Some(u) = json_str(&body, "certificate") {
             cert_url = Some(u.to_string());
         }
-        if body.contains("\"status\":\"invalid\"") {
+        if json_status(&body, "invalid") {
             *challenge.lock().await = None;
-            return Err(err!("order invalid"));
+            return Err(err!("order invalid: {body}"));
         }
     }
     let cert_url = cert_url.ok_or_else(|| err!("no certificate url"))?;
@@ -286,17 +308,29 @@ async fn post_jws_body(
     nonce: &str,
     payload: &[u8],
 ) -> Result<(String, String, Option<String>)> {
-    let body = jws(key, url, nonce, kid, payload)?;
     let path = url_path(host, url)?;
-    let (status, headers, resp) = https(resolver, guard, host, port, "POST", &path, &[
-        ("Content-Type", "application/jose+json"),
-    ], &body).await?;
-    let new_nonce = header(&headers, "replay-nonce").ok_or_else(|| err!("missing nonce"))?;
-    if !(200..300).contains(&status) {
-        return Err(err!("acme {status}: {}", String::from_utf8_lossy(&resp)));
+    let mut nonce = nonce.to_string();
+    for _ in 0..6 {
+        let body = jws(key, url, &nonce, kid, payload)?;
+        let (status, headers, resp) = https(resolver, guard, host, port, "POST", &path, &[
+            ("Content-Type", "application/jose+json"),
+        ], &body).await?;
+        let new_nonce = header(&headers, "replay-nonce").unwrap_or_default();
+        let text = String::from_utf8_lossy(&resp);
+        if status == 400 && text.contains("badNonce") && !new_nonce.is_empty() {
+            nonce = new_nonce;
+            continue;
+        }
+        if new_nonce.is_empty() {
+            return Err(err!("missing nonce"));
+        }
+        if !(200..300).contains(&status) {
+            return Err(err!("acme {status}: {text}"));
+        }
+        let loc = header(&headers, "location");
+        return Ok((text.into_owned(), new_nonce, loc));
     }
-    let loc = header(&headers, "location");
-    Ok((String::from_utf8_lossy(&resp).into_owned(), new_nonce, loc))
+    Err(err!("acme nonce rejected"))
 }
 
 async fn post_as_get(
@@ -374,6 +408,7 @@ async fn https_on(
 ) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    add_extra_roots(&mut roots);
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -502,6 +537,53 @@ fn url_path(host: &str, url: &str) -> Result<String> {
     }
 }
 
+/// `NEXUS_ACME_ROOT` is a PEM file of extra trust anchors. Pebble's
+/// certificate is not in the public root set, and production leaves the
+/// variable unset.
+fn add_extra_roots(roots: &mut rustls::RootCertStore) {
+    let Ok(path) = std::env::var("NEXUS_ACME_ROOT") else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        ::log::error!("acme root {path} unreadable");
+        return;
+    };
+    for der in pem_ders(&text) {
+        if let Err(e) = roots.add(rustls::pki_types::CertificateDer::from(der)) {
+            ::log::error!("acme root: {e}");
+        }
+    }
+}
+
+fn pem_ders(text: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut b64 = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if line.contains("BEGIN CERTIFICATE") {
+            inside = true;
+            b64.clear();
+            continue;
+        }
+        if line.contains("END CERTIFICATE") {
+            if let Ok(der) = util::b64_decode(&b64) {
+                out.push(der);
+            }
+            inside = false;
+            continue;
+        }
+        if inside {
+            b64.push_str(line.trim());
+        }
+    }
+    out
+}
+
+fn json_status(body: &str, status: &str) -> bool {
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains(&format!("\"status\":\"{status}\""))
+}
+
 fn json_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let pat = format!("\"{key}\"");
     let i = json.find(&pat)?;
@@ -522,11 +604,29 @@ fn first_string_after<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     Some(&slice[s..e])
 }
 
-fn challenge_url(authz: &str) -> Option<String> {
-    // Find the tls-alpn-01 challenge object and its url.
+fn challenge_field<'a>(authz: &'a str, key: &str) -> Option<&'a str> {
+    // Each challenge object has its own token. Take the tls-alpn-01 object
+    // only, so a preceding http-01 token cannot land in the certificate.
     let idx = authz.find("tls-alpn-01")?;
-    let window = &authz[idx.saturating_sub(200)..(idx + 400).min(authz.len())];
-    json_str(window, "url").map(|s| s.to_string())
+    let start = authz[..idx].rfind('{')?;
+    let mut depth = 0i32;
+    for (i, c) in authz[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return json_str(&authz[start..start + i + 1], key);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn challenge_url(authz: &str) -> Option<String> {
+    challenge_field(authz, "url").map(|s| s.to_string())
 }
 
 fn cert_times(der: &[u8]) -> Option<(u64, u64)> {

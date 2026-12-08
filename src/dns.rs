@@ -15,6 +15,33 @@ use tokio::time::timeout;
 use crate::util::{self, now_unix};
 use crate::{Error, Result};
 
+/// Addresses listed for `host` in `/etc/hosts`. A stub that skipped this
+/// file would send ACME and the domain blacklist at the public DNS for names
+/// that only exist locally.
+fn read_hosts(host: &str) -> Option<Vec<IpAddr>> {
+    let text = std::fs::read_to_string("/etc/hosts").ok()?;
+    let ips = hosts_in(&text, host);
+    if ips.is_empty() {
+        None
+    } else {
+        Some(ips)
+    }
+}
+
+fn hosts_in(text: &str, host: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut parts = line.split_whitespace();
+        let Some(ip) = parts.next() else { continue };
+        let Ok(ip) = ip.parse::<IpAddr>() else { continue };
+        if parts.any(|name| name.eq_ignore_ascii_case(host)) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
 const CACHE_CAP: usize = 256;
 const TTL_CAP: u64 = 10;
 
@@ -50,6 +77,9 @@ impl Resolver {
         }
         if host.eq_ignore_ascii_case("localhost") {
             return Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        }
+        if let Some(ips) = read_hosts(host) {
+            return Ok(ips);
         }
         let mut out = Vec::new();
         out.extend(self.lookup_type(host, 1).await?);
@@ -250,6 +280,14 @@ mod tests {
         pkt.extend_from_slice(&[93, 184, 216, 34]);
         let got = parse_response(&pkt, 0x1234, 1).unwrap();
         assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    }
+
+    #[test]
+    fn hosts_file_matches_the_name() {
+        let text = "127.0.0.1 localhost nexus.test\n# 10.0.0.1 nexus.test\n::1 nexus.test\n";
+        let ips = hosts_in(text, "nexus.test");
+        assert_eq!(ips.len(), 2);
+        assert!(ips.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
 
     #[test]
