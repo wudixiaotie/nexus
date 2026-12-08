@@ -34,8 +34,8 @@ subtle = "2.6"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
 log = "0.4"
-# SO_RCVBUF / SO_SNDBUF on the one QUIC socket. Already in the tree via rustls.
-socket2 = "0.6"
+# SO_RCVBUF then SO_RCVBUFFORCE. The syscall is isolated in udpbuf.
+udpbuf = { path = "udpbuf" }
 # Non-pooled allocations (connection objects, header maps). See README.
 mimalloc = { version = "0.1", default-features = false }
 

@@ -107,7 +107,7 @@ impl Bbr {
                     self.pacing_gain = PROBE_BW_GAINS[self.cycle_idx as usize];
                     self.cycle_at = now;
                 }
-                self.cwnd = bdp.saturating_add(3 * MSS);
+                self.cwnd = bdp.saturating_add(3 * MSS).max(2 * MSS);
                 if now.saturating_duration_since(self.last_probe_rtt) >= Duration::from_secs(10) {
                     self.mode = BbrMode::ProbeRtt;
                     self.probe_rtt_until = Some(now + Duration::from_millis(200));
@@ -127,11 +127,24 @@ impl Bbr {
     }
 
     pub(crate) fn on_persistent_congestion(&mut self) {
+        // quic-go never lets the window fall below two packets, even after
+        // every outstanding packet is declared lost.
         self.cwnd = 2 * MSS;
-        self.btln_bw *= 0.5;
+        self.btln_bw = (self.btln_bw * 0.5).max((2 * MSS) as f64);
         self.mode = BbrMode::Startup;
         self.stagnant = 0;
         self.pacing_gain = 2.89;
+    }
+
+    /// Bottleneck estimate used for pacing. Never zero once we are willing
+    /// to send: a loss burst must not freeze the sender.
+    pub(crate) fn pace_bw(&self) -> f64 {
+        let bw = if self.have_sample {
+            self.btln_bw
+        } else {
+            (10 * MSS) as f64
+        };
+        bw.max((2 * MSS) as f64)
     }
 
     /// True when `nbytes` fits in the window and the pacing bucket.
@@ -144,7 +157,7 @@ impl Bbr {
         }
         let dt = now.saturating_duration_since(self.tokens_at).as_secs_f64();
         self.tokens_at = now;
-        let rate = self.btln_bw * self.pacing_gain;
+        let rate = self.pace_bw() * self.pacing_gain;
         let cap = rate * 0.1 + MSS as f64;
         self.tokens = (self.tokens + dt * rate).min(cap.max(MSS as f64));
         if self.tokens < nbytes as f64 {
@@ -159,8 +172,20 @@ impl Bbr {
             return 10 * MSS;
         }
         let rtt = self.rtprop.as_secs_f64().max(0.001);
-        (self.btln_bw * rtt) as usize
+        (self.pace_bw() * rtt) as usize
     }
+}
+
+/// In-flight cap for a Brutal sender. Hysteria refuses an ack-rate sample
+/// below 0.8 and waits for several samples; we do not estimate ack rate at
+/// all. The cap is `rate × RTT`, and a missing or zero RTT stays at 64 packets
+/// rather than collapsing to an empty window.
+pub(crate) fn brutal_window(rate: f64, rtt: Duration, sampled: bool) -> usize {
+    if !sampled || rtt.is_zero() || rate <= 0.0 {
+        return 64 * MSS;
+    }
+    let bdp = (rate * rtt.as_secs_f64() * 2.0) as usize;
+    bdp.clamp(64 * MSS, 2 * 1024 * 1024)
 }
 
 pub(crate) struct Brutal {
@@ -173,7 +198,8 @@ impl Brutal {
     pub(crate) fn new(rate: u64) -> Self {
         Brutal {
             rate: rate as f64,
-            tokens: rate as f64 / 20.0,
+            // At least one packet, so a zero rate still has a first burst.
+            tokens: (rate as f64 / 20.0).max(MSS as f64),
             last: Instant::now(),
         }
     }
@@ -181,7 +207,10 @@ impl Brutal {
     pub(crate) fn allow(&mut self, now: Instant, nbytes: usize) -> bool {
         let dt = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
-        self.tokens = (self.tokens + dt * self.rate).min(self.rate / 10.0 + 1200.0);
+        // A zero declared rate must not freeze the bucket. Two packets per
+        // second is the same floor as the congestion window.
+        let rate = self.rate.max((2 * MSS) as f64);
+        self.tokens = (self.tokens + dt * rate).min(rate / 10.0 + 1200.0);
         if self.tokens < nbytes as f64 {
             return false;
         }
@@ -217,7 +246,39 @@ mod tests {
         b.on_ack(10_000, Instant::now(), Duration::from_millis(40));
         assert!(b.cwnd > 2 * MSS);
         b.on_persistent_congestion();
-        assert_eq!(b.cwnd, 2 * MSS);
+        assert!(b.cwnd >= 2 * MSS);
+        assert!(b.pace_bw() >= (2 * MSS) as f64);
+        assert!(b.allow(Instant::now(), 0, MSS));
+    }
+
+    #[test]
+    fn total_loss_does_not_zero_the_pacing_rate_or_the_window() {
+        let t0 = Instant::now();
+        let mut b = Bbr::new(t0);
+        b.on_ack(
+            64 * 1024,
+            t0 + Duration::from_millis(30),
+            Duration::from_millis(30),
+        );
+        // Every sample after this is a total stall: no bandwidth, no RTT.
+        b.on_ack(0, t0 + Duration::from_secs(5), Duration::ZERO);
+        b.on_persistent_congestion();
+        b.on_persistent_congestion();
+        assert!(b.cwnd >= 2 * MSS, "cwnd {}", b.cwnd);
+        assert!(b.pace_bw() >= (2 * MSS) as f64, "bw {}", b.pace_bw());
+        assert!(
+            b.allow(t0 + Duration::from_secs(5), 0, MSS),
+            "an empty pipe must still send after the estimate collapses"
+        );
+    }
+
+    #[test]
+    fn brutal_does_not_divide_by_a_zero_rtt_or_a_zero_rate() {
+        assert_eq!(brutal_window(0.0, Duration::ZERO, false), 64 * MSS);
+        assert_eq!(brutal_window(1_000_000.0, Duration::ZERO, true), 64 * MSS);
+        assert!(brutal_window(1_000_000.0, Duration::from_millis(1), true) >= 64 * MSS);
+        let mut b = Brutal::new(0);
+        assert!(b.allow(Instant::now(), MSS));
     }
 
     #[test]

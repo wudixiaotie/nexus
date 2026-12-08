@@ -61,6 +61,56 @@ pub struct BytesIn {
 pub struct StreamOut {
     pub id: u64,
     pub recv: mpsc::Receiver<BytesIn>,
+    /// Bytes the application handed to this stream that are not packetized
+    /// yet. The relay waits on it so a fast origin cannot grow the send
+    /// queue without bound (quic-go's Stream.Write blocks the same way).
+    pub backlog: std::sync::Arc<Backlog>,
+}
+
+/// Per-stream send backlog shared by the connection task and the relay.
+#[derive(Default)]
+pub struct Backlog {
+    unsent: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl Backlog {
+    pub fn unsent(&self) -> usize {
+        self.unsent.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn add(&self, n: usize) {
+        self.unsent.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn sent(&self, n: usize) {
+        let _ = self.unsent.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |v| Some(v.saturating_sub(n)),
+        );
+        self.notify.notify_one();
+    }
+
+    /// The peer sent STOP_SENDING or the stream was closed: stop producing.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    /// Wait until the backlog is below `limit` or the stream is stopped.
+    /// `notify_one` stores a permit, so a wakeup between the check and the
+    /// await is not lost.
+    pub async fn wait_below(&self, limit: usize) {
+        while self.unsent() >= limit && !self.is_stopped() {
+            self.notify.notified().await;
+        }
+    }
 }
 
 pub enum Ingress {
