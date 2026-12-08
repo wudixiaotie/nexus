@@ -760,7 +760,7 @@ mod tests {
         assert_eq!(cfg.limits.bw_down, Some(12_500_000));
         assert_eq!(cfg.limits.rtt_ms, Some(250));
         let plan = cfg.memory_plan();
-        assert!(plan.vless_pool > 0 && plan.quic_pool > 0);
+        assert!(plan.pool > 0 && plan.vless_cap > 0 && plan.quic_cap > 0);
         assert_eq!(cfg.domain, "example.com");
         assert!(cfg.reality_public().is_some());
         assert_eq!(cfg.users.len(), 1);

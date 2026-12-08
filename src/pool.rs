@@ -101,15 +101,31 @@ struct Free {
     b16: Vec<Box<[u8; 16384]>>,
 }
 
-pub struct Pool {
-    used: AtomicUsize,
+#[derive(Clone, Copy)]
+enum Side {
+    Vless,
+    Quic,
+}
+
+/// One byte budget shared by both protocols. Each side has a cap so it
+/// cannot spend the other's reserved floor.
+struct Ledger {
     limit: usize,
+    vless_cap: usize,
+    quic_cap: usize,
+    vless_used: AtomicUsize,
+    quic_used: AtomicUsize,
+    notify: Notify,
+}
+
+pub struct Pool {
+    side: Side,
+    ledger: Arc<Ledger>,
     /// Largest connection receive window this pool will advertise.
     window_cap: u64,
     /// Largest stream receive window this pool will advertise.
     stream_cap: u64,
     free: Mutex<Free>,
-    notify: Notify,
 }
 
 impl Pool {
@@ -118,30 +134,85 @@ impl Pool {
     }
 
     pub fn with_windows(limit: usize, window_cap: u64, stream_cap: u64) -> Arc<Self> {
-        Arc::new(Pool {
-            used: AtomicUsize::new(0),
-            limit,
-            window_cap,
-            stream_cap,
-            free: Mutex::new(Free {
-                b4: Vec::with_capacity(CACHE),
-                b8: Vec::with_capacity(CACHE),
-                b16: Vec::with_capacity(CACHE),
-            }),
+        let (pool, _other) = Self::pair(limit, limit, 0, window_cap, stream_cap);
+        pool
+    }
+
+    /// One budget, two handles. `vless_cap` / `quic_cap` are the most that
+    /// side may hold; the sum may exceed `total` because each cap leaves
+    /// the other side's floor free.
+    pub fn pair(
+        total: usize,
+        vless_cap: usize,
+        quic_cap: usize,
+        window_cap: u64,
+        stream_cap: u64,
+    ) -> (Arc<Self>, Arc<Self>) {
+        let ledger = Arc::new(Ledger {
+            limit: total,
+            vless_cap,
+            quic_cap,
+            vless_used: AtomicUsize::new(0),
+            quic_used: AtomicUsize::new(0),
             notify: Notify::new(),
-        })
+        });
+        let make = |side| {
+            Arc::new(Pool {
+                side,
+                ledger: Arc::clone(&ledger),
+                window_cap,
+                stream_cap,
+                free: Mutex::new(Free {
+                    b4: Vec::with_capacity(CACHE),
+                    b8: Vec::with_capacity(CACHE),
+                    b16: Vec::with_capacity(CACHE),
+                }),
+            })
+        };
+        (make(Side::Vless), make(Side::Quic))
     }
 
     pub fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+        self.counter().load(Ordering::Relaxed)
     }
 
     pub fn limit(&self) -> usize {
-        self.limit
+        self.cap()
+    }
+
+    pub fn total_limit(&self) -> usize {
+        self.ledger.limit
     }
 
     pub fn remaining(&self) -> usize {
-        self.limit.saturating_sub(self.used())
+        let mine = self.cap().saturating_sub(self.used());
+        let all = self
+            .ledger
+            .limit
+            .saturating_sub(self.ledger.vless_used.load(Ordering::Relaxed))
+            .saturating_sub(self.ledger.quic_used.load(Ordering::Relaxed));
+        mine.min(all)
+    }
+
+    fn counter(&self) -> &AtomicUsize {
+        match self.side {
+            Side::Vless => &self.ledger.vless_used,
+            Side::Quic => &self.ledger.quic_used,
+        }
+    }
+
+    fn other(&self) -> &AtomicUsize {
+        match self.side {
+            Side::Vless => &self.ledger.quic_used,
+            Side::Quic => &self.ledger.vless_used,
+        }
+    }
+
+    fn cap(&self) -> usize {
+        match self.side {
+            Side::Vless => self.ledger.vless_cap,
+            Side::Quic => self.ledger.quic_cap,
+        }
     }
 
     /// Hold `n` bytes of the budget for data a peer is allowed to send.
@@ -203,9 +274,13 @@ impl Pool {
     }
 
     /// Block until `class` can be charged. Does not allocate outside the pool.
+    /// The waiter is registered before the alloc attempt so a recycle that
+    /// lands in between cannot be lost.
     pub async fn alloc_wait(self: &Arc<Self>, class: Class) -> Block {
         loop {
-            let wait = self.notify.notified();
+            let wait = self.ledger.notify.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
             if let Some(b) = self.alloc(class) {
                 return b;
             }
@@ -223,20 +298,27 @@ impl Pool {
     }
 
     fn try_charge(&self, size: usize) -> bool {
-        let mut cur = self.used.load(Ordering::Relaxed);
+        let mine = self.counter();
+        let mut cur = mine.load(Ordering::Relaxed);
         loop {
-            if cur.saturating_add(size) > self.limit {
+            let other = self.other().load(Ordering::Relaxed);
+            if cur.saturating_add(size) > self.cap() {
                 return false;
             }
-            match self.used.compare_exchange_weak(
-                cur,
-                cur + size,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
+            if cur.saturating_add(other).saturating_add(size) > self.ledger.limit {
+                return false;
+            }
+            match mine.compare_exchange_weak(cur, cur + size, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => return true,
                 Err(v) => cur = v,
             }
+        }
+    }
+
+    fn uncharge(&self, size: usize) {
+        if size > 0 {
+            self.counter().fetch_sub(size, Ordering::AcqRel);
+            self.ledger.notify.notify_waiters();
         }
     }
 
@@ -251,8 +333,7 @@ impl Pool {
         if cache_full {
             drop(data);
             drop(free);
-            self.used.fetch_sub(size, Ordering::AcqRel);
-            self.notify.notify_waiters();
+            self.uncharge(size);
             return;
         }
         match data {
@@ -261,7 +342,7 @@ impl Pool {
             Data::B16(b) => free.b16.push(b),
         }
         drop(free);
-        self.notify.notify_waiters();
+        self.ledger.notify.notify_waiters();
     }
 }
 
@@ -331,8 +412,7 @@ impl Reservation {
             ) {
                 Ok(_) => {
                     if take > 0 {
-                        self.pool.used.fetch_sub(take, Ordering::AcqRel);
-                        self.pool.notify.notify_waiters();
+                        self.pool.uncharge(take);
                     }
                     return;
                 }
@@ -358,8 +438,7 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         let n = *self.bytes.get_mut();
         if n > 0 {
-            self.pool.used.fetch_sub(n, Ordering::AcqRel);
-            self.pool.notify.notify_waiters();
+            self.pool.uncharge(n);
         }
     }
 }
@@ -390,6 +469,42 @@ mod tests {
         assert_eq!(Class::for_len(4097), Some(Class::B8));
         assert_eq!(Class::for_len(16384), Some(Class::B16));
         assert_eq!(Class::for_len(16385), None);
+    }
+
+    #[test]
+    fn a_side_cannot_spend_the_other_floor() {
+        let (vless, quic) = Pool::pair(80 * 1024, 64 * 1024, 64 * 1024, 1024 * 1024, 256 * 1024);
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(vless.alloc(Class::B8).unwrap());
+        }
+        assert!(vless.alloc(Class::B8).is_none());
+        assert_eq!(vless.used(), 64 * 1024);
+        let q1 = quic.alloc(Class::B8).unwrap();
+        let q2 = quic.alloc(Class::B8).unwrap();
+        assert!(quic.alloc(Class::B4).is_none());
+        drop(q1);
+        drop(q2);
+    }
+
+    #[tokio::test]
+    async fn every_waiter_wakes_when_the_blocks_are_freed() {
+        let pool = Pool::new(4 * 8192);
+        let held: Vec<_> = (0..4).map(|_| pool.alloc(Class::B8).unwrap()).collect();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let p = Arc::clone(&pool);
+            tasks.push(tokio::spawn(async move { p.alloc_wait(Class::B8).await }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        drop(held);
+        for task in tasks {
+            let block = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .expect("waiter lost the wakeup")
+                .unwrap();
+            assert_eq!(block.class(), Class::B8);
+        }
     }
 
     #[test]

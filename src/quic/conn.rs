@@ -85,7 +85,6 @@ pub struct Conn {
     /// Client-declared receive rate from Hysteria-CC-RX. Zero keeps BBR.
     pub(crate) declared: u64,
     pub(crate) egress_pacer: Pacer,
-    pub(crate) ingress_pacer: Pacer,
     pub(crate) window_cap: u64,
     pub(crate) stream_cap: u64,
     pub(crate) cc: Bbr,
@@ -93,6 +92,8 @@ pub struct Conn {
     pub(crate) pto_count: u32,
     /// The next application packet is a PTO probe and may exceed the window.
     pub(crate) pto_probe: bool,
+    /// Armed when data is pacing-limited. `None` means nothing to wait for.
+    pub(crate) pace_wait: Option<Duration>,
     pub(crate) stat_at: Instant,
     pub(crate) in_flight: usize,
     pub(crate) last_rx: Instant,
@@ -165,13 +166,13 @@ impl Conn {
             bw,
             declared: 0,
             egress_pacer: Pacer::new(),
-            ingress_pacer: Pacer::new(),
             window_cap: pool.window_cap(),
             stream_cap: pool.stream_cap(),
             cc: Bbr::new(Instant::now()),
             rtt: RttEstimate::new(),
             pto_count: 0,
             pto_probe: false,
+            pace_wait: None,
             stat_at: Instant::now(),
             in_flight: 0,
             last_rx: Instant::now(),
@@ -189,23 +190,30 @@ impl Conn {
         }
     }
 
-    pub(crate) fn enqueue_stream(&mut self, id: u64, data: Vec<u8>, fin: bool) {
+    fn send_limit(&self, id: u64) -> u64 {
+        // 0x06 is the peer's limit on streams it did not open, which is
+        // every client-initiated bidirectional stream (id % 4 == 0).
         let advertised = match id % 4 {
             0 => self.peer_bidi_remote,
             1 => self.peer_bidi_local,
             _ => self.peer_uni,
         };
-        // A missing parameter still has to carry the small Hysteria reply.
-        // MAX_STREAM_DATA raises the limit afterwards.
-        let send_max = if advertised == 0 {
+        if advertised == 0 {
             64 * 1024
         } else {
             advertised
-        };
+        }
+    }
+
+    pub(crate) fn enqueue_stream(&mut self, id: u64, data: Vec<u8>, fin: bool) {
+        let send_max = self.send_limit(id);
         let st = self
             .streams
             .entry(id)
             .or_insert_with(|| fresh_stream(send_max, self.stream_cap));
+        if st.send_max < send_max {
+            st.send_max = send_max;
+        }
         if data.is_empty() {
             self.sendq.push_back(Frame::Stream {
                 id,
@@ -288,7 +296,16 @@ impl Conn {
             if self.in_flight + nbytes > self.cc.cwnd {
                 return false;
             }
-            self.egress_pacer.allow(rate, nbytes, now)
+            // Budget is consulted, not consumed. `on_sent` runs after the
+            // packet is actually sealed, matching quic-go's SentPacket.
+            self.egress_pacer.can_send(rate, nbytes, now)
+        }
+    }
+
+    fn arm_pacer(&mut self, now: Instant, nbytes: usize) {
+        let rate = self.egress_rate();
+        if !self.egress_pacer.can_send(rate, nbytes, now) {
+            self.pace_wait = self.egress_pacer.time_until_send(rate, nbytes, now);
         }
     }
 }
@@ -625,10 +642,12 @@ impl Conn {
             self.closed = true;
             return;
         }
+        let send_max = self.send_limit(id);
+        let stream_cap = self.stream_cap;
         let st = self
             .streams
             .entry(id)
-            .or_insert_with(|| fresh_stream(self.peer_bidi_local, self.stream_cap));
+            .or_insert_with(|| fresh_stream(send_max, stream_cap));
         self.data_recvd += data.len() as u64;
         st.recv_buf.push((offset, data, fin));
         // Deliver contiguous prefix.
@@ -721,14 +740,6 @@ impl Conn {
         }
     }
 
-    async fn pace_ingress(&mut self, n: usize) {
-        if n == 0 {
-            return;
-        }
-        let rate = self.bw.up_share();
-        self.ingress_pacer.take(rate, n).await;
-    }
-
     pub(crate) fn note_delivered(&mut self, n: u64) {
         if n == 0 {
             return;
@@ -755,7 +766,11 @@ impl Conn {
         self.spaces[level as usize].sent.retain(|s| {
             let acked = ranges.iter().any(|(lo, hi)| s.pn >= *lo && s.pn <= *hi);
             if acked {
-                acked_bytes += s.size;
+                // Pure ACKs are not in flight. Subtracting them would drive the
+                // counter down for bytes that were never added.
+                if s.eliciting {
+                    acked_bytes += s.size;
+                }
                 if newest.as_ref().map(|n| s.pn > n.pn).unwrap_or(true) {
                     newest = Some(s.clone());
                 }
@@ -798,7 +813,9 @@ impl Conn {
         };
         let persistent = is_persistent_congestion(&lost, baseline);
         for pkt in lost {
-            self.in_flight = self.in_flight.saturating_sub(pkt.size);
+            if pkt.eliciting {
+                self.in_flight = self.in_flight.saturating_sub(pkt.size);
+            }
             self.requeue(level, pkt.frames);
         }
         if persistent && self.brutal.is_none() {
@@ -880,16 +897,15 @@ impl Conn {
         {
             self.stat_at = now;
             ::log::info!(
-                "sendq {} in_flight {} cwnd {} peer_sent {} bidi_max {} pto {} ack {}",
+                "sendq {} in_flight {} cwnd {} peer_sent {} pto {}",
                 self.sendq.len(),
                 self.in_flight,
                 self.cc.cwnd,
                 self.peer_data_sent,
-                self.streams.values().map(|s| s.send_max).max().unwrap_or(0),
-                self.pto_count,
-                self.spaces[2].has_ack
+                self.pto_count
             );
         }
+        self.pace_wait = None;
         self.maybe_pto(now);
         self.emit(Level::Initial, &mut pkts);
         self.emit(Level::Handshake, &mut pkts);
@@ -968,17 +984,53 @@ impl Conn {
         if frames.is_empty() {
             return;
         }
-        let payload = encode_frames(&frames);
+        let mut payload = encode_frames(&frames);
+        // Header protection samples 16 bytes starting 4 bytes into the
+        // packet. A lone PING is 1 byte and the seal fails, which puts the
+        // frame back forever and stops everything queued behind it.
+        while payload.len() < 4 {
+            payload.push(0x00);
+        }
         let probe = level == Level::App && self.pto_probe;
-        let blocked = (!self.validated
-            && self.bytes_tx + payload.len() + 50 > self.bytes_rx.saturating_mul(3))
-            || (level == Level::App && !probe && !self.can_send(now, payload.len() + 40));
-        if blocked {
+        let had_ack = frames.iter().any(|f| matches!(f, Frame::Ack { .. }));
+        let anti_amp =
+            !self.validated && self.bytes_tx + payload.len() + 50 > self.bytes_rx.saturating_mul(3);
+        let data_limited = level == Level::App && !probe && !self.can_send(now, payload.len() + 40);
+        if data_limited {
+            // quic-go SendPacingLimited / SendAck: one ACK-only packet still
+            // goes out, and the pacer deadline is armed for the data.
+            self.arm_pacer(now, payload.len() + 40);
+        }
+        if anti_amp || data_limited {
             self.spaces[level as usize].crypto_off_sent = space_off;
-            // CRYPTO is still in crypto_out because the cursor was rewound.
-            // STREAM and DATAGRAM have nowhere else to live, so they go back.
-            self.restore_unsent(frames);
-            return;
+            if handshake_done_in_pkt {
+                self.handshake_done_sent = false;
+            }
+            let mut ack_only = Vec::new();
+            let mut rest = Vec::new();
+            for f in frames {
+                match f {
+                    Frame::Ack { .. } => ack_only.push(f),
+                    // Regenerated from crypto_out / the handshake-done flag.
+                    Frame::Crypto { .. } | Frame::HandshakeDone => {}
+                    other => rest.push(other),
+                }
+            }
+            for f in rest.into_iter().rev() {
+                self.sendq.push_front(f);
+            }
+            if anti_amp || ack_only.is_empty() {
+                if had_ack {
+                    self.spaces[level as usize].ack_pending = true;
+                }
+                return;
+            }
+            frames = ack_only;
+            payload = encode_frames(&frames);
+            while payload.len() < 4 {
+                payload.push(0x00);
+            }
+            handshake_done_in_pkt = false;
         }
         if handshake_done_in_pkt {
             self.handshake_done_sent = true;
@@ -991,7 +1043,17 @@ impl Conn {
             Level::Handshake => self.server_hs_keys.clone(),
             Level::App => self.server_ap_keys.clone(),
         };
-        let Some(keys) = keys else { return };
+        let eliciting = frames
+            .iter()
+            .any(|f| !matches!(f, Frame::Ack { .. } | Frame::Padding));
+        let Some(keys) = keys else {
+            self.spaces[level as usize].crypto_off_sent = space_off;
+            if had_ack {
+                self.spaces[level as usize].ack_pending = true;
+            }
+            self.restore_unsent(frames);
+            return;
+        };
         let pn = self.spaces[level as usize].next_pn;
         let pn_len = 2;
         let pkt = if level == Level::App {
@@ -1007,11 +1069,17 @@ impl Conn {
         };
         if let Ok(pkt) = pkt {
             self.bytes_tx += pkt.len();
-            self.in_flight += pkt.len();
+            // RFC 9002: only ack-eliciting packets are bytes in flight.
+            // Counting pure ACKs fills cwnd with packets the peer will
+            // never acknowledge, and PTO will not clear them.
+            if eliciting {
+                self.in_flight += pkt.len();
+                if level == Level::App && !probe {
+                    let rate = self.egress_rate();
+                    self.egress_pacer.on_sent(rate, pkt.len(), now);
+                }
+            }
             self.spaces[level as usize].next_pn = pn + 1;
-            let eliciting = frames
-                .iter()
-                .any(|f| !matches!(f, Frame::Ack { .. } | Frame::Padding));
             self.note_stream_progress(&frames);
             self.spaces[level as usize].sent.push_back(Sent {
                 pn,
@@ -1023,6 +1091,9 @@ impl Conn {
             out.push(pkt);
         } else {
             self.spaces[level as usize].crypto_off_sent = space_off;
+            if had_ack {
+                self.spaces[level as usize].ack_pending = true;
+            }
             self.restore_unsent(frames);
         }
     }
@@ -1074,5 +1145,112 @@ impl Conn {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc;
+
+    use super::super::frame::Frame;
+    use super::super::packet::Cid;
+    use super::{Conn, Hs};
+    use crate::bw::Bandwidth;
+    use crate::crypto::TrafficKeys;
+    use crate::pool::Pool;
+    use std::time::{Duration, Instant};
+
+    fn app_conn() -> Conn {
+        let (ingress, _rx) = mpsc::channel(4);
+        let pool = Pool::new(1024 * 1024);
+        let bw = Bandwidth::new(1_000_000, 1_000_000);
+        let mut conn = Conn::new(
+            "127.0.0.1:1".parse().unwrap(),
+            Cid::new(&[9, 9, 9, 9, 9, 9, 9, 9]).unwrap(),
+            Vec::new(),
+            ingress,
+            pool,
+            bw,
+        );
+        let keys = TrafficKeys::from_secret([7u8; 32], true).unwrap();
+        conn.hs = Hs::Done;
+        conn.validated = true;
+        conn.peer_cid = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        conn.peer_max_data = 1_000_000;
+        conn.peer_bidi_remote = 1_000_000;
+        conn.server_ap_keys = Some(keys.clone());
+        conn.spaces[2].keys = Some(keys);
+        conn
+    }
+
+    #[test]
+    fn ack_only_packets_do_not_fill_the_window() {
+        let mut conn = app_conn();
+        for i in 0..200 {
+            conn.spaces[2].note_recv(i);
+            let _ = conn.drain_output();
+        }
+        assert!(
+            conn.in_flight < conn.cc.cwnd / 2,
+            "pure ACKs filled the window: in_flight {} cwnd {}",
+            conn.in_flight,
+            conn.cc.cwnd
+        );
+        conn.enqueue_stream(0, b"response".to_vec(), false);
+        let pkts = conn.drain_output();
+        assert!(
+            !pkts.is_empty(),
+            "stream frame stayed queued, in_flight {} cwnd {}",
+            conn.in_flight,
+            conn.cc.cwnd
+        );
+        assert!(conn.in_flight > 0);
+        assert!(conn.in_flight <= conn.cc.cwnd);
+    }
+
+    #[test]
+    fn a_lone_ping_is_sent_instead_of_stuck_on_the_queue() {
+        let mut conn = app_conn();
+        conn.sendq.push_back(Frame::Ping);
+        let pkts = conn.drain_output();
+        assert!(!pkts.is_empty());
+        assert!(conn.sendq.is_empty());
+    }
+
+    #[test]
+    fn acks_go_out_when_the_congestion_window_is_full() {
+        let mut conn = app_conn();
+        conn.cc.cwnd = 100;
+        conn.in_flight = 10_000;
+        conn.enqueue_stream(0, b"response-body-that-must-wait".to_vec(), false);
+        conn.spaces[2].note_recv(1);
+        let before = conn.in_flight;
+        let pkts = conn.drain_output();
+        assert!(
+            !pkts.is_empty(),
+            "congestion-limited connection sent no ACK"
+        );
+        assert!(
+            conn.sendq.iter().any(|f| matches!(f, Frame::Stream { .. })),
+            "data frame was dropped instead of held"
+        );
+        assert_eq!(conn.in_flight, before);
+    }
+
+    #[test]
+    fn pacer_deadline_rearms_after_the_bucket_is_empty() {
+        use crate::bw::Pacer;
+        let mut p = Pacer::new();
+        let t0 = Instant::now();
+        let burst = p.budget(1_000, t0) as usize;
+        assert!(p.allow(1_000, burst, t0));
+        assert!(!p.allow(1_000, 1_000, t0));
+        let wait = p.time_until_send(1_000, 1_000, t0).expect("deadline");
+        assert!(wait > Duration::from_millis(10));
+        assert!(
+            !p.allow(1_000, 1_000, t0),
+            "a refused send must not consume the clock"
+        );
+        assert!(p.allow(1_000, 1_000, t0 + wait));
     }
 }

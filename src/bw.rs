@@ -73,10 +73,15 @@ impl TokenBucket {
 }
 
 /// Per-connection pacer. Not shared across tasks.
+///
+/// Same shape as quic-go's pacer: the budget is `budget_at_last_send` plus
+/// bandwidth times the time since a packet was actually sent. Asking whether
+/// a send is allowed does not move that clock, and [`Pacer::time_until_send`]
+/// is the deadline the connection loop arms.
 #[derive(Clone)]
 pub struct Pacer {
-    tokens: f64,
-    last: Instant,
+    budget_at_last_send: f64,
+    last_sent: Option<Instant>,
 }
 
 impl Default for Pacer {
@@ -88,32 +93,66 @@ impl Default for Pacer {
 impl Pacer {
     pub fn new() -> Self {
         Pacer {
-            tokens: 8.0 * 1024.0,
-            last: Instant::now(),
+            budget_at_last_send: 0.0,
+            last_sent: None,
         }
+    }
+
+    fn burst(rate: f64) -> f64 {
+        // quic-go allows about 10 datagrams, and at least a short interval of bandwidth.
+        (rate * 0.01).max(10.0 * 1200.0)
+    }
+
+    /// Bytes that may be sent at `now`. Does not move the clock.
+    pub fn budget(&self, rate: u64, now: Instant) -> f64 {
+        let rate = rate as f64;
+        let burst = Self::burst(rate);
+        let Some(last) = self.last_sent else {
+            return burst;
+        };
+        let added = now.saturating_duration_since(last).as_secs_f64() * rate;
+        (self.budget_at_last_send + added).min(burst)
+    }
+
+    pub fn can_send(&self, rate: u64, n: usize, now: Instant) -> bool {
+        n == 0 || rate == 0 || self.budget(rate, now) >= n as f64
+    }
+
+    /// Record that `n` bytes were actually handed to the socket.
+    pub fn on_sent(&mut self, rate: u64, n: usize, now: Instant) {
+        if n == 0 {
+            return;
+        }
+        let left = self.budget(rate, now) - n as f64;
+        self.budget_at_last_send = left.max(0.0);
+        self.last_sent = Some(now);
+    }
+
+    /// When the next `n`-byte packet may go out. `None` means immediately.
+    pub fn time_until_send(&self, rate: u64, n: usize, now: Instant) -> Option<Duration> {
+        if rate == 0 || self.can_send(rate, n, now) {
+            return None;
+        }
+        let need = n as f64 - self.budget(rate, now);
+        // Ceil to a millisecond so the timer does not fire a hair early.
+        let ms = ((need / rate as f64) * 1000.0).ceil().clamp(1.0, 1_000.0);
+        Some(Duration::from_millis(ms as u64))
     }
 
     pub fn allow(&mut self, rate: u64, n: usize, now: Instant) -> bool {
-        if n == 0 {
-            return true;
-        }
-        let rate = rate as f64;
-        if rate <= 0.0 {
+        if !self.can_send(rate, n, now) {
             return false;
         }
-        let dt = now.saturating_duration_since(self.last).as_secs_f64();
-        self.last = now;
-        let burst = (rate * 0.05).max(8.0 * 1024.0);
-        self.tokens = (self.tokens + dt * rate).min(burst);
-        if self.tokens < n as f64 {
-            return false;
-        }
-        self.tokens -= n as f64;
+        self.on_sent(rate, n, now);
         true
     }
 
+    pub fn tokens(&self) -> f64 {
+        self.budget_at_last_send
+    }
+
     pub fn refund(&mut self, n: usize) {
-        self.tokens += n as f64;
+        self.budget_at_last_send += n as f64;
     }
 
     pub async fn take(&mut self, rate: u64, n: usize) {
@@ -121,11 +160,14 @@ impl Pacer {
         while left > 0 {
             let chunk = left.min(4096);
             loop {
-                if self.allow(rate, chunk, Instant::now()) {
+                let now = Instant::now();
+                if self.allow(rate, chunk, now) {
                     break;
                 }
-                let wait = ((chunk as f64) / (rate as f64).max(1.0)).clamp(0.001, 0.02);
-                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                let wait = self
+                    .time_until_send(rate, chunk, now)
+                    .unwrap_or(Duration::from_millis(1));
+                tokio::time::sleep(wait).await;
             }
             left -= chunk;
         }

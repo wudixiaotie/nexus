@@ -126,6 +126,13 @@ impl Shared {
         let plan = cfg.memory_plan();
         let reality_sk = cfg.reality_sk.ok_or_else(|| err!("reality key"))?;
         let short_id = cfg.short_id.ok_or_else(|| err!("short id"))?;
+        let (vless_pool, quic_pool) = Pool::pair(
+            plan.pool as usize,
+            plan.vless_cap as usize,
+            plan.quic_cap as usize,
+            plan.quic_window,
+            plan.stream_window,
+        );
         let cert = if cfg.cert_valid(util::now_unix()) {
             match (&cfg.cert_key_pkcs8, cfg.certs.first()) {
                 (Some(k), Some(_)) => Some(Arc::new(CertSnap {
@@ -147,16 +154,8 @@ impl Shared {
             users: RwLock::new(cfg.users),
             reality: Identity::generate(),
             replay: Mutex::new(Replay::new()),
-            vless_pool: Pool::with_windows(
-                plan.vless_pool as usize,
-                plan.quic_window,
-                plan.stream_window,
-            ),
-            quic_pool: Pool::with_windows(
-                plan.quic_pool as usize,
-                plan.quic_window,
-                plan.stream_window,
-            ),
+            vless_pool,
+            quic_pool,
             bw: Bandwidth::new(plan.bw_up, plan.bw_down),
             per_conn: plan.per_conn as usize,
             hs: Arc::new(Semaphore::new(plan.vless_sessions.max(8) as usize)),

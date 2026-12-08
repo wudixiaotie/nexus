@@ -99,6 +99,8 @@ pub(crate) async fn drive_conn(
     // The original DCID is learned from the first packet inside `input`.
     let mut conn = Conn::new(peer, scid, Vec::new(), ingress, pool, bw);
     let mut tick = tokio::time::interval(Duration::from_millis(25));
+    // quic-go's pacingDeadline. Pending means "no pacer timer armed".
+    let mut pace_sleep = std::pin::pin!(tokio::time::sleep(Duration::from_secs(3600)));
     loop {
         tokio::select! {
             Some(pkt) = pkts.recv() => {
@@ -119,10 +121,22 @@ pub(crate) async fn drive_conn(
                     break;
                 }
             }
+            _ = &mut pace_sleep => {}
             else => break,
         }
         for pkt in conn.drain_output() {
             let _ = out.send((conn.peer, pkt)).await;
+        }
+        // Arm the pacer only after a real send attempt. A fresh Sleep is
+        // pending until then, so an idle connection is woken by the loss tick.
+        if let Some(wait) = conn.pace_wait.take() {
+            pace_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + wait);
+        } else {
+            pace_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + Duration::from_secs(3600));
         }
         if conn.closed {
             break;

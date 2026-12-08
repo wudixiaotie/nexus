@@ -68,8 +68,14 @@ pub struct Plan {
     pub baseline: u64,
     pub budget: u64,
     pub need: u64,
-    pub vless_pool: u64,
-    pub quic_pool: u64,
+    /// Shared block budget for both protocols.
+    pub pool: u64,
+    /// Bytes kept available for each side so the other cannot take them.
+    pub vless_floor: u64,
+    pub quic_floor: u64,
+    /// Most that side may hold at once (`pool` minus the other floor, or an override).
+    pub vless_cap: u64,
+    pub quic_cap: u64,
     /// Initial and max connection receive window when the pool is free.
     pub quic_window: u64,
     /// Initial and max stream receive window.
@@ -83,7 +89,7 @@ impl Plan {
     /// One deterministic line: inputs and results, bytes and milliseconds.
     pub fn line(&self) -> String {
         format!(
-            "memory available={} cgroup={} bw_up={} bw_down={} fraction_ppm={} ceiling={} baseline={} budget={} need={} vless_pool={} quic_pool={} quic_window={} stream_window={} vless_sessions={} hy2_sessions={} per_conn={} rtt_ms={} headroom_x100={}",
+            "memory available={} cgroup={} bw_up={} bw_down={} fraction_ppm={} ceiling={} baseline={} budget={} need={} pool={} vless_floor={} quic_floor={} vless_cap={} quic_cap={} quic_window={} stream_window={} vless_sessions={} hy2_sessions={} per_conn={} rtt_ms={} headroom_x100={}",
             self.available,
             if self.cgroup { 1 } else { 0 },
             self.bw_up,
@@ -93,8 +99,11 @@ impl Plan {
             self.baseline,
             self.budget,
             self.need,
-            self.vless_pool,
-            self.quic_pool,
+            self.pool,
+            self.vless_floor,
+            self.quic_floor,
+            self.vless_cap,
+            self.quic_cap,
             self.quic_window,
             self.stream_window,
             self.vless_sessions,
@@ -124,29 +133,22 @@ pub fn size(inp: &Input) -> Plan {
     if total < floor_total {
         total = floor_total;
     }
-    // 3:1 QUIC:VLESS.
-    let mut quic = total * 3 / 4;
-    let mut vless = total - quic;
-    if total >= floor_total {
-        if vless < FLOOR_VLESS {
-            vless = FLOOR_VLESS;
-            quic = total - vless;
-        }
-        if quic < FLOOR_QUIC {
-            quic = FLOOR_QUIC;
-            vless = total - quic;
-        }
-    }
+    // 15% of the shared pool is reserved for each protocol. Either side may
+    // use the rest, so a VLESS-heavy load is not stuck with a quarter of it.
+    let vless_floor = total * 15 / 100;
+    let quic_floor = total * 15 / 100;
+    let mut vless_cap = total - quic_floor;
+    let mut quic_cap = total - vless_floor;
     if let Some(v) = inp.vless_pool {
-        vless = v;
+        vless_cap = v.min(total);
     }
     if let Some(q) = inp.quic_pool {
-        quic = q;
+        quic_cap = q.min(total);
     }
     // One block stays free so a new ClientHello can still be read.
-    let usable = vless.saturating_sub(16 * 1024);
+    let usable = vless_cap.saturating_sub(16 * 1024);
     let mut vless_sessions = (usable / VLESS_CONN_BYTES).clamp(1, 512) as u32;
-    let mut hy2_sessions = (quic / QUIC_CONN_BYTES).clamp(1, 256) as u32;
+    let mut hy2_sessions = (quic_cap / QUIC_CONN_BYTES).clamp(1, 256) as u32;
     if let Some(sessions) = inp.sessions {
         let t = sessions.max(2);
         vless_sessions = (t * 4 / 5).max(1);
@@ -154,7 +156,7 @@ pub fn size(inp: &Input) -> Plan {
     }
     let bdp = inp.bw_up.max(1).saturating_mul(rtt_ms as u64) / 1000;
     let per_bdp = (bdp / u64::from(hy2_sessions.max(1))).max(64 * 1024);
-    let share = (quic / u64::from(hy2_sessions.max(1))).clamp(64 * 1024, 1024 * 1024);
+    let share = (quic_cap / u64::from(hy2_sessions.max(1))).clamp(64 * 1024, 1024 * 1024);
     let mut quic_window = share.min(per_bdp);
     if quic_window < 64 * 1024 {
         quic_window = 64 * 1024;
@@ -167,7 +169,7 @@ pub fn size(inp: &Input) -> Plan {
         stream_window = w.min(quic_window).max(1);
     }
     let mut per_conn = (48 * 1024u64)
-        .min(vless / u64::from(vless_sessions.max(1)))
+        .min(vless_cap / u64::from(vless_sessions.max(1)))
         .max(8 * 1024);
     if let Some(c) = inp.per_conn_cap {
         per_conn = c.max(1);
@@ -184,8 +186,11 @@ pub fn size(inp: &Input) -> Plan {
         baseline: inp.baseline,
         budget,
         need,
-        vless_pool: vless,
-        quic_pool: quic,
+        pool: total,
+        vless_floor,
+        quic_floor,
+        vless_cap,
+        quic_cap,
         quic_window,
         stream_window,
         vless_sessions,
@@ -426,13 +431,16 @@ mod tests {
         assert_eq!(p.budget, 200 * mib - 40 * mib);
         // 12.5e6 B/s × 0.25 s × 2 = 6_250_000.
         assert_eq!(p.need, 6_250_000);
-        assert_eq!(p.quic_pool, 4_687_500);
-        assert_eq!(p.vless_pool, 1_562_500);
-        assert!(p.quic_pool + p.vless_pool <= p.budget);
-        assert_eq!(p.vless_sessions, 13);
-        assert_eq!(p.hy2_sessions, 17);
-        assert_eq!(p.quic_window, 183_823);
-        assert_eq!(p.stream_window, 45_955);
+        assert_eq!(p.pool, 6_250_000);
+        assert_eq!(p.vless_floor, p.pool * 15 / 100);
+        assert_eq!(p.quic_floor, p.vless_floor);
+        assert_eq!(p.vless_cap, p.pool - p.quic_floor);
+        assert_eq!(p.quic_cap, p.pool - p.vless_floor);
+        assert!(p.pool <= p.budget);
+        assert_eq!(p.vless_sessions, 46);
+        assert_eq!(p.hy2_sessions, 20);
+        assert_eq!(p.quic_window, 156_250);
+        assert_eq!(p.stream_window, 39_062);
         assert_eq!(p.per_conn, 48 * 1024);
     }
 
@@ -441,13 +449,15 @@ mod tests {
         let mib = 1024 * 1024u64;
         let p = size(&base(700 * mib, None, 125_000_000));
         assert_eq!(p.need, 62_500_000);
-        assert_eq!(p.quic_pool, 46_875_000);
-        assert_eq!(p.vless_pool, 15_625_000);
+        assert_eq!(p.pool, 62_500_000);
+        assert_eq!(p.vless_floor, 9_375_000);
+        assert_eq!(p.vless_cap, 53_125_000);
+        assert_eq!(p.quic_cap, 53_125_000);
         assert!(p.need < p.budget);
-        assert_eq!(p.vless_sessions, 136);
-        assert_eq!(p.hy2_sessions, 178);
-        assert_eq!(p.quic_window, 175_561);
-        assert_eq!(p.stream_window, 43_890);
+        assert_eq!(p.vless_sessions, 463);
+        assert_eq!(p.hy2_sessions, 202);
+        assert_eq!(p.quic_window, 154_702);
+        assert_eq!(p.stream_window, 38_675);
     }
 
     #[test]
@@ -456,8 +466,9 @@ mod tests {
         let q = size(&base(700 * 1024 * 1024, None, 125_000_000));
         assert!(!p.cgroup);
         assert_eq!(p.budget, q.budget);
-        assert_eq!(p.vless_pool, q.vless_pool);
-        assert_eq!(p.quic_pool, q.quic_pool);
+        assert_eq!(p.pool, q.pool);
+        assert_eq!(p.vless_cap, q.vless_cap);
+        assert_eq!(p.quic_cap, q.quic_cap);
         assert_eq!(p.quic_window, q.quic_window);
     }
 
@@ -470,8 +481,10 @@ mod tests {
         // 30% of 256 MiB, then minus the 40 MiB baseline. Need is larger.
         assert_eq!(p.budget, 80_530_636 - 40 * 1024 * 1024);
         assert!(p.need > p.budget);
-        assert_eq!(p.quic_pool + p.vless_pool, p.budget);
-        assert_eq!(p.quic_pool, p.budget * 3 / 4);
+        assert_eq!(p.pool, p.budget);
+        assert_eq!(p.vless_floor, p.pool * 15 / 100);
+        assert_eq!(p.quic_floor, p.vless_floor);
+        assert_eq!(p.vless_cap, p.pool - p.quic_floor);
         assert!(p.budget < p.ceiling);
     }
 
@@ -484,8 +497,9 @@ mod tests {
         assert_eq!(p.ceiling, DEFAULT_CEILING);
         assert_eq!(p.budget, DEFAULT_CEILING - 40 * 1024 * 1024);
         let capped = size(&base(2 * 1024 * 1024 * 1024, None, 125_000_000));
-        assert_eq!(p.vless_pool, capped.vless_pool);
-        assert_eq!(p.quic_pool, capped.quic_pool);
+        assert_eq!(p.pool, capped.pool);
+        assert_eq!(p.vless_cap, capped.vless_cap);
+        assert_eq!(p.quic_cap, capped.quic_cap);
     }
 
     #[test]
@@ -494,8 +508,9 @@ mod tests {
         inp.vless_pool = Some(4 * 1024 * 1024);
         inp.sessions = Some(100);
         let p = size(&inp);
-        assert_eq!(p.vless_pool, 4 * 1024 * 1024);
-        assert_eq!(p.quic_pool, 4_687_500);
+        assert_eq!(p.vless_cap, 4 * 1024 * 1024);
+        assert_eq!(p.quic_cap, 5_312_500);
+        assert_eq!(p.pool, 6_250_000);
         assert_eq!(p.vless_sessions, 80);
         assert_eq!(p.hy2_sessions, 20);
     }

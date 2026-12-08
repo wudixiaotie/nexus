@@ -108,6 +108,16 @@ Soak with that plan, 128 VLESS + 32 Hy2 × 50 MiB:
 
 156 of 160 finished. Four Hy2 flows never got past the auth response (`peer_sent` stayed at 116, one frame left on the send queue) and the curls hit the 180 s timeout. No `ERROR` line. Both pools stayed inside the derived budgets. The earlier soak, before relay bytes were charged to the pool, peaked at 157.6 MiB with the VLESS pool under 16 KiB.
 
+## Stuck Hy2 flows
+
+Four of 32 Hy2 downloads sat at `peer_sent` 116 (the auth response) with one frame on the send queue until the 180 s curl timeout. Nothing was logged at error level. Pure ACK packets were counted in `in_flight`. The peer never ACKs an ACK, and the PTO scan skips non-eliciting packets, so those bytes never left the congestion window. Once they passed the window, STREAM frames were rebuilt into the queue on every send attempt and never transmitted. A one-byte PING also failed header protection and was put back the same way.
+
+`ack_only_packets_do_not_fill_the_window` and `acks_go_out_when_the_congestion_window_is_full` cover the two halves: ACKs do not consume the window, and a full window still emits an ACK while the data frame stays queued. `pacer_deadline_rearms_after_the_bucket_is_empty` checks that a refused send does not move the pacer clock. `cargo test --lib` is 81 passed.
+
+After that fix, three direct soaks (128 VLESS + 32 Hy2 × 50 MiB) on one server process were 160/160, then 148/160, then 136/160. The later misses were Hy2 curls hitting 180 s with no `peer_sent` 116 line; the send queue was not stuck at the auth response. One more soak on the send-mode build, with the Hy2 clients restarted, was 160/160 in 128 s (60 s of that is the idle wait). Peak sample RSS 48,400 KiB. Shared-pool peaks in that run: VLESS 14,684,160, QUIC 5,212,608, sum 19,896,768, inside the 62,500,000 byte pool (caps 53,125,000 each).
+
+The comparison with quic-go, hysteria, sing-box, and Xray, and what we adopted or skipped, is `docs/DESIGN_NOTES.md`.
+
 ## Lines
 
 | Module | Lines |
