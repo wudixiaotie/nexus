@@ -1,0 +1,10 @@
+[package]
+name = "udpbuf"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Raise a UDP socket buffer, including SO_RCVBUFFORCE when permitted."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+libc = "0.2"
