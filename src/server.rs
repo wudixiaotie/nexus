@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, RwLock, Semaphore};
@@ -50,8 +50,13 @@ pub struct Shared {
     pub hs: Arc<Semaphore>,
     /// Concurrent handshakes and decoy pages per source (/64 for IPv6).
     pub per_ip: std::sync::Mutex<HashMap<IpAddr, u32>>,
+    /// Failed Hy2 logins per source (/64 for IPv6), for backoff (M6).
+    pub auth_fail: std::sync::Mutex<AuthBackoff>,
     /// Decoy-page exchanges in progress, separate from handshake slots.
     pub fallback: Arc<Semaphore>,
+    /// Blocks for decoy-page exchanges, apart from the VLESS pool (C6), so
+    /// probes cannot eat into proxy memory: FALLBACK_SLOTS x 4 blocks.
+    pub fallback_pool: Arc<Pool>,
     pub vless: Arc<Semaphore>,
     pub hy2: Arc<Semaphore>,
     pub allow_loopback: bool,
@@ -80,11 +85,16 @@ pub async fn serve(opts: Opts) -> Result<()> {
     }
     let refresh = Arc::clone(&shared);
     tokio::spawn(async move {
+        let mut n: u32 = 0;
         loop {
             match refresh.dns.lookup(&refresh.domain).await {
                 Ok(ips) => refresh.guard.set_domain_ips(ips),
                 Err(e) => ::log::debug!("domain resolve: {e}"),
             }
+            if n % 6 == 5 {
+                refresh.guard.refresh_local();
+            }
+            n = n.wrapping_add(1);
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
@@ -101,6 +111,14 @@ pub async fn serve(opts: Opts) -> Result<()> {
     let renew = Arc::clone(&shared);
     tokio::spawn(async move {
         acme_loop(renew, udp_addr).await;
+    });
+    // The logger buffers; this bounds how stale the file can be.
+    tokio::spawn(async {
+        let mut t = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            t.tick().await;
+            ::log::logger().flush();
+        }
     });
     if std::env::var_os("NEXUS_POOL_LOG").is_some() {
         let watch = Arc::clone(&shared);
@@ -139,7 +157,9 @@ pub async fn serve(opts: Opts) -> Result<()> {
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
             if let Err(e) = handle_tcp(sock, peer, shared).await {
-                ::log::info!("{peer} {e}");
+                // Mostly probes and scanners: not worth a disk write each
+                // (M15).
+                ::log::debug!("{peer} {e}");
             }
         });
     }
@@ -184,7 +204,9 @@ impl Shared {
             // the per-IP limit keeps one source from holding them all.
             hs: Arc::new(Semaphore::new(HS_SLOTS)),
             per_ip: std::sync::Mutex::new(HashMap::new()),
+            auth_fail: std::sync::Mutex::new(AuthBackoff::default()),
             fallback: Arc::new(Semaphore::new(FALLBACK_SLOTS)),
+            fallback_pool: Pool::new(FALLBACK_SLOTS * 4 * 16 * 1024),
             vless: Arc::new(Semaphore::new(plan.vless_sessions as usize)),
             hy2: Arc::new(Semaphore::new(plan.hy2_sessions as usize)),
             allow_loopback: opts.allow_loopback,
@@ -259,26 +281,25 @@ async fn certs_view(shared: Arc<Shared>) -> Arc<RwLock<Option<CertSnap>>> {
     // Publish the current certificate before the socket accepts a packet.
     // A follower republishes whatever ACME swaps in afterwards.
     let lock = Arc::new(RwLock::new(None));
-    {
-        let cur = shared.cert.read().await.clone();
-        *lock.write().await = cur.map(|c| (*c).clone());
-    }
-    let dst = Arc::clone(&lock);
+    let mut seen = shared.cert.read().await.clone();
+    *lock.write().await = seen.as_ref().map(|c| (**c).clone());
+    let dst = Arc::downgrade(&lock);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            // The endpoint that owned the view is gone (restart): stop (L5).
+            let Some(dst) = dst.upgrade() else { break };
             let cur = shared.cert.read().await.clone();
-            let same = {
-                let have = dst.read().await;
-                match (have.as_ref(), cur.as_ref()) {
-                    (Some(a), Some(b)) => a.key_pkcs8 == b.key_pkcs8 && a.chain == b.chain,
-                    (None, None) => true,
-                    _ => false,
-                }
+            // ACME swaps in a new Arc: a pointer compare, no chain compare.
+            let same = match (&seen, &cur) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
             };
             // Replace only on change so the parsed signing key stays cached.
             if !same {
-                *dst.write().await = cur.map(|c| (*c).clone());
+                *dst.write().await = cur.as_ref().map(|c| (**c).clone());
+                seen = cur;
             }
         }
     });
@@ -318,22 +339,30 @@ async fn run_issue(shared: &Shared) -> Result<()> {
     let mut cfg = Config::load(&shared.db_path)?;
     let account = cfg.acme_sk_pkcs8.clone();
     let path = shared.db_path.clone();
-    let issued: Issued = acme::issue(
-        &shared.acme_directory,
-        &shared.domain,
-        account,
-        |key| {
-            let mut c = Config::load(&path).unwrap_or(cfg.clone());
-            c.acme_sk_pkcs8 = Some(key.to_vec());
-            c.store(&path)?;
-            cfg = c;
-            Ok(())
-        },
-        Arc::clone(&shared.challenge),
-        shared.allow_loopback,
-        &shared.acme_email,
+    let issued: Issued = tokio::time::timeout(
+        acme::ORDER_TIMEOUT,
+        acme::issue(
+            &shared.acme_directory,
+            &shared.domain,
+            account,
+            |key| {
+                // Re-read under the lock: a CLI change made since startup must
+                // survive, and a read error must not be papered over (M12).
+                let _lock = crate::config::DbLock::acquire(&path)?;
+                let mut c = Config::load(&path)?;
+                c.acme_sk_pkcs8 = Some(key.to_vec());
+                c.store(&path)?;
+                cfg = c;
+                Ok(())
+            },
+            Arc::clone(&shared.challenge),
+            shared.allow_loopback,
+            &shared.acme_email,
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| err!("acme order timeout"))??;
+    let _lock = crate::config::DbLock::acquire(&shared.db_path)?;
     let mut cfg = Config::load(&shared.db_path)?;
     cfg.acme_sk_pkcs8 = Some(issued.account_pkcs8);
     cfg.certs = issued.chain.clone();
@@ -341,6 +370,7 @@ async fn run_issue(shared: &Shared) -> Result<()> {
     cfg.cert_not_before = Some(issued.not_before);
     cfg.cert_not_after = Some(issued.not_after);
     cfg.store(&shared.db_path)?;
+    drop(_lock);
     let snap = Arc::new(CertSnap::new(issued.cert_key_pkcs8, issued.chain));
     *shared.cert.write().await = Some(snap);
     *shared.cert_times.write().await = (Some(issued.not_before), Some(issued.not_after));
@@ -392,6 +422,39 @@ impl Drop for IpSlot {
 }
 
 /// IPv4 address, or the /64 of an IPv6 address (one subscriber's prefix).
+/// Per-source backoff after failed Hy2 passwords: 2^n × 250 ms, at most
+/// 60 s. While a source is backing off its /auth is answered with the decoy
+/// page without looking at the password, so guessing gains nothing.
+#[derive(Default)]
+pub struct AuthBackoff {
+    map: HashMap<IpAddr, (u32, std::time::Instant)>,
+}
+
+const AUTH_BACKOFF_MAX_IPS: usize = 4096;
+
+impl AuthBackoff {
+    pub fn blocked(&self, ip: IpAddr, now: std::time::Instant) -> bool {
+        self.map.get(&ip_key(ip)).map(|e| now < e.1).unwrap_or(false)
+    }
+
+    pub fn fail(&mut self, ip: IpAddr, now: std::time::Instant) {
+        if self.map.len() >= AUTH_BACKOFF_MAX_IPS {
+            self.map.retain(|_, e| now < e.1 + Duration::from_secs(60));
+            if self.map.len() >= AUTH_BACKOFF_MAX_IPS {
+                return;
+            }
+        }
+        let e = self.map.entry(ip_key(ip)).or_insert((0, now));
+        e.0 = e.0.saturating_add(1);
+        let wait = Duration::from_millis(250u64 << e.0.min(8)).min(Duration::from_secs(60));
+        e.1 = now + wait;
+    }
+
+    pub fn ok(&mut self, ip: IpAddr) {
+        self.map.remove(&ip_key(ip));
+    }
+}
+
 fn ip_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -428,10 +491,10 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
         Err(_) => return Ok(()),
     };
     let hello = incoming.hello;
-    if hello.sni.as_deref() != Some(shared.domain.as_str()) {
-        return Ok(());
-    }
-    if hello.offers_alpn(b"acme-tls/1") {
+    // M4: a wrong or missing SNI gets the decoy site, like a default vhost,
+    // instead of a silent close.
+    let sni_ok = hello.sni.as_deref() == Some(shared.domain.as_str());
+    if sni_ok && hello.offers_alpn(b"acme-tls/1") {
         if let Some(ch) = shared.challenge.lock().await.clone() {
             if ch.domain.eq_ignore_ascii_case(&shared.domain) {
                 let key = handshake::p384_from_pkcs8(&ch.key_pkcs8)?;
@@ -455,18 +518,16 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
         }
     }
     let now = util::now_unix();
-    let mut replay = shared.replay.lock().await;
-    let replayed = replay.contains(&hello.session_id, now);
-    let auth = if replayed {
-        None
-    } else {
+    // X25519 and the AEAD check run without the replay lock (L1); the
+    // check-and-insert below is one critical section.
+    let auth = if sni_ok {
         reality::authenticate(&shared.reality_sk, &shared.short_id, &hello, now)
+    } else {
+        None
     };
     if let Some(auth_key) = auth {
-        if !replay.remember(&hello.session_id, now) {
-            drop(replay);
-        } else {
-            drop(replay);
+        let fresh = shared.replay.lock().await.remember(&hello.session_id, now);
+        if fresh {
             drop(permit);
             drop(ip_slot);
             let Ok(vpermit) = shared.vless.clone().try_acquire_owned() else {
@@ -496,8 +557,6 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
             drop(vpermit);
             return res;
         }
-    } else {
-        drop(replay);
     }
     // The decoy page has its own small slot count, keeps the per-IP slot,
     // and has one deadline for the whole exchange, so idle probes cannot
@@ -541,7 +600,7 @@ async fn serve_fallback(
             &hello,
             &id,
             chosen,
-            Arc::clone(&shared.vless_pool),
+            Arc::clone(&shared.fallback_pool),
             Some(target),
         )
         .await?;
@@ -552,6 +611,10 @@ async fn serve_fallback(
         };
         return serve_page(speak, r, w).await;
     }
+    // No certificate yet (before ACME): refuse the way a TLS server with
+    // no matching vhost does (M4).
+    let mut sock = sock;
+    clienthello::send_alert(&mut sock, clienthello::ALERT_UNRECOGNIZED_NAME).await;
     Ok(())
 }
 
@@ -589,7 +652,15 @@ async fn finish_tls(
     pool: Arc<Pool>,
     pad_to: Option<usize>,
 ) -> Result<(TlsRead, TlsWrite)> {
-    let flight = handshake::accept(hello, id, alpn, None)?;
+    let flight = match handshake::accept(hello, id, alpn, None) {
+        Ok(f) => f,
+        Err(e) => {
+            // M4: e.g. no X25519 share. Say so instead of closing silently.
+            let mut sock = sock;
+            clienthello::send_alert(&mut sock, clienthello::ALERT_HANDSHAKE_FAILURE).await;
+            return Err(e);
+        }
+    };
     let target = pad_to
         .unwrap_or(flight.handshake_flight.len())
         .max(flight.handshake_flight.len());
@@ -601,7 +672,7 @@ async fn finish_tls(
     let mut r = TlsRead::new(rh, flight.client_hs, prefix, pool);
     let fin = read_handshake_message(&mut r).await?;
     handshake::verify_client_finished(&flight.client_hs.secret, &flight.transcript_hash, &fin)?;
-    r.install_keys(flight.client_ap);
+    r.install_keys(flight.client_ap)?;
     w.install_keys(flight.server_ap);
     Ok((r, w))
 }
@@ -695,7 +766,7 @@ async fn relay(
 ) -> Result<()> {
     let pool = &shared.vless_pool;
     let read_cap = shared.per_conn.clamp(1024, 8192);
-    let (mut dr, mut dw) = dest.into_split();
+    let (dr, mut dw) = dest.into_split();
     let last = Arc::new(std::sync::atomic::AtomicU64::new(millis()));
     let idle = Arc::clone(&last);
     let bw = Arc::clone(&shared.bw);
@@ -723,6 +794,12 @@ async fn relay(
             loop {
                 let mut inbuf = [0u8; 8192];
                 let n = read.read_into(&mut inbuf[..cap]).await?;
+                if n == 0 {
+                    // Client finished sending: half-close toward the origin
+                    // and keep the download running (H12).
+                    let _ = dw.shutdown().await;
+                    return Ok::<(), Error>(());
+                }
                 touch.store(millis(), Ordering::Relaxed);
                 // Charged after the read, for the bytes actually read (M1).
                 pace(&mut up_pacer, &bw, false, n).await;
@@ -747,6 +824,10 @@ async fn relay(
             loop {
                 let mut inbuf = [0u8; 8192];
                 let n = read.read_into(&mut inbuf[..cap]).await?;
+                if n == 0 {
+                    let _ = dw.shutdown().await;
+                    return Ok(());
+                }
                 touch.store(millis(), Ordering::Relaxed);
                 pace(&mut up_pacer, &bw, false, n).await;
                 dw.write_all(&inbuf[..n]).await?;
@@ -802,12 +883,17 @@ async fn relay(
                 drop(buf);
             }
         }
+        // Origin finished: close_notify and FIN toward the client. The
+        // upload may still be running (H12).
+        write.close().await;
         Ok::<(), Error>(())
     };
+    // Both directions run to their own end, like Xray's two copies: one
+    // side's EOF half-closes the other instead of cancelling it. An error
+    // on either side ends both; the idle timer covers a stuck half.
     let idle_task = idle_wait(&idle);
     tokio::select! {
-        r = up => r,
-        r = down => r,
+        r = async { tokio::try_join!(up, down).map(|_| ()) } => r,
         _ = idle_task => Err(err!("idle timeout")),
     }
 }
@@ -849,12 +935,12 @@ async fn pace(pacer: &mut Pacer, bw: &Arc<Bandwidth>, down: bool, n: usize) {
         .await;
 }
 
+/// Monotonic milliseconds since the first call (M17): a wall-clock step
+/// (NTP, manual date) must not fire or postpone the idle timeout.
 fn millis() -> u64 {
-    use std::time::SystemTime;
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // Offset by a day so 0 always reads as "long ago".
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 86_400_000
 }
 
 async fn serve_page(alpn: &[u8], mut read: TlsRead, mut write: TlsWrite) -> Result<()> {
@@ -952,6 +1038,7 @@ async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()
     send_uni(&session.egress, 11, &crate::h3::uni_stream_header(0x03)).await?;
     let authed = Arc::new(AtomicBool::new(false));
     let udp = Arc::new(Hy2Udp::new(session.egress.clone(), Arc::clone(&shared)));
+    let peer_ip = session.peer.ip();
     while let Some(ev) = session.ingress.recv().await {
         match ev {
             Ingress::Bidi(stream) => {
@@ -960,7 +1047,7 @@ async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()
                 let flag = Arc::clone(&authed);
                 let udp = Arc::clone(&udp);
                 tokio::spawn(async move {
-                    if let Err(e) = hy2_bidi(stream, s, egress, flag, udp).await {
+                    if let Err(e) = hy2_bidi(stream, s, egress, flag, udp, peer_ip).await {
                         ::log::debug!("hy2 stream {e}");
                     }
                 });
@@ -1162,6 +1249,7 @@ async fn hy2_bidi(
     egress: tokio::sync::mpsc::Sender<Egress>,
     authed: Arc<AtomicBool>,
     udp: Arc<Hy2Udp>,
+    peer_ip: IpAddr,
 ) -> Result<()> {
     let mut buf = Vec::new();
     let (typ, n) = loop {
@@ -1292,14 +1380,38 @@ async fn hy2_bidi(
     let path = crate::hpack::header(&headers.headers, ":path").unwrap_or(b"");
     let authz = crate::hpack::header(&headers.headers, "hysteria-auth").unwrap_or(b"");
     let cc = crate::hpack::header(&headers.headers, "hysteria-cc-rx").unwrap_or(b"0");
-    let ok = method == b"POST" && path == b"/auth" && {
-        let s = String::from_utf8_lossy(authz);
-        let Some((name, pass)) = s.split_once(':') else {
-            return serve_h3_404(&egress, stream.id).await;
+    let is_auth = method == b"POST" && path == b"/auth";
+    let now = std::time::Instant::now();
+    let backing_off = is_auth
+        && !authed.load(Ordering::Acquire)
+        && shared
+            .auth_fail
+            .lock()
+            .map(|b| b.blocked(peer_ip, now))
+            .unwrap_or(false);
+    let ok = is_auth && !backing_off && {
+        // Constant-time on both fields, and every user is compared (M6).
+        let (name, pass) = match authz.iter().position(|&b| b == b':') {
+            Some(i) => (&authz[..i], &authz[i + 1..]),
+            None => (&authz[..], &b""[..]),
         };
         let users = shared.users.read().await;
-        users.iter().any(|u| u.name == name && u.password == pass)
+        let mut hit = false;
+        for u in users.iter() {
+            let m = ct_eq(u.name.as_bytes(), name) & ct_eq(u.password.as_bytes(), pass);
+            hit |= m;
+        }
+        hit
     };
+    if is_auth && !backing_off {
+        if let Ok(mut b) = shared.auth_fail.lock() {
+            if ok {
+                b.ok(peer_ip);
+            } else {
+                b.fail(peer_ip, now);
+            }
+        }
+    }
     if ok {
         match shared.hy2.clone().try_acquire_owned() {
             Ok(p) => {
@@ -1351,19 +1463,21 @@ async fn hy2_bidi(
                         .await
                         .ok();
                 } else {
-                    serve_h3_404(&egress, stream.id).await?;
+                    serve_h3_page(&egress, stream.id).await?;
                 }
             }
         }
     } else {
-        serve_h3_404(&egress, stream.id).await?;
+        serve_h3_page(&egress, stream.id).await?;
     }
     Ok(())
 }
 
-async fn serve_h3_404(egress: &tokio::sync::mpsc::Sender<Egress>, id: u64) -> Result<()> {
+/// The decoy answer to any request that is not a successful /auth: the
+/// same 200 page the TCP fallback serves (M5), like hysteria's masquerade.
+async fn serve_h3_page(egress: &tokio::sync::mpsc::Sender<Egress>, id: u64) -> Result<()> {
     let hdr = crate::h3::headers_frame(&[
-        (b":status", b"404"),
+        (b":status", b"200"),
         (b"content-type", b"text/html; charset=utf-8"),
         (b"content-length", PAGE.len().to_string().as_bytes()),
     ]);
@@ -1395,7 +1509,7 @@ async fn relay_quic(
     pool: Arc<Pool>,
     bw: Arc<Bandwidth>,
 ) -> Result<()> {
-    let (mut dr, mut dw) = dest.into_split();
+    let (dr, mut dw) = dest.into_split();
     if first.len() > already {
         dw.write_all(&first[already..]).await?;
     }
@@ -1492,6 +1606,7 @@ fn pool_class() -> Class {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
     use crate::quic::{BytesIn, StreamOut};
 
     #[test]
@@ -1567,4 +1682,24 @@ mod tests {
         assert_eq!(got, 64 * 1024);
         origin.await.unwrap();
     }
+
+    #[test]
+    fn auth_backoff_grows_and_clears() {
+        let mut b = AuthBackoff::default();
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(!b.blocked(ip, t0));
+        b.fail(ip, t0);
+        assert!(b.blocked(ip, t0));
+        assert!(!b.blocked(ip, t0 + Duration::from_millis(600)));
+        for _ in 0..20 {
+            b.fail(ip, t0);
+        }
+        assert!(b.blocked(ip, t0 + Duration::from_secs(59)));
+        assert!(!b.blocked(ip, t0 + Duration::from_secs(61)), "capped at 60 s");
+        b.ok(ip);
+        assert!(!b.blocked(ip, t0));
+        assert!(ct_eq(b"pass", b"pass") && !ct_eq(b"pass", b"pasS") && !ct_eq(b"pass", b"pas"));
+    }
+
 }
