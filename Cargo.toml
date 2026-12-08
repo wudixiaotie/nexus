@@ -1,6 +1,6 @@
 [package]
 name = "nexus"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 
 [dependencies]
@@ -24,6 +24,7 @@ chrono = "0.4"
 argon2 = "0.5"
 hmac = "0.12"
 sha1 = "0.10"
+libc = "0.2"
 qrcode = "0.14"
 
 [profile.release]

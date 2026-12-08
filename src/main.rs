@@ -61,10 +61,10 @@ enum ProviderAction {
 
 #[derive(Subcommand)]
 enum UserAction {
-    /// Create a new user. Password is set on the command line, or "-" to read one line from stdin.
-    Create { name: String, password: String },
-    /// Set a new password and TOTP secret for an existing user
-    Passwd { name: String, password: String },
+    /// Create a new user. The password is typed hidden, twice.
+    Create { name: String },
+    /// Set a new password and TOTP secret. The password is typed hidden, twice.
+    Passwd { name: String },
     /// Delete a user by name
     Del { name: String },
     /// List all users
@@ -203,8 +203,8 @@ fn handle_provider_cmd(conn: &Connection, action: ProviderAction) -> anyhow::Res
 
 fn handle_user_cmd(conn: &Connection, action: UserAction) -> anyhow::Result<()> {
     match action {
-        UserAction::Create { name, password } => {
-            let password = read_secret(password)?;
+        UserAction::Create { name } => {
+            let password = prompt_password_twice()?;
             ensure_password(&password)?;
             let (hash, totp) = credentials(&password)?;
             let id = Uuid::new_v4().to_string();
@@ -216,8 +216,8 @@ fn handle_user_cmd(conn: &Connection, action: UserAction) -> anyhow::Result<()> 
             println!("Created user: {}", name);
             print_totp(&name, &totp);
         }
-        UserAction::Passwd { name, password } => {
-            let password = read_secret(password)?;
+        UserAction::Passwd { name } => {
+            let password = prompt_password_twice()?;
             ensure_password(&password)?;
             let (hash, totp) = credentials(&password)?;
             let user_id: Option<String> = conn
@@ -263,13 +263,64 @@ fn handle_user_cmd(conn: &Connection, action: UserAction) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn read_secret(password: String) -> anyhow::Result<String> {
-    if password != "-" {
-        return Ok(password);
+fn prompt_password_twice() -> anyhow::Result<String> {
+    let first = prompt_hidden("密码: ")?;
+    let second = prompt_hidden("再输入一次: ")?;
+    if first != second {
+        anyhow::bail!("两次密码不一致");
     }
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    Ok(first)
+}
+
+fn prompt_hidden(prompt: &str) -> anyhow::Result<String> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    let mut tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| anyhow::anyhow!("请在终端里输入密码"))?;
+    let fd = tty.as_raw_fd();
+    let mut old = std::mem::MaybeUninit::<libc::termios>::uninit();
+    if unsafe { libc::tcgetattr(fd, old.as_mut_ptr()) } != 0 {
+        anyhow::bail!("无法读取终端设置");
+    }
+    let old = unsafe { old.assume_init() };
+    let mut hidden = old;
+    hidden.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } != 0 {
+        anyhow::bail!("无法关闭密码回显");
+    }
+    let restore = NoEcho { fd, old };
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if tty.read(&mut byte)? == 0 {
+            break;
+        }
+        if byte[0] == b'\n' || byte[0] == b'\r' {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+    drop(restore);
+    eprintln!();
+    String::from_utf8(buf).map_err(|_| anyhow::anyhow!("密码不是文本"))
+}
+
+struct NoEcho {
+    fd: i32,
+    old: libc::termios,
+}
+
+impl Drop for NoEcho {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.old);
+        }
+    }
 }
 
 fn ensure_password(password: &str) -> anyhow::Result<()> {
@@ -301,8 +352,9 @@ fn random_bytes(n: usize) -> anyhow::Result<Vec<u8>> {
 
 fn print_totp(name: &str, secret: &str) {
     let url = format!(
-        "otpauth://totp/Nexus:{}?secret={}&issuer=Nexus&algorithm=SHA1&digits=6&period=30",
-        name, secret
+        "otpauth://totp/Nexus:{}?secret={}&issuer=Nexus",
+        url_encode(name),
+        secret
     );
     println!("用手机验证器扫下面的二维码。验证码每 30 秒变一次，密钥只显示这一次。");
     if let Err(err) = print_qr(&url) {
@@ -312,17 +364,42 @@ fn print_totp(name: &str, secret: &str) {
     println!("{url}");
 }
 
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn print_qr(data: &str) -> anyhow::Result<()> {
-    let code = qrcode::QrCode::new(data.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let code = qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::L)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let w = code.width();
-    let q = 2;
+    let q = 1;
     let n = w + q * 2;
-    for y in 0..n {
+    let dark = |x: usize, y: usize| {
+        x >= q && y >= q && x < w + q && y < w + q && code[(x - q, y - q)] == qrcode::types::Color::Dark
+    };
+    let mut y = 0;
+    while y < n {
         for x in 0..n {
-            let dark = x >= q && y >= q && x < w + q && y < w + q && code[(x - q, y - q)] == qrcode::types::Color::Dark;
-            print!("{}", if dark { "\u{1b}[40m  \u{1b}[0m" } else { "\u{1b}[47m  \u{1b}[0m" });
+            let top = dark(x, y);
+            let bottom = y + 1 < n && dark(x, y + 1);
+            let cell = match (top, bottom) {
+                (true, true) => "\u{1b}[30;47m\u{2588}\u{1b}[0m",
+                (true, false) => "\u{1b}[30;47m\u{2580}\u{1b}[0m",
+                (false, true) => "\u{1b}[30;47m\u{2584}\u{1b}[0m",
+                (false, false) => "\u{1b}[47m \u{1b}[0m",
+            };
+            print!("{cell}");
         }
         println!();
+        y += 2;
     }
     Ok(())
 }
