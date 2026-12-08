@@ -6,19 +6,25 @@ One statically linked binary. It serves VLESS + XTLS-Vision + Reality on TCP 443
 
 There is no text config and no SQLite database. All state lives in one custom binary file, `/var/lib/nexus/nexus.db` (override with `--db`). Mode is `0600`. It is not meant to be edited by hand.
 
-The file starts with the magic `NXDB`, a 16-bit format version (`1`), the body length, and the first 16 bytes of `SHA-256` over the body. The body holds the domain, the Reality private key and 8-byte `short_id`, users (UUID plus Hysteria2 password), the ACME account key, the current certificate chain and key, the VPS bandwidth, and any memory overrides. Writes go to a temporary file in the same directory, `fsync`, rename, then `fsync` the directory.
+The file starts with the magic `NXDB`, a 16-bit format version (`1`), the body length, and the first 16 bytes of `SHA-256` over the body. The body holds the domain, the Reality private key and 8-byte `short_id`, users (UUID plus Hysteria2 password), the ACME account key, the ACME email and directory, the current certificate chain and key, the VPS bandwidth, and any memory overrides. Writes go to a temporary file in the same directory, `fsync`, rename, then `fsync` the directory.
 
 `nexus config` is the only way to change the domain, the Reality key, users, and bandwidth. The running daemon reads the file at startup and writes it only when the ACME account key or the certificate changes. It refuses to start until bandwidth is set.
 
 ```bash
 nexus --db /var/lib/nexus/nexus.db config set domain example.com
 nexus config set bandwidth 100mbit 100mbit   # up, then down; total for every connection
+nexus config set acme-email wudixiaotie@users.noreply.github.com
+nexus config set acme-directory https://acme-v02.api.letsencrypt.org/directory
 nexus config gen reality          # prints the client public key and short id
-nexus config gen user alice       # UUID for VLESS, password for Hysteria2
-nexus config rm user alice
+nexus config add user alice       # UUID for VLESS, password for Hysteria2
+nexus config del user alice
 nexus config set limit rtt 250ms  # optional override; see below
+nexus config del limit rtt
 nexus config check
-nexus config show                 # redacts private keys; prints the derived plan
+nexus config show                 # masks passwords and the Reality private key
+nexus config show --reveal        # prints passwords, hy2:// links, and the private key
+nexus -h
+nexus config -h
 ```
 
 `UP` is the cap on bytes from clients into nexus. `DOWN` is the cap on bytes from nexus out to clients. A bare integer is bytes per second. `kbit`, `mbit`, and `gbit` (and the `kbps` / `mbps` / `gbps` spellings) are decimal bits per second. The cap is the server's total, split evenly across active VLESS and Hysteria2 connections. Brutal uses `min(that share, the client's Hysteria-CC-RX)`. With no declared rate the sender is BBR, still bounded by the share. The Hysteria auth response reports the server's ingress share as `Hysteria-CC-RX`.
@@ -84,6 +90,24 @@ cargo build --release --target x86_64-unknown-linux-musl
 ```
 
 Confirm the binary is static with `file` and `ldd`. An OpenRC example is `deploy/nexus.openrc`. It sets `MIMALLOC_PURGE_DELAY=100` and `MIMALLOC_ARENA_EAGER_COMMIT=0`.
+
+## Deploy
+
+On a fresh Alpine host that already has an SSH key in `/root/.ssh/authorized_keys` (the usual `reinstall.sh --ssh-port` result):
+
+```bash
+./deploy/deploy.sh node1 100mbit 100mbit
+```
+
+The name becomes hostname `vps-node1` and domain `proxy.example.com`. The two bandwidth arguments are required (or the script prompts on a terminal). Up is client to nexus, down is nexus to client. The script installs the latest GitHub release (`nexus-linux-amd64` or `nexus-linux-arm64`, checked against `SHA256SUMS`), creates the `nexus` user and `/var/lib/nexus` (mode 0700), installs `deploy/nexus.openrc`, and writes the domain, ACME email and directory, bandwidth, Reality key, and the users `alice` and `bob` only through `nexus config`. Running it again does not rotate those secrets unless `--force` is passed. It then waits for the TLS-ALPN-01 certificate and checks that `https://<domain>/` serves the fallback page.
+
+Hysteria2 salamander obfuscation from the previous sing-box setup is not supported. Client links have no `obfs` parameter.
+
+The first release is published by pushing a `v*` tag. Do not invent extra assets; the workflow uploads `nexus-linux-amd64`, `nexus-linux-arm64`, and `SHA256SUMS`.
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
 
 ## Dependencies
 

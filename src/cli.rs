@@ -12,14 +12,20 @@ pub const DEFAULT_ACME: &str = "https://acme-v02.api.letsencrypt.org/directory";
 #[derive(Clone, Debug)]
 pub enum Command {
     Run,
+    Help(String),
     SetDomain(String),
     SetBandwidth(String, String),
     SetLimit(String, String),
-    GenReality,
-    GenUser(String),
+    SetAcmeEmail(String),
+    SetAcmeDirectory(String),
+    DelLimit(String),
+    DelAcmeEmail,
+    DelAcmeDirectory,
+    GenReality { force: bool },
+    GenUser { name: String, force: bool },
     RmUser(String),
     Check,
-    Show,
+    Show { reveal: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -69,9 +75,16 @@ impl Opts {
                 acme_directory = need(&args, i, "--acme-directory")?.to_string();
             } else if a == "--allow-loopback" {
                 allow_loopback = true;
-            } else if a == "-h" || a == "--help" {
-                return Err(Error::new(help()));
-            } else if a.starts_with('-') {
+            } else if (a == "-h" || a == "--help" || a == "help") && rest.is_empty() {
+                return Ok(Opts {
+                    db,
+                    log,
+                    listen,
+                    allow_loopback,
+                    acme_directory,
+                    cmd: Command::Help(help()),
+                });
+            } else if a.starts_with('-') && rest.is_empty() {
                 return Err(err!("unknown flag {a}"));
             } else {
                 rest.push(a.clone());
@@ -104,10 +117,18 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
     if rest.is_empty() {
         return Ok(Command::Run);
     }
+    if rest[0] == "help" {
+        return Ok(Command::Help(help()));
+    }
     if rest[0] != "config" {
         return Err(err!("unknown command {}", rest[0]));
     }
-    match rest.get(1).map(String::as_str) {
+    let sub = rest.get(1).map(String::as_str);
+    if sub.is_none() || sub == Some("-h") || sub == Some("--help") || sub == Some("help") {
+        return Ok(Command::Help(config_help()));
+    }
+    let force = rest.iter().any(|s| s == "--force");
+    match sub {
         Some("set") if rest.get(2).map(String::as_str) == Some("domain") && rest.len() == 4 => {
             Ok(Command::SetDomain(rest[3].clone()))
         }
@@ -117,51 +138,168 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
         Some("set") if rest.get(2).map(String::as_str) == Some("limit") && rest.len() == 5 => {
             Ok(Command::SetLimit(rest[3].clone(), rest[4].clone()))
         }
+        Some("set") if rest.get(2).map(String::as_str) == Some("acme-email") && rest.len() == 4 => {
+            Ok(Command::SetAcmeEmail(rest[3].clone()))
+        }
+        Some("set")
+            if rest.get(2).map(String::as_str) == Some("acme-directory") && rest.len() == 4 =>
+        {
+            Ok(Command::SetAcmeDirectory(rest[3].clone()))
+        }
         Some("gen") if rest.get(2).map(String::as_str) == Some("reality") && rest.len() == 3 => {
-            Ok(Command::GenReality)
+            Ok(Command::GenReality { force: false })
+        }
+        Some("gen")
+            if rest.get(2).map(String::as_str) == Some("reality") && rest.len() == 4 && force =>
+        {
+            Ok(Command::GenReality { force: true })
         }
         Some("gen") if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 4 => {
-            Ok(Command::GenUser(rest[3].clone()))
+            Ok(Command::GenUser {
+                name: rest[3].clone(),
+                force: false,
+            })
         }
-        Some("rm") if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 4 => {
+        Some("gen")
+            if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 5 && force =>
+        {
+            let name = rest[3..]
+                .iter()
+                .find(|s| s.as_str() != "--force")
+                .cloned()
+                .unwrap_or_default();
+            Ok(Command::GenUser { name, force: true })
+        }
+        Some("add") if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 4 => {
+            Ok(Command::GenUser {
+                name: rest[3].clone(),
+                force: false,
+            })
+        }
+        Some("rm") | Some("del")
+            if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 4 =>
+        {
             Ok(Command::RmUser(rest[3].clone()))
         }
+        Some("del") if rest.get(2).map(String::as_str) == Some("limit") && rest.len() == 4 => {
+            Ok(Command::DelLimit(rest[3].clone()))
+        }
+        Some("del") if rest.get(2).map(String::as_str) == Some("acme-email") && rest.len() == 3 => {
+            Ok(Command::DelAcmeEmail)
+        }
+        Some("del")
+            if rest.get(2).map(String::as_str) == Some("acme-directory") && rest.len() == 3 =>
+        {
+            Ok(Command::DelAcmeDirectory)
+        }
         Some("check") if rest.len() == 2 => Ok(Command::Check),
-        Some("show") if rest.len() == 2 => Ok(Command::Show),
-        _ => Err(Error::new(help())),
+        Some("show") if rest.len() == 2 => Ok(Command::Show { reveal: false }),
+        Some("show") if rest.len() == 3 && rest[2] == "--reveal" => {
+            Ok(Command::Show { reveal: true })
+        }
+        _ => Err(Error::new(config_help())),
     }
 }
 
 pub fn help() -> String {
     "\
-nexus [--db PATH] [--log PATH] [--listen ADDR] [--acme-directory URL] [--allow-loopback]
-nexus config set domain DOMAIN
-nexus config set bandwidth UP DOWN
-nexus config set limit KEY VALUE
-nexus config gen reality
-nexus config gen user NAME
-nexus config rm user NAME
-nexus config check
-nexus config show
+nexus — VLESS Reality 与 Hysteria2 服务器
 
-State lives in one binary database (default /var/lib/nexus/nexus.db). It is
-not edited by hand. `nexus config` is the only way to change domain, Reality
-keys, users, and the VPS bandwidth. The daemon writes only ACME account and
-certificate updates.
+用法
+  nexus [全局选项]                 前台运行（OpenRC 使用这一条）
+  nexus [全局选项] config ...      读写二进制数据库
+  nexus -h | --help | help         本说明，退出码 0
 
-`set bandwidth` is required before the daemon will start. UP is the cap on
-bytes from clients into nexus, DOWN is the cap on bytes from nexus out to
-clients. Both are the server's total, shared by every connection. A bare
-integer is bytes/s. Suffixes kbit, mbit, gbit (and kbps, mbps, gbps) are
-decimal bits/s.
+全局选项
+  --db PATH              数据库，默认 /var/lib/nexus/nexus.db
+  --log PATH             日志，默认 /var/log/nexus.log（32 MiB 后轮转为 nexus.log.1）
+  --listen ADDR          监听地址，默认 0.0.0.0:443（TCP 立即绑定，UDP 在证书就绪后绑定）
+  --acme-directory URL   未写入数据库时使用的 ACME 目录，默认
+                         https://acme-v02.api.letsencrypt.org/directory
+  --allow-loopback       仅测试：允许连出 127.0.0.0/8 与 ::1。不写入数据库
 
-`set limit` overrides one derived memory value. KEY is fraction (percent),
-ceiling, rtt, headroom, vless-pool, quic-pool, sessions, quic-window,
-stream-window, or per-conn. Sizes take kib/mib/gib. rtt takes ms. `config
-show` prints the bandwidth and the derived plan.
+退出码
+  0  成功，包括 -h/--help
+  1  命令失败（配置不完整、文件错误、运行时错误）
+  2  用法错误
 
---allow-loopback is a test-only switch. It permits 127.0.0.0/8 and ::1 as
-outbound targets and is off by default. It is not stored in the database.
+运行前必须已设置带宽，否则进程拒绝启动：
+  nexus config set bandwidth <上行> <下行>
+上行是客户端到 nexus 的总上限，下行是 nexus 到客户端的总上限。
+整数单位是字节/秒；kbit mbit gbit（以及 kbps mbps gbps）是十进制比特/秒。
+
+配置子命令见：nexus config -h
+"
+    .to_string()
+}
+
+pub fn config_help() -> String {
+    "\
+nexus config — 唯一允许的配置入口。状态在一个二进制库里，不要手改。
+
+用法
+  nexus config set domain DOMAIN
+  nexus config set bandwidth UP DOWN
+  nexus config set acme-email EMAIL
+  nexus config set acme-directory HTTPS-URL
+  nexus config set limit KEY VALUE
+  nexus config add user NAME
+  nexus config gen user NAME [--force]
+  nexus config gen reality [--force]
+  nexus config del user NAME
+  nexus config rm user NAME
+  nexus config del limit KEY
+  nexus config del acme-email
+  nexus config del acme-directory
+  nexus config check
+  nexus config show [--reveal]
+  nexus config -h
+
+set / add / del
+  domain            主机名，Reality SNI 与证书名
+  bandwidth         必填。UP DOWN，见 nexus -h
+  acme-email        写入 ACME 账户 contact（mailto:）
+  acme-directory    覆盖 --acme-directory，必须是 https URL
+  limit KEY VALUE   覆盖启动时推导的内存参数。KEY：
+                      fraction     可用内存百分比，30 或 0.30
+                      ceiling      硬顶，默认 200mib
+                      rtt          假定往返，默认 250ms
+                      headroom     带宽时延积倍数，默认 2
+                      vless-pool   VLESS 一侧上限（字节，可带 kib/mib）
+                      quic-pool    QUIC 一侧上限
+                      sessions     总会话数，按 4:1 分给 VLESS 与 Hy2
+                      quic-window  连接接收窗口
+                      stream-window 流接收窗口
+                      per-conn     单连接一次读取的字节数
+                    未设置的项由启动时的内存与带宽推导：
+                    预算 = min(可用内存的 30%, 200 MiB) − 基线；
+                    缓冲池 = min(带宽 × 250ms × 2, 预算)，每侧至少留 15%。
+  add user NAME     新建用户（已存在则失败）。打印 UUID 与 Hy2 密码
+  gen user NAME     同 add；--force 则更换该用户的 UUID 与密码
+  gen reality       生成 Reality 私钥与 short_id。已存在则只打印公钥；
+                    --force 重新生成
+  del/rm user NAME  删除用户
+  del limit KEY     去掉一项覆盖，恢复推导值
+  del acme-email / del acme-directory
+                    清除对应字段
+
+show
+  打印域名、Reality 公钥、short_id、用户 UUID、带宽、推导结果、证书有效期。
+  密码与 Reality 私钥默认打码。--reveal 才打印密码、hy2:// 链接和私钥十六进制。
+  vless:// 链接不含密码，始终打印。
+
+check
+  域名、Reality、至少一个用户、带宽都齐才打印 ok。
+
+退出码与全局选项同 nexus -h。守护进程只回写 ACME 账户和证书。
+
+示例
+  nexus config set domain proxy.example.com
+  nexus config set bandwidth 100mbit 100mbit
+  nexus config set acme-email wudixiaotie@users.noreply.github.com
+  nexus config gen reality
+  nexus config add user alice
+  nexus config show --reveal
 "
     .to_string()
 }
@@ -183,7 +321,19 @@ mod tests {
         assert!(matches!(o.cmd, Command::Run));
         assert_eq!(o.db, PathBuf::from("/tmp/n.db"));
         let o = Opts::parse(&args("config gen user ada")).unwrap();
-        assert!(matches!(o.cmd, Command::GenUser(n) if n == "ada"));
+        assert!(matches!(o.cmd, Command::GenUser { name, force } if name == "ada" && !force));
+        let o = Opts::parse(&args("config add user ada")).unwrap();
+        assert!(matches!(o.cmd, Command::GenUser { force: false, .. }));
+        let o = Opts::parse(&args("config gen reality --force")).unwrap();
+        assert!(matches!(o.cmd, Command::GenReality { force: true }));
+        let o = Opts::parse(&args("config show --reveal")).unwrap();
+        assert!(matches!(o.cmd, Command::Show { reveal: true }));
+        let o = Opts::parse(&args("config del limit rtt")).unwrap();
+        assert!(matches!(o.cmd, Command::DelLimit(k) if k == "rtt"));
+        let o = Opts::parse(&args("config -h")).unwrap();
+        assert!(matches!(o.cmd, Command::Help(t) if t.contains("acme-email")));
+        let o = Opts::parse(&args("-h")).unwrap();
+        assert!(matches!(o.cmd, Command::Help(t) if t.contains("退出码")));
         let o = Opts::parse(&args("config set bandwidth 100mbit 50mbit")).unwrap();
         assert!(matches!(o.cmd, Command::SetBandwidth(u, d) if u == "100mbit" && d == "50mbit"));
         let o = Opts::parse(&args("config set limit ceiling 200mib")).unwrap();

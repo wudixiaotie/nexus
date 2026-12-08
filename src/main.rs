@@ -7,6 +7,15 @@ use nexus::config;
 use nexus::log;
 
 fn main() -> ExitCode {
+    // `nexus config show | grep -q` closes stdout early. A broken pipe is
+    // success for a CLI, not a panic.
+    std::panic::set_hook(Box::new(|info| {
+        let msg = info.to_string();
+        if msg.contains("Broken pipe") {
+            std::process::exit(0);
+        }
+        eprintln!("nexus: {msg}");
+    }));
     let opts = match Opts::parse(&std::env::args().collect::<Vec<_>>()) {
         Ok(o) => o,
         Err(e) => {
@@ -14,6 +23,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Command::Help(text) = &opts.cmd {
+        println!("{text}");
+        return ExitCode::SUCCESS;
+    }
     if !matches!(opts.cmd, Command::Run) {
         return match dispatch_config(&opts) {
             Ok(()) => ExitCode::SUCCESS,
@@ -54,11 +67,16 @@ fn dispatch_config(opts: &Opts) -> nexus::Result<()> {
         Command::SetDomain(d) => config::cmd_set_domain(&opts.db, d),
         Command::SetBandwidth(up, down) => config::cmd_set_bandwidth(&opts.db, up, down),
         Command::SetLimit(k, v) => config::cmd_set_limit(&opts.db, k, v),
-        Command::GenReality => config::cmd_gen_reality(&opts.db),
-        Command::GenUser(n) => config::cmd_gen_user(&opts.db, n),
+        Command::SetAcmeEmail(e) => config::cmd_set_acme_email(&opts.db, e),
+        Command::SetAcmeDirectory(u) => config::cmd_set_acme_directory(&opts.db, u),
+        Command::DelLimit(k) => config::cmd_del_limit(&opts.db, k),
+        Command::DelAcmeEmail => config::cmd_del_acme_email(&opts.db),
+        Command::DelAcmeDirectory => config::cmd_del_acme_directory(&opts.db),
+        Command::GenReality { force } => config::cmd_gen_reality(&opts.db, *force),
+        Command::GenUser { name, force } => config::cmd_gen_user(&opts.db, name, *force),
         Command::RmUser(n) => config::cmd_rm_user(&opts.db, n),
         Command::Check => config::cmd_check(&opts.db),
-        Command::Show => config::cmd_show(&opts.db),
-        Command::Run => unreachable!(),
+        Command::Show { reveal } => config::cmd_show(&opts.db, *reveal),
+        Command::Help(_) | Command::Run => unreachable!(),
     }
 }

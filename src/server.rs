@@ -51,6 +51,7 @@ pub struct Shared {
     pub hy2: Arc<Semaphore>,
     pub allow_loopback: bool,
     pub acme_directory: String,
+    pub acme_email: String,
     pub guard: Guard,
     pub dns: Resolver,
     pub cert: RwLock<Option<Arc<CertSnap>>>,
@@ -162,7 +163,8 @@ impl Shared {
             vless: Arc::new(Semaphore::new(plan.vless_sessions as usize)),
             hy2: Arc::new(Semaphore::new(plan.hy2_sessions as usize)),
             allow_loopback: opts.allow_loopback,
-            acme_directory: opts.acme_directory,
+            acme_directory: cfg.acme_directory.clone().unwrap_or(opts.acme_directory),
+            acme_email: cfg.acme_email.clone().unwrap_or_default(),
             guard: Guard::collect(opts.allow_loopback),
             dns: Resolver::from_system(),
             cert: RwLock::new(cert),
@@ -279,6 +281,7 @@ async fn run_issue(shared: &Shared) -> Result<()> {
         },
         Arc::clone(&shared.challenge),
         shared.allow_loopback,
+        &shared.acme_email,
     )
     .await?;
     let mut cfg = Config::load(&shared.db_path)?;

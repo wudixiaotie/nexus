@@ -73,6 +73,10 @@ pub struct Config {
     pub cert_not_before: Option<u64>,
     pub cert_not_after: Option<u64>,
     pub limits: Limits,
+    /// Contact address sent to the ACME server, when set.
+    pub acme_email: Option<String>,
+    /// ACME directory URL. Empty means the daemon flag or the Let's Encrypt default.
+    pub acme_directory: Option<String>,
 }
 
 impl Default for Config {
@@ -88,6 +92,8 @@ impl Default for Config {
             cert_not_before: None,
             cert_not_after: None,
             limits: Limits::default(),
+            acme_email: None,
+            acme_directory: None,
         }
     }
 }
@@ -164,6 +170,9 @@ impl Config {
         if self.limits.has_override() {
             flags |= 0x20;
         }
+        if self.acme_email.is_some() || self.acme_directory.is_some() {
+            flags |= 0x40;
+        }
         body.push(flags);
         if let Some(sk) = &self.reality_sk {
             body.extend_from_slice(sk);
@@ -213,6 +222,10 @@ impl Config {
             body.extend_from_slice(&self.limits.quic_window.unwrap_or(0).to_be_bytes());
             body.extend_from_slice(&self.limits.stream_window.unwrap_or(0).to_be_bytes());
             body.extend_from_slice(&self.limits.per_conn_cap.unwrap_or(0).to_be_bytes());
+        }
+        if flags & 0x40 != 0 {
+            put_str(&mut body, self.acme_email.as_deref().unwrap_or(""))?;
+            put_str(&mut body, self.acme_directory.as_deref().unwrap_or(""))?;
         }
         Ok(body)
     }
@@ -266,6 +279,16 @@ impl Config {
             cfg.limits.quic_window = opt_u64(take_u64(&mut body)?);
             cfg.limits.stream_window = opt_u64(take_u64(&mut body)?);
             cfg.limits.per_conn_cap = opt_u64(take_u64(&mut body)?);
+        }
+        if flags & 0x40 != 0 {
+            let email = take_str(&mut body)?;
+            let directory = take_str(&mut body)?;
+            if !email.is_empty() {
+                cfg.acme_email = Some(email);
+            }
+            if !directory.is_empty() {
+                cfg.acme_directory = Some(directory);
+            }
         }
         if !body.is_empty() {
             return Err(err!("database trailing bytes"));
@@ -535,8 +558,18 @@ pub fn cmd_set_domain(path: &Path, domain: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_gen_reality(path: &Path) -> Result<()> {
+pub fn cmd_gen_reality(path: &Path, force: bool) -> Result<()> {
     let mut cfg = load_or_empty(path)?;
+    if cfg.reality_sk.is_some() && !force {
+        println!("reality already set");
+        if let Some(pk) = cfg.reality_public() {
+            println!("public_key {}", hex_encode(&pk));
+        }
+        if let Some(sid) = cfg.short_id {
+            println!("short_id {}", hex_encode(&sid));
+        }
+        return Ok(());
+    }
     let (sk, pk) = crate::crypto::x25519_generate();
     let sid: [u8; 8] = util::random();
     cfg.reality_sk = Some(sk);
@@ -547,13 +580,16 @@ pub fn cmd_gen_reality(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_gen_user(path: &Path, name: &str) -> Result<()> {
+pub fn cmd_gen_user(path: &Path, name: &str, force: bool) -> Result<()> {
     if !util::valid_name(name) {
         return Err(err!("invalid user name"));
     }
     let mut cfg = load_or_empty(path)?;
     if cfg.users.iter().any(|u| u.name == name) {
-        return Err(err!("user {name} already exists"));
+        if !force {
+            return Err(err!("user {name} already exists"));
+        }
+        cfg.users.retain(|u| u.name != name);
     }
     let user = User {
         name: name.to_string(),
@@ -632,7 +668,65 @@ pub fn cmd_check(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_show(path: &Path) -> Result<()> {
+pub fn cmd_set_acme_email(path: &Path, email: &str) -> Result<()> {
+    if !email.contains('@') || email.contains(['"', '\\', ' ']) {
+        return Err(err!("invalid acme email"));
+    }
+    let mut cfg = load_or_empty(path)?;
+    cfg.acme_email = Some(email.to_string());
+    cfg.store(path)?;
+    println!("acme_email {email}");
+    Ok(())
+}
+
+pub fn cmd_set_acme_directory(path: &Path, url: &str) -> Result<()> {
+    if !url.starts_with("https://") {
+        return Err(err!("acme directory must be an https URL"));
+    }
+    let mut cfg = load_or_empty(path)?;
+    cfg.acme_directory = Some(url.to_string());
+    cfg.store(path)?;
+    println!("acme_directory {url}");
+    Ok(())
+}
+
+pub fn cmd_del_acme_email(path: &Path) -> Result<()> {
+    let mut cfg = Config::load(path)?;
+    cfg.acme_email = None;
+    cfg.store(path)?;
+    println!("acme_email cleared");
+    Ok(())
+}
+
+pub fn cmd_del_acme_directory(path: &Path) -> Result<()> {
+    let mut cfg = Config::load(path)?;
+    cfg.acme_directory = None;
+    cfg.store(path)?;
+    println!("acme_directory cleared");
+    Ok(())
+}
+
+pub fn cmd_del_limit(path: &Path, key: &str) -> Result<()> {
+    let mut cfg = Config::load(path)?;
+    match key {
+        "fraction" => cfg.limits.fraction_ppm = None,
+        "ceiling" => cfg.limits.ceiling = None,
+        "rtt" => cfg.limits.rtt_ms = None,
+        "headroom" => cfg.limits.headroom_x100 = None,
+        "vless-pool" => cfg.limits.vless_pool = None,
+        "quic-pool" => cfg.limits.quic_pool = None,
+        "sessions" => cfg.limits.sessions = None,
+        "quic-window" => cfg.limits.quic_window = None,
+        "stream-window" => cfg.limits.stream_window = None,
+        "per-conn" => cfg.limits.per_conn_cap = None,
+        _ => return Err(err!("unknown limit {key}")),
+    }
+    cfg.store(path)?;
+    println!("cleared limit {key}");
+    Ok(())
+}
+
+pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
     let cfg = Config::load(path)?;
     println!(
         "domain {}",
@@ -665,8 +759,30 @@ pub fn cmd_show(path: &Path) -> Result<()> {
         ),
         _ => println!("cert absent"),
     }
-    println!("reality_private redacted");
-    println!("cert_private redacted");
+    if reveal {
+        match cfg.reality_sk {
+            Some(sk) => println!("reality_private {}", hex_encode(&sk)),
+            None => println!("reality_private -"),
+        }
+    } else {
+        println!("reality_private redacted");
+    }
+    println!(
+        "cert_private {}",
+        if cfg.cert_key_pkcs8.is_some() {
+            "present"
+        } else {
+            "absent"
+        }
+    );
+    match &cfg.acme_email {
+        Some(e) => println!("acme_email {e}"),
+        None => println!("acme_email -"),
+    }
+    match &cfg.acme_directory {
+        Some(u) => println!("acme_directory {u}"),
+        None => println!("acme_directory default"),
+    }
     match (cfg.limits.bw_up, cfg.limits.bw_down) {
         (Some(up), Some(down)) => {
             println!("bandwidth_up {up}");
@@ -707,7 +823,13 @@ pub fn cmd_show(path: &Path) -> Result<()> {
         println!("override per_conn {v}");
     }
     for u in &cfg.users {
-        println!("user {} uuid {}", u.name, uuid_format(&u.uuid));
+        let password = if reveal { u.password.as_str() } else { "***" };
+        println!(
+            "user {} uuid {} password {}",
+            u.name,
+            uuid_format(&u.uuid),
+            password
+        );
         if !cfg.domain.is_empty() {
             if let Some(pk) = cfg.reality_public() {
                 let sid = cfg.short_id.map(|s| hex_encode(&s)).unwrap_or_default();
@@ -721,10 +843,17 @@ pub fn cmd_show(path: &Path) -> Result<()> {
                     u.name
                 );
             }
-            println!(
-                "hy2://{}:{}@{}:443?sni={}&alpn=h3#{}",
-                u.name, u.password, cfg.domain, cfg.domain, u.name
-            );
+            if reveal {
+                println!(
+                    "hy2://{}:{}@{}:443?sni={}&alpn=h3#{}",
+                    u.name, u.password, cfg.domain, cfg.domain, u.name
+                );
+            } else {
+                println!(
+                    "hy2://{}:***@{}:443?sni={}&alpn=h3#{}",
+                    u.name, cfg.domain, cfg.domain, u.name
+                );
+            }
         }
     }
     Ok(())
@@ -749,16 +878,28 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("nexus.db");
         cmd_set_domain(&path, "example.com").unwrap();
-        cmd_gen_reality(&path).unwrap();
-        cmd_gen_user(&path, "alice").unwrap();
+        cmd_gen_reality(&path, false).unwrap();
+        cmd_gen_user(&path, "alice", false).unwrap();
         assert!(Config::load(&path).unwrap().integrity().is_err());
         cmd_set_bandwidth(&path, "100mbit", "100mbit").unwrap();
         cmd_set_limit(&path, "rtt", "250ms").unwrap();
+        cmd_set_acme_email(&path, "wudixiaotie@users.noreply.github.com").unwrap();
+        cmd_set_acme_directory(&path, "https://acme-v02.api.letsencrypt.org/directory").unwrap();
+        let before = Config::load(&path).unwrap().reality_sk;
+        cmd_gen_reality(&path, false).unwrap();
+        assert_eq!(Config::load(&path).unwrap().reality_sk, before);
+        cmd_del_limit(&path, "rtt").unwrap();
         let cfg = Config::load(&path).unwrap();
         cfg.integrity().unwrap();
         assert_eq!(cfg.limits.bw_up, Some(12_500_000));
         assert_eq!(cfg.limits.bw_down, Some(12_500_000));
-        assert_eq!(cfg.limits.rtt_ms, Some(250));
+        assert_eq!(cfg.limits.rtt_ms, None);
+        assert_eq!(cfg.acme_email.as_deref(), Some("wudixiaotie@users.noreply.github.com"));
+        assert!(cfg
+            .acme_directory
+            .as_deref()
+            .unwrap()
+            .starts_with("https://"));
         let plan = cfg.memory_plan();
         assert!(plan.pool > 0 && plan.vless_cap > 0 && plan.quic_cap > 0);
         assert_eq!(cfg.domain, "example.com");

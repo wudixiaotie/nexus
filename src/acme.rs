@@ -36,6 +36,13 @@ pub struct Issued {
     pub not_after: u64,
 }
 
+fn acme_account_body(email: &str) -> String {
+    if email.is_empty() {
+        return r#"{"termsOfServiceAgreed":true}"#.to_string();
+    }
+    format!(r#"{{"termsOfServiceAgreed":true,"contact":["mailto:{email}"]}}"#)
+}
+
 pub async fn issue(
     directory: &str,
     domain: &str,
@@ -43,6 +50,7 @@ pub async fn issue(
     mut persist_account: impl FnMut(&[u8]) -> Result<()>,
     challenge: Arc<Mutex<Option<ChallengeCert>>>,
     allow_loopback: bool,
+    email: &str,
 ) -> Result<Issued> {
     let account = match account_pkcs8 {
         Some(k) => k,
@@ -87,7 +95,7 @@ pub async fn issue(
         &key,
         None,
         &nonce,
-        r#"{"termsOfServiceAgreed":true}"#,
+        &acme_account_body(email),
     )
     .await?;
     nonce = nonce2;
