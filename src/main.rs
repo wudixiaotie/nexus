@@ -1,3 +1,5 @@
+mod gateway;
+
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -29,10 +31,24 @@ struct Cli {
 enum Commands {
     /// Start the HTTP server
     Serve {
-        /// Port to listen on (default: 8080)
-        #[arg(default_value = "8080")]
+        /// Port on 127.0.0.1 (default: 8888)
+        #[arg(default_value = "8888")]
         port: u16,
+        /// Public DNS name. Enables HTTPS and ACME TLS-ALPN-01.
+        #[arg(long, env = "NEXUS_DOMAIN")]
+        domain: Option<String>,
+        /// ACME directory URL
+        #[arg(long, env = "NEXUS_ACME_DIRECTORY", default_value = "https://acme-v02.api.letsencrypt.org/directory")]
+        acme_directory: String,
+        /// PEM certificate directory shared with shoes
+        #[arg(long, env = "NEXUS_CERT_DIR", default_value = "/var/lib/nexus/certs")]
+        cert_dir: std::path::PathBuf,
+        /// Force plaintext HTTP even when a domain is set
+        #[arg(long)]
+        http: bool,
     },
+    /// Print an X25519 Reality keypair (base64url, no padding)
+    RealityKey,
     /// Manage users
     User {
         #[command(subcommand)]
@@ -102,27 +118,46 @@ async fn main() -> anyhow::Result<()> {
     init_db(&conn)?;
 
     match cli.command {
-        Commands::Serve { port } => {
+        Commands::Serve {
+            port,
+            domain,
+            acme_directory,
+            cert_dir,
+            http,
+        } => {
             let state = AppState {
                 db: Arc::new(Mutex::new(conn)),
                 http: Client::builder().build()?,
             };
 
-            let app = Router::new()
-                .route("/nexus/api/login", post(login))
-                .route("/nexus/api/chat/completions", post(chat_completions))
-                .route("/nexus/api/conversations", get(list_conversations).post(create_conversation))
-                .route("/nexus/api/conversations/{id}", delete(delete_conversation).patch(set_conversation_choice))
-                .route("/nexus/api/conversations/{id}/messages", get(get_messages))
-                .route("/nexus/api/models", get(list_models))
-                .route("/health", get(|| async { "ok" }))
-                .layer(axum::extract::DefaultBodyLimit::max(40 * 1024 * 1024))
-                .with_state(state);
+            let app = gateway::attach(
+                Router::new()
+                    .route("/nexus/api/login", post(login))
+                    .route("/nexus/api/chat/completions", post(chat_completions))
+                    .route("/nexus/api/conversations", get(list_conversations).post(create_conversation))
+                    .route("/nexus/api/conversations/{id}", delete(delete_conversation).patch(set_conversation_choice))
+                    .route("/nexus/api/conversations/{id}/messages", get(get_messages))
+                    .route("/nexus/api/models", get(list_models))
+                    .route("/health", get(|| async { "ok" })),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(40 * 1024 * 1024))
+            .with_state(state);
 
-            let addr: SocketAddr = format!("127.0.0.1:{}", port).parse()?;
-            tracing::info!("Listening on {}", addr);
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, app).await?;
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
+            if http || domain.is_none() {
+                tracing::info!("plaintext HTTP on {addr}");
+                let listener = tokio::net::TcpListener::bind(addr).await?;
+                axum::serve(listener, app).await?;
+            } else {
+                let domain = domain.expect("domain");
+                tracing::info!("HTTPS on {addr} for {domain}");
+                gateway::serve_tls(addr, domain, acme_directory, cert_dir, app).await?;
+            }
+        }
+        Commands::RealityKey => {
+            let (private_key, public_key) = gateway::reality_keypair();
+            println!("private_key={private_key}");
+            println!("public_key={public_key}");
         }
         Commands::User { action } => handle_user_cmd(&conn, action)?,
         Commands::Provider { action } => handle_provider_cmd(&conn, action).await?,
