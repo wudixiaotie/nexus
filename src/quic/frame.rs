@@ -28,6 +28,17 @@ pub(crate) enum Frame {
     },
     HandshakeDone,
     Datagram(Vec<u8>),
+    /// RESET_STREAM. Parsed from the peer and sent when we abandon a stream.
+    ResetStream {
+        id: u64,
+        final_size: u64,
+    },
+    /// STOP_SENDING from the peer: it discards anything more on `id`.
+    StopSending {
+        id: u64,
+    },
+    /// MAX_STREAMS (bidirectional): the cumulative count the peer may open.
+    MaxStreamsBidi(u64),
     Close {
         code: u64,
     },
@@ -142,10 +153,24 @@ pub(crate) fn parse_frames(mut buf: &[u8]) -> Result<Vec<Frame>> {
         }
         // Consume frames we do not act on so a NEW_CONNECTION_ID or
         // PATH_CHALLENGE sitting in front of STREAM data does not drop it.
+        if b == 0x04 {
+            let (id, n1) = varint_parse(&buf[1..])?;
+            let (_, n2) = varint_parse(&buf[1 + n1..])?;
+            let (final_size, n3) = varint_parse(&buf[1 + n1 + n2..])?;
+            out.push(Frame::ResetStream { id, final_size });
+            buf = &buf[1 + n1 + n2 + n3..];
+            continue;
+        }
+        if b == 0x05 {
+            let (id, n1) = varint_parse(&buf[1..])?;
+            let (_, n2) = varint_parse(&buf[1 + n1..])?;
+            out.push(Frame::StopSending { id });
+            buf = &buf[1 + n1 + n2..];
+            continue;
+        }
         let rest = &buf[1..];
         let used = match b {
-            0x04 => skip_varints(rest, 3)?,
-            0x05 | 0x15 => skip_varints(rest, 2)?,
+            0x15 => skip_varints(rest, 2)?,
             0x07 => {
                 let (len, n) = varint_parse(rest)?;
                 let len = len as usize;
@@ -283,6 +308,21 @@ pub(crate) fn encode_frames(frames: &[Frame]) -> Vec<u8> {
                 o.push(0x11);
                 util::varint_push(&mut o, *id);
                 util::varint_push(&mut o, *max);
+            }
+            Frame::ResetStream { id, final_size } => {
+                o.push(0x04);
+                util::varint_push(&mut o, *id);
+                util::varint_push(&mut o, 0);
+                util::varint_push(&mut o, *final_size);
+            }
+            Frame::StopSending { id } => {
+                o.push(0x05);
+                util::varint_push(&mut o, *id);
+                util::varint_push(&mut o, 0);
+            }
+            Frame::MaxStreamsBidi(n) => {
+                o.push(0x12);
+                util::varint_push(&mut o, *n);
             }
             Frame::Close { code } => {
                 o.push(0x1c);

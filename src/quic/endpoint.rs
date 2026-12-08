@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use socket2::SockRef;
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, RwLock};
 
 use crate::bw::Bandwidth;
@@ -27,28 +28,33 @@ pub async fn endpoint(
     bw: Arc<Bandwidth>,
     session_tx: mpsc::Sender<QuicSession>,
 ) -> Result<()> {
-    // quic-go and Hysteria enlarge this socket. The kernel default is about
-    // 208 KiB. Every Hy2 flow shares it; once it overflows, the kernel counts
-    // RcvbufErrors and drops datagrams. A lost TCP response then sits forever:
-    // the client waits for it, and we wait for a request the client will not
-    // send until that response arrives. Linux doubles the setsockopt value
-    // and will not exceed net.core.rmem_max / wmem_max.
-    let raw = SockRef::from(&*sock);
-    let want = 4 * 1024 * 1024;
-    let _ = raw.set_recv_buffer_size(want);
-    let _ = raw.set_send_buffer_size(want);
-    ::log::info!(
-        "udp buffers recv {} send {}",
-        raw.recv_buffer_size().unwrap_or(0),
-        raw.send_buffer_size().unwrap_or(0)
-    );
+    // quic-go asks for ~7 MiB via SO_RCVBUF, then SO_RCVBUFFORCE (and the
+    // send equivalents). FORCE needs CAP_NET_ADMIN. Linux reports twice the
+    // stored size. Below the target the kernel cap won; the sender still
+    // has to survive the drops.
+    let want = 7 * 1024 * 1024;
+    let (recv, send) = udpbuf::raise(sock.as_raw_fd(), want).unwrap_or((0, 0));
+    ::log::info!("udp buffers recv {recv} send {send}");
+    if recv < want || send < want {
+        ::log::warn!(
+            "udp buffer below 7 MiB (recv {recv} send {send}); SO_RCVBUFFORCE needs CAP_NET_ADMIN"
+        );
+    }
     let mut routes: HashMap<Cid, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut dropped: u64 = 0;
     let (out_tx, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(2048);
     let send_sock = Arc::clone(&sock);
     tokio::spawn(async move {
+        // One failed datagram (ENOBUFS, EHOSTUNREACH, a peer address the
+        // route table rejects) must not end the writer every connection
+        // shares. quic-go logs send errors per packet and keeps going.
+        let mut errors: u64 = 0;
         while let Some((peer, pkt)) = out_rx.recv().await {
-            if send_sock.send_to(&pkt, peer).await.is_err() {
-                break;
+            if let Err(e) = send_sock.send_to(&pkt, peer).await {
+                errors = errors.saturating_add(1);
+                if errors == 1 || errors % 1000 == 0 {
+                    ::log::warn!("udp send to {peer}: {e} ({errors} errors)");
+                }
             }
         }
     });
@@ -64,7 +70,12 @@ pub async fn endpoint(
             None => continue,
         };
         if let Some(tx) = routes.get(&dcid) {
-            let _ = tx.try_send(pkt);
+            if tx.try_send(pkt).is_err() {
+                dropped = dropped.saturating_add(1);
+                if dropped == 1 || dropped % 1000 == 0 {
+                    ::log::warn!("udp demux dropped {dropped} datagrams; conn queue full");
+                }
+            }
             continue;
         }
         // New Initial only.
@@ -107,48 +118,120 @@ pub async fn endpoint(
 pub(crate) async fn drive_conn(
     peer: SocketAddr,
     scid: Cid,
-    mut pkts: mpsc::Receiver<Vec<u8>>,
+    pkts: mpsc::Receiver<Vec<u8>>,
     ingress: mpsc::Sender<Ingress>,
-    mut egress: mpsc::Receiver<Egress>,
+    egress: mpsc::Receiver<Egress>,
     certs: Arc<RwLock<Option<CertSnap>>>,
     pool: Arc<Pool>,
     bw: Arc<Bandwidth>,
     out: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> Result<()> {
     // The original DCID is learned from the first packet inside `input`.
-    let mut conn = Conn::new(peer, scid, Vec::new(), ingress, pool, bw);
+    let conn = Conn::new(peer, scid, Vec::new(), ingress, pool, bw);
+    run_conn(conn, pkts, egress, certs, out).await
+}
+
+fn take_egress(conn: &mut Conn, msg: Egress) {
+    match msg {
+        Egress::Stream { id, data, fin } => conn.enqueue_stream(id, data, fin),
+        Egress::Datagram(d) => conn.sendq.push_back(Frame::Datagram(d)),
+        Egress::Rate(r) => conn.set_rate(r),
+        Egress::Close => conn.closed = true,
+    }
+}
+
+pub(crate) async fn run_conn(
+    mut conn: Conn,
+    mut pkts: mpsc::Receiver<Vec<u8>>,
+    mut egress: mpsc::Receiver<Egress>,
+    certs: Arc<RwLock<Option<CertSnap>>>,
+    out: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(25));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // quic-go's pacingDeadline. Pending means "no pacer timer armed".
     let mut pace_sleep = std::pin::pin!(tokio::time::sleep(Duration::from_secs(3600)));
+    // Packets already counted in flight, waiting for the UDP writer. The
+    // connection loop must not await that writer: a full socket would block
+    // this task, so a TCPResponse enqueued by the relay after connect()
+    // would sit in the egress channel with nobody reading it.
+    let mut pending: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let mut wakes = [0u64; 4];
+    let mut wake_log = tokio::time::Instant::now();
     loop {
         tokio::select! {
             Some(pkt) = pkts.recv() => {
+                wakes[0] += 1;
                 conn.input(&pkt, &certs).await?;
             }
-            Some(msg) = egress.recv(), if conn.sendq.len() < 48 => {
-                match msg {
-                    Egress::Stream { id, data, fin } => conn.enqueue_stream(id, data, fin),
-                    Egress::Datagram(d) => conn.sendq.push_back(Frame::Datagram(d)),
-                    Egress::Rate(r) => conn.set_rate(r),
-                    Egress::Close => {
-                        conn.closed = true;
-                    }
-                }
+            // Always drain app writes. Gating this on sendq.len() left a
+            // TCPResponse unread while the client sat silent waiting for it:
+            // no further input arrived to re-check the guard, and the tick
+            // could not read the channel either.
+            Some(msg) = egress.recv() => {
+                wakes[1] += 1;
+                take_egress(&mut conn, msg);
             }
             _ = tick.tick() => {
+                wakes[2] += 1;
                 if conn.last_rx.elapsed() > crate::timer::QUIC_IDLE {
                     break;
                 }
             }
-            _ = &mut pace_sleep => {}
+            _ = &mut pace_sleep => {
+                wakes[3] += 1;
+            }
             else => break,
         }
-        for pkt in conn.drain_output() {
-            let _ = out.send((conn.peer, pkt)).await;
+        if std::env::var_os("NEXUS_POOL_LOG").is_some()
+            && wake_log.elapsed() >= Duration::from_secs(2)
+            && (!conn.sendq.is_empty() || !pending.is_empty())
+        {
+            wake_log = tokio::time::Instant::now();
+            ::log::info!(
+                "conn loop input {} app {} tick {} pace {} sendq {} pending {}",
+                wakes[0],
+                wakes[1],
+                wakes[2],
+                wakes[3],
+                conn.sendq.len(),
+                pending.len()
+            );
+        }
+        // Deliver anything the application couldn't take last time, then
+        // packetize. Skipping drain while a UDP send is queued is how a
+        // TCPResponse stayed in sendq until the client gave up.
+        conn.flush_inbound();
+        // Keep packetizing while the application has bytes. Stopping at 64
+        // left the TCPResponse in sendq for the whole time the UDP writer
+        // was behind, and nothing woke it until the client closed.
+        if pending.len() < 128 {
+            for pkt in conn.drain_output() {
+                pending.push_back(pkt);
+                if pending.len() >= 128 {
+                    break;
+                }
+            }
+        }
+        while let Some(pkt) = pending.pop_front() {
+            match out.try_send((conn.peer, pkt)) {
+                Ok(()) => {}
+                Err(TrySendError::Full((_, pkt))) => {
+                    pending.push_front(pkt);
+                    break;
+                }
+                Err(TrySendError::Closed(_)) => return Ok(()),
+            }
         }
         // Arm the pacer only after a real send attempt. A fresh Sleep is
         // pending until then, so an idle connection is woken by the loss tick.
-        if let Some(wait) = conn.pace_wait.take() {
+        // A packet still queued for the UDP writer retries on a short timer
+        // instead of blocking the loop.
+        if !pending.is_empty() {
+            pace_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + Duration::from_millis(1));
+        } else if let Some(wait) = conn.pace_wait.take() {
             pace_sleep
                 .as_mut()
                 .reset(tokio::time::Instant::now() + wait);
