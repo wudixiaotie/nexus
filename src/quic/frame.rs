@@ -39,10 +39,30 @@ pub(crate) enum Frame {
     },
     /// MAX_STREAMS (bidirectional): the cumulative count the peer may open.
     MaxStreamsBidi(u64),
+    /// CONNECTION_CLOSE. `app` is the 0x1d (application) variant.
     Close {
         code: u64,
+        app: bool,
     },
-    Other,
+    PathChallenge([u8; 8]),
+    PathResponse([u8; 8]),
+    /// A frame we consume without acting on, tagged with its type so the
+    /// connection can check it is allowed in the packet type it came in.
+    Other(u8),
+}
+
+impl Frame {
+    /// RFC 9000 12.4 table: frames an Initial or Handshake packet may carry.
+    pub(crate) fn allowed_in_long(&self) -> bool {
+        matches!(
+            self,
+            Frame::Padding
+                | Frame::Ping
+                | Frame::Ack { .. }
+                | Frame::Crypto { .. }
+                | Frame::Close { app: false, .. }
+        )
+    }
 }
 
 pub(crate) fn parse_frames(mut buf: &[u8]) -> Result<Vec<Frame>> {
@@ -148,8 +168,34 @@ pub(crate) fn parse_frames(mut buf: &[u8]) -> Result<Vec<Frame>> {
             continue;
         }
         if b == 0x1c || b == 0x1d {
-            out.push(Frame::Close { code: 0 });
+            let rest = &buf[1..];
+            let (code, mut i) = varint_parse(rest)?;
+            if b == 0x1c {
+                i += skip_varints(&rest[i..], 1)?;
+            }
+            let (len, n) = varint_parse(&rest[i..])?;
+            if (rest.len() - i - n) < len as usize {
+                return Err(err!("connection close"));
+            }
+            out.push(Frame::Close {
+                code,
+                app: b == 0x1d,
+            });
             break;
+        }
+        if b == 0x1a || b == 0x1b {
+            if buf.len() < 9 {
+                return Err(err!("path challenge"));
+            }
+            let mut d = [0u8; 8];
+            d.copy_from_slice(&buf[1..9]);
+            out.push(if b == 0x1a {
+                Frame::PathChallenge(d)
+            } else {
+                Frame::PathResponse(d)
+            });
+            buf = &buf[9..];
+            continue;
         }
         // Consume frames we do not act on so a NEW_CONNECTION_ID or
         // PATH_CHALLENGE sitting in front of STREAM data does not drop it.
@@ -192,17 +238,12 @@ pub(crate) fn parse_frames(mut buf: &[u8]) -> Result<Vec<Frame>> {
                 }
                 need
             }
-            0x1a | 0x1b => {
-                if rest.len() < 8 {
-                    return Err(err!("path challenge"));
-                }
-                8
-            }
-            // Keep the ACK (and anything else) already parsed. Dropping the
-            // whole packet because of a trailing frame we do not implement
-            // left the sender's packets in flight forever.
-            _ => break,
+            // Every RFC 9000 and RFC 9221 type is handled above. Anything
+            // else was not negotiated: FRAME_ENCODING_ERROR (RFC 9000 12.4),
+            // as quic-go does.
+            _ => return Err(err!("unknown frame type {b:#x}")),
         };
+        out.push(Frame::Other(b));
         buf = &buf[1 + used..];
     }
     Ok(out)
@@ -324,14 +365,63 @@ pub(crate) fn encode_frames(frames: &[Frame]) -> Vec<u8> {
                 o.push(0x12);
                 util::varint_push(&mut o, *n);
             }
-            Frame::Close { code } => {
-                o.push(0x1c);
+            Frame::Close { code, app } => {
+                o.push(if *app { 0x1d } else { 0x1c });
                 util::varint_push(&mut o, *code);
-                util::varint_push(&mut o, 0);
+                if !*app {
+                    util::varint_push(&mut o, 0);
+                }
                 util::varint_push(&mut o, 0);
             }
-            Frame::Other => {}
+            Frame::PathChallenge(d) => {
+                o.push(0x1a);
+                o.extend_from_slice(d);
+            }
+            Frame::PathResponse(d) => {
+                o.push(0x1b);
+                o.extend_from_slice(d);
+            }
+            Frame::Other(_) => {}
         }
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_frame_types_are_an_encoding_error() {
+        assert!(parse_frames(&[0x01, 0x40, 0x00]).is_err());
+        assert!(parse_frames(&[0x21]).is_err());
+    }
+
+    #[test]
+    fn close_and_path_frames_round_trip() {
+        let frames = vec![
+            Frame::PathChallenge([1, 2, 3, 4, 5, 6, 7, 8]),
+            Frame::Close {
+                code: 0x0a,
+                app: false,
+            },
+        ];
+        let out = parse_frames(&encode_frames(&frames)).unwrap();
+        assert!(matches!(out[0], Frame::PathChallenge(d) if d == [1, 2, 3, 4, 5, 6, 7, 8]));
+        assert!(matches!(out[1], Frame::Close { code: 0x0a, app: false }));
+        // 0x1d with a reason phrase.
+        let out = parse_frames(&[0x1d, 0x05, 0x02, b'h', b'i']).unwrap();
+        assert!(matches!(out[0], Frame::Close { code: 5, app: true }));
+        assert!(parse_frames(&[0x1d, 0x05, 0x09, b'h']).is_err());
+    }
+
+    #[test]
+    fn long_header_frame_table() {
+        assert!(Frame::Ping.allowed_in_long());
+        assert!(Frame::Close { code: 0, app: false }.allowed_in_long());
+        assert!(!Frame::Close { code: 0, app: true }.allowed_in_long());
+        assert!(!Frame::HandshakeDone.allowed_in_long());
+        assert!(!Frame::Datagram(vec![]).allowed_in_long());
+        assert!(!Frame::MaxData(1).allowed_in_long());
+    }
 }

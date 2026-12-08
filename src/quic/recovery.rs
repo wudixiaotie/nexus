@@ -26,8 +26,10 @@ pub(crate) struct Space {
     pub(crate) sent: VecDeque<Sent>,
     pub(crate) crypto_out: Vec<u8>,
     pub(crate) crypto_off_sent: usize,
-    pub(crate) crypto_in: Vec<(u64, Vec<u8>)>,
-    pub(crate) crypto_have: u64,
+    /// Contiguous CRYPTO bytes received from offset 0.
+    pub(crate) crypto_buf: Vec<u8>,
+    /// Out-of-order CRYPTO chunks past `crypto_buf`.
+    pub(crate) crypto_pending: Vec<(u64, Vec<u8>)>,
     /// Set when a packet arrives. Cleared when an ACK covering it is emitted.
     pub(crate) ack_pending: bool,
     pub(crate) largest_acked: u64,
@@ -44,8 +46,8 @@ impl Space {
             sent: VecDeque::new(),
             crypto_out: Vec::new(),
             crypto_off_sent: 0,
-            crypto_in: Vec::new(),
-            crypto_have: 0,
+            crypto_buf: Vec::new(),
+            crypto_pending: Vec::new(),
             ack_pending: false,
             largest_acked: 0,
             has_ack: false,

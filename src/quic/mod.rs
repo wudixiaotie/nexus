@@ -128,6 +128,11 @@ pub enum Egress {
     Datagram(Vec<u8>),
     /// Switch the sender to Brutal at `bytes_per_sec`. Zero keeps BBR.
     Rate(u64),
+    /// Abandon a stream both ways: RESET_STREAM plus STOP_SENDING, so it is
+    /// reaped even if the client never sends its FIN.
+    Abort {
+        id: u64,
+    },
     Close,
 }
 

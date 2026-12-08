@@ -136,7 +136,8 @@ fn take_egress(conn: &mut Conn, msg: Egress) {
         Egress::Stream { id, data, fin } => conn.enqueue_stream(id, data, fin),
         Egress::Datagram(d) => conn.sendq.push_back(Frame::Datagram(d)),
         Egress::Rate(r) => conn.set_rate(r),
-        Egress::Close => conn.closed = true,
+        Egress::Abort { id } => conn.abort_stream(id),
+        Egress::Close => conn.fail(super::conn::code::NO_ERROR),
     }
 }
 
