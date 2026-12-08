@@ -1011,15 +1011,65 @@ async fn get_messages(
     Ok(Json(msgs))
 }
 
-async fn list_models(State(state): State<AppState>) -> Result<Response, StatusCode> {
-    // 简单返回已配置的 providers 作为可选模型来源
-    let db = state.db.lock().await;
-    let mut stmt = db.prepare("SELECT name FROM providers").map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let names: Vec<String> = stmt.query_map([], |row| row.get(0)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .collect::<Result<Vec<_>, _>>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+fn model_ids_from_body(body: &serde_json::Value) -> Vec<String> {
+    body.get("data")
+        .and_then(|data| data.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(|id| id.as_str()).map(|id| id.to_string()))
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
-    let models: Vec<_> = names.iter().map(|n| serde_json::json!({"id": n, "object": "model"})).collect();
-    Ok(Json(serde_json::json!({"object": "list", "data": models})).into_response())
+async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, StatusCode> {
+    let _user_id = auth(&headers, &state.db).await?;
+    let providers: Vec<(String, String, String)> = {
+        let db = state.db.lock().await;
+        let mut stmt = db
+            .prepare("SELECT name, base_url, api_key FROM providers ORDER BY name")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    };
+
+    let jobs = providers.into_iter().map(|(name, base_url, api_key)| {
+        let http = state.http.clone();
+        async move {
+            let url = format!("{}/models", base_url.trim_end_matches('/'));
+            let result = http
+                .get(&url)
+                .header("authorization", format!("Bearer {api_key}"))
+                .timeout(std::time::Duration::from_secs(8))
+                .send()
+                .await;
+            match result {
+                Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+                    Ok(body) => (name, model_ids_from_body(&body), None),
+                    Err(_) => (name, Vec::new(), Some("响应不是模型列表".to_string())),
+                },
+                Ok(resp) => (name, Vec::new(), Some(resp.status().as_u16().to_string())),
+                Err(_) => (name, Vec::new(), Some("连不上".to_string())),
+            }
+        }
+    });
+    let fetched = futures_util::future::join_all(jobs).await;
+
+    let mut data = Vec::new();
+    let mut errors = Vec::new();
+    for (name, ids, err) in fetched {
+        for id in ids {
+            data.push(serde_json::json!({"id": id, "provider": name, "object": "model"}));
+        }
+        if let Some(err) = err {
+            errors.push(serde_json::json!({"provider": name, "error": err}));
+        }
+    }
+    Ok(Json(serde_json::json!({"object": "list", "data": data, "errors": errors})).into_response())
 }
 
 #[cfg(test)]
@@ -1080,5 +1130,11 @@ mod tests {
         assert_eq!(url, "https://example.com/v1");
         assert_eq!(key, "k");
         assert!(resolve_provider("custom", Some("sk".into()), None).is_err());
+    }
+
+    #[test]
+    fn reads_openai_model_list() {
+        let body = serde_json::json!({"object": "list", "data": [{"id": "gpt-4o"}, {"id": ""}, {"name": "skip"}]});
+        assert_eq!(model_ids_from_body(&body), vec!["gpt-4o"]);
     }
 }

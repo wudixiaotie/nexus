@@ -675,8 +675,16 @@ async function loadProviders() {
     }
     items.forEach(function (m) {
       const o = document.createElement("option");
-      o.value = m.id;
-      o.textContent = m.id;
+      o.value = m.provider + "\t" + m.id;
+      o.dataset.provider = m.provider;
+      o.dataset.model = m.id;
+      o.textContent = m.provider + " / " + m.id;
+      sel.appendChild(o);
+    });
+    (data.errors || []).forEach(function (e) {
+      const o = document.createElement("option");
+      o.disabled = true;
+      o.textContent = e.provider + " 拉取失败";
       sel.appendChild(o);
     });
   } catch (e) {}
@@ -799,6 +807,14 @@ async function send() {
   if (!text && !pending.length) return;
   const err = document.getElementById("sendErr");
   err.textContent = "";
+  const sel = document.getElementById("provider");
+  const opt = sel.options[sel.selectedIndex];
+  const provider = opt && opt.dataset.provider;
+  const model = opt && opt.dataset.model;
+  if (!provider || !model) {
+    err.textContent = "还没有可用模型";
+    return;
+  }
   const files = pending.slice();
   const title = clip(text) || (files[0] && files[0].name) || "新对话";
   let content;
@@ -824,10 +840,9 @@ async function send() {
   renderPending();
   appendMessage("user", content);
   scrollDown();
-  const provider = document.getElementById("provider").value;
   const body = {
-    model: provider || "gpt-4o",
-    provider: provider || "default",
+    model: model,
+    provider: provider,
     messages: [{ role: "user", content: content }],
     conversation_id: currentConv,
     stream: true
