@@ -96,9 +96,7 @@ impl log::Log for RotatingLog {
         let bytes = line.as_bytes();
         if inner.writer.write_all(bytes).is_ok() {
             inner.written += bytes.len();
-            if inner.writer.buffer().len() >= BUF_CAP {
-                let _ = inner.writer.flush();
-            }
+            let _ = inner.writer.flush();
         }
     }
 

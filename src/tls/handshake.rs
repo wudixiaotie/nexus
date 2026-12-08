@@ -48,11 +48,9 @@ pub fn accept(
         .x25519_share()
         .ok_or_else(|| err!("no X25519 share"))?;
     match identity {
-        ServerIdentity::Ed25519 { .. } => {
-            if !hello.sig_algs.is_empty() && !hello.sig_algs.contains(&SIG_ED25519) {
-                return Err(err!("client did not offer ed25519"));
-            }
-        }
+        // Reality's temporary certificate is always Ed25519. uTLS fingerprints
+        // such as chrome omit that scheme; the client checks the HMAC instead.
+        ServerIdentity::Ed25519 { .. } => {}
         ServerIdentity::P384 { .. } => {
             if !hello.sig_algs.is_empty() && !hello.sig_algs.contains(&SIG_ECDSA_P384) {
                 return Err(err!("client did not offer ecdsa_secp384r1_sha384"));

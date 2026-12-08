@@ -109,6 +109,16 @@ impl TrafficKeys {
     }
 }
 
+/// Next QUIC application-traffic generation. Header protection stays on the
+/// original key; only the AEAD key and IV advance (RFC 9001 §6).
+pub fn quic_key_update(keys: &TrafficKeys) -> Result<TrafficKeys> {
+    let mut secret = [0u8; 32];
+    hkdf_expand_label(&keys.secret, "quic ku", b"", &mut secret)?;
+    let mut next = TrafficKeys::from_secret(secret, true)?;
+    next.hp = keys.hp;
+    Ok(next)
+}
+
 /// TLS 1.3 nonce: IV with the sequence number XORed into the last 8 bytes.
 pub fn traffic_nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
     let mut n = *iv;

@@ -96,7 +96,7 @@ pub async fn serve(opts: Opts) -> Result<()> {
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
             if let Err(e) = handle_tcp(sock, peer, shared).await {
-                ::log::debug!("{peer} {e}");
+                ::log::info!("{peer} {e}");
             }
         });
     }
@@ -156,7 +156,7 @@ async fn spawn_udp(shared: Arc<Shared>, addr: SocketAddr) {
     match UdpSocket::bind(addr).await {
         Ok(sock) => {
             ::log::info!("udp {addr}");
-            let certs = certs_view(Arc::clone(&shared));
+            let certs = certs_view(Arc::clone(&shared)).await;
             let quic_pool = Arc::clone(&shared.quic_pool);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<QuicSession>(8);
             tokio::spawn(async move {
@@ -183,17 +183,20 @@ async fn spawn_udp(shared: Arc<Shared>, addr: SocketAddr) {
     }
 }
 
-fn certs_view(shared: Arc<Shared>) -> Arc<RwLock<Option<CertSnap>>> {
-    // QUIC handshakes copy a CertSnap. A follower republishes the Arc the
-    // ACME task swaps in, so new connections see a renewed certificate and
-    // existing connections keep the keys they already derived.
+async fn certs_view(shared: Arc<Shared>) -> Arc<RwLock<Option<CertSnap>>> {
+    // Publish the current certificate before the socket accepts a packet.
+    // A follower republishes whatever ACME swaps in afterwards.
     let lock = Arc::new(RwLock::new(None));
+    {
+        let cur = shared.cert.read().await.clone();
+        *lock.write().await = cur.map(|c| (*c).clone());
+    }
     let dst = Arc::clone(&lock);
     tokio::spawn(async move {
         loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
             let cur = shared.cert.read().await.clone();
             *dst.write().await = cur.map(|c| (*c).clone());
-            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
     lock

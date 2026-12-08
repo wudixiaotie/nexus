@@ -27,6 +27,8 @@ pub(crate) struct Space {
     pub(crate) crypto_off_sent: usize,
     pub(crate) crypto_in: Vec<(u64, Vec<u8>)>,
     pub(crate) crypto_have: u64,
+    /// Set when a packet arrives. Cleared when an ACK covering it is emitted.
+    pub(crate) ack_pending: bool,
 }
 
 impl Space {
@@ -41,6 +43,7 @@ impl Space {
             crypto_off_sent: 0,
             crypto_in: Vec::new(),
             crypto_have: 0,
+            ack_pending: false,
         }
     }
 
@@ -48,6 +51,7 @@ impl Space {
         if pn > self.largest_recv || self.recvd.is_empty() {
             self.largest_recv = pn;
         }
+        self.ack_pending = true;
         if !self.recvd.contains(&pn) {
             self.recvd.push(pn);
             if self.recvd.len() > 64 {

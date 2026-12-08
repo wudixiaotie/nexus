@@ -133,18 +133,26 @@ pub(crate) fn open_datagram(
     let mut out = Vec::new();
     let mut off = 0;
     while off < buf.len() {
+        // Datagram padding is zero bytes after a packet. It is not a frame.
+        if buf[off] == 0x00 {
+            off += 1;
+            continue;
+        }
         if buf[off] & 0x80 != 0 {
             let (pkt, n) = open_long(&buf[off..], spaces, expected)?;
             off += n;
             out.push(pkt);
         } else {
-            let pkt = open_short(
+            match open_short(
                 &buf[off..],
                 dcid_len_hint,
                 spaces[2].as_ref().ok_or_else(|| err!("no app keys"))?,
                 expected[2],
-            )?;
-            out.push(pkt);
+            ) {
+                Ok(pkt) => out.push(pkt),
+                Err(e) if out.is_empty() => return Err(e),
+                Err(_) => break,
+            }
             break;
         }
     }
@@ -290,6 +298,20 @@ pub fn decode_pn(truncated: u64, pn_len: usize, expected: u64) -> u64 {
     }
 }
 
+/// Key-phase bit of a short header, using the header-protection key.
+/// That key does not change across key updates.
+pub(crate) fn short_key_phase(buf: &[u8], hp: &[u8; 16], dcid_len: usize) -> Option<bool> {
+    let pn_off = 1 + dcid_len;
+    if buf.len() < pn_off + 20 {
+        return None;
+    }
+    let mut sample = [0u8; 16];
+    sample.copy_from_slice(&buf[pn_off + 4..pn_off + 20]);
+    let mask = crypto::aes128_block(hp, &sample);
+    let first = buf[0] ^ (mask[0] & 0x1f);
+    Some(first & 0x04 != 0)
+}
+
 pub(crate) fn peek_dcid(pkt: &[u8]) -> Option<Cid> {
     if pkt.is_empty() {
         return None;
@@ -382,5 +404,21 @@ baf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b000302030400\
     #[test]
     fn pn_decode_examples() {
         assert_eq!(decode_pn(0xa82f30ea, 4, 0xa82f30ea), 0xa82f30ea);
+    }
+
+    #[test]
+    fn key_update_keeps_header_protection() {
+        let keys = TrafficKeys::from_secret([3u8; 32], true).unwrap();
+        let next = crypto::quic_key_update(&keys).unwrap();
+        assert_eq!(next.hp, keys.hp);
+        assert_ne!(next.key, keys.key);
+        let cid = b"01234567";
+        let pkt = protect_short(&next, cid, 5, 2, b"hello", true).unwrap();
+        assert_eq!(short_key_phase(&pkt, &keys.hp, 8), Some(true));
+        let mut spaces = [None, None, None];
+        spaces[2] = Some(next);
+        let opened = open_datagram(&pkt, &spaces, &[5, 5, 5], 8).unwrap();
+        assert_eq!(opened[0].payload, b"hello");
+        assert_eq!(opened[0].pn, 5);
     }
 }

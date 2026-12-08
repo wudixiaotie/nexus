@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, RwLock};
 
-use crate::crypto::TrafficKeys;
+use crate::crypto::{self, TrafficKeys};
 use crate::pool::{Pool, Reservation};
 use crate::tls::clienthello::ClientHello;
 use crate::tls::handshake::{self, ServerFlight, ServerIdentity};
@@ -17,7 +17,7 @@ use crate::Result;
 use super::cc::{Brutal, NewReno};
 use super::crypto_keys::{initial_keys, server_params};
 use super::frame::{encode_frames, parse_frames, Frame};
-use super::packet::{open_datagram, peek_dcid, protect_long, protect_short, Cid, Level};
+use super::packet::{open_datagram, peek_dcid, protect_long, protect_short, short_key_phase, Cid, Level, Opened};
 use super::recovery::{Sent, Space};
 use super::{
     BytesIn, CertSnap, Egress, Ingress, QuicSession, StreamOut, MAX_BIDI, MAX_STREAM_DATA, MAX_UNI_CLIENT,
@@ -74,8 +74,11 @@ pub struct Conn {
     pub(crate) app_ingress: mpsc::Sender<Ingress>,
     /// Pending app chunks that did not fit in the last packet.
     pub(crate) sendq: VecDeque<Frame>,
+    pub(crate) server_in_keys: Option<TrafficKeys>,
     pub(crate) server_hs_keys: Option<TrafficKeys>,
     pub(crate) server_ap_keys: Option<TrafficKeys>,
+    /// Current application key phase. Flips when the peer updates keys.
+    pub(crate) key_phase: bool,
     pub(crate) announced: HashSet<u64>,
     pub(crate) stream_tx: HashMap<u64, mpsc::Sender<BytesIn>>,
     /// Absolute receive offset advertised to the peer. Backed by `recv_credit`.
@@ -99,8 +102,12 @@ impl Conn {
         pool: Arc<Pool>,
     ) -> Self {
         let mut spaces = [Space::new(), Space::new(), Space::new()];
-        if let Ok(k) = initial_keys(&odcid, false) {
-            spaces[0].keys = Some(k);
+        let mut server_in_keys = None;
+        if !odcid.is_empty() {
+            if let Ok(k) = initial_keys(&odcid, true) {
+                spaces[0].keys = Some(k);
+            }
+            server_in_keys = initial_keys(&odcid, false).ok();
         }
         let window = pool.quic_recv_window();
         let recv_credit = pool.reserve(window as usize);
@@ -129,8 +136,10 @@ impl Conn {
             last_rx: Instant::now(),
             app_ingress: ingress,
             sendq: VecDeque::new(),
+            server_in_keys,
             server_hs_keys: None,
             server_ap_keys: None,
+            key_phase: false,
             announced: HashSet::new(),
             stream_tx: HashMap::new(),
             max_data_local,
@@ -210,7 +219,9 @@ impl Conn {
         if self.odcid.is_empty() {
             if let Some(dcid) = peek_dcid(dgram) {
                 self.odcid = dcid.as_slice().to_vec();
-                self.spaces[0].keys = Some(initial_keys(&self.odcid, false)?);
+                // spaces[0] opens the client's Initial. Sending uses server keys.
+                self.spaces[0].keys = Some(initial_keys(&self.odcid, true)?);
+                self.server_in_keys = Some(initial_keys(&self.odcid, false)?);
             }
         }
         let keys = [
@@ -225,10 +236,13 @@ impl Conn {
         ];
         let opened = match open_datagram(dgram, &keys, &expected, self.scid.n as usize) {
             Ok(v) => v,
-            Err(e) => {
-                ::log::debug!("quic drop datagram: {e}");
-                return Ok(());
-            }
+            Err(e) => match self.roll_keys_and_open(dgram, &expected) {
+                Some(v) => v,
+                None => {
+                    ::log::debug!("quic drop datagram: {e}");
+                    return Ok(());
+                }
+            },
         };
         for pkt in opened {
             if pkt.level == Level::Handshake {
@@ -246,6 +260,30 @@ impl Conn {
             self.handle_frames(pkt.level, frames, certs).await?;
         }
         Ok(())
+    }
+
+    /// Peer flipped the key-phase bit. Header protection stays put; the AEAD
+    /// key and IV advance by one `quic ku` generation on both directions.
+    fn roll_keys_and_open(&mut self, dgram: &[u8], expected: &[u64; 3]) -> Option<Vec<Opened>> {
+        if dgram.first().copied().unwrap_or(0) & 0x80 != 0 {
+            return None;
+        }
+        let cur = self.spaces[2].keys.clone()?;
+        let phase = short_key_phase(dgram, &cur.hp, self.scid.n as usize)?;
+        if phase == self.key_phase {
+            return None;
+        }
+        let next = crypto::quic_key_update(&cur).ok()?;
+        let trial = [self.spaces[0].keys.clone(), self.spaces[1].keys.clone(), Some(next.clone())];
+        let opened = open_datagram(dgram, &trial, expected, self.scid.n as usize).ok()?;
+        self.spaces[2].keys = Some(next);
+        if let Some(sk) = &self.server_ap_keys {
+            if let Ok(n) = crypto::quic_key_update(sk) {
+                self.server_ap_keys = Some(n);
+            }
+        }
+        self.key_phase = phase;
+        Some(opened)
     }
 
     pub(crate) async fn handle_frames(&mut self, level: Level, frames: Vec<Frame>, certs: &RwLock<Option<CertSnap>>) -> Result<()> {
@@ -337,7 +375,10 @@ impl Conn {
         }
         let hello = match ClientHello::parse(&buf[..4 + n]) {
             Ok(h) => h,
-            Err(_) => return Ok(()),
+            Err(e) => {
+                ::log::info!("quic client hello: {e}");
+                return Ok(());
+            }
         };
         let snap = certs.read().await;
         let Some(snap) = snap.as_ref() else {
@@ -352,7 +393,14 @@ impl Conn {
         }
         let params = server_params(&self.odcid, self.scid.as_slice(), self.max_data_local);
         let alpn = if hello.offers_alpn(b"h3") { Some(&b"h3"[..]) } else { None };
-        let flight = handshake::accept(&hello, &id, alpn, Some(&params))?;
+        let flight = match handshake::accept(&hello, &id, alpn, Some(&params)) {
+            Ok(f) => f,
+            Err(e) => {
+                ::log::info!("quic handshake: {e}");
+                self.closed = true;
+                return Ok(());
+            }
+        };
         self.install_flight(&flight);
         self.parse_peer_params(hello.quic_params.as_deref());
         self.hs = Hs::WaitFin {
@@ -575,8 +623,11 @@ impl Conn {
         let peer_cid = self.peer_cid.clone();
         let scid = self.scid.as_slice().to_vec();
         let mut frames = Vec::new();
-        if let Some(ack) = self.spaces[level as usize].ack_frame() {
-            frames.push(ack);
+        if self.spaces[level as usize].ack_pending {
+            if let Some(ack) = self.spaces[level as usize].ack_frame() {
+                frames.push(ack);
+                self.spaces[level as usize].ack_pending = false;
+            }
         }
         // CRYPTO still queued.
         let space_off = self.spaces[level as usize].crypto_off_sent;
@@ -612,7 +663,7 @@ impl Conn {
             return;
         }
         let keys = match level {
-            Level::Initial => self.spaces[0].keys.clone(),
+            Level::Initial => self.server_in_keys.clone(),
             Level::Handshake => self.server_hs_keys.clone(),
             Level::App => self.server_ap_keys.clone(),
         };
@@ -620,7 +671,7 @@ impl Conn {
         let pn = self.spaces[level as usize].next_pn;
         let pn_len = 2;
         let pkt = if level == Level::App {
-            protect_short(&keys, &peer_cid, pn, pn_len, &payload, false)
+            protect_short(&keys, &peer_cid, pn, pn_len, &payload, self.key_phase)
         } else {
             let tb = if level == Level::Initial { 0 } else { 2 };
             let dcid = if peer_cid.is_empty() { Vec::new() } else { peer_cid.clone() };

@@ -49,14 +49,16 @@ impl Guard {
 
     pub fn allowed(&self, ip: IpAddr) -> bool {
         let ip = canonical(ip);
+        // Loopback is also a local interface address. The flag has to win
+        // over that check, or `--allow-loopback` never permits 127.0.0.1.
+        if is_loopback(ip) {
+            return self.allow_loopback;
+        }
         if self.local.contains(&ip) {
             return false;
         }
         if self.domain.lock().unwrap_or_else(|e| e.into_inner()).contains(&ip) {
             return false;
-        }
-        if is_loopback(ip) {
-            return self.allow_loopback;
         }
         !is_blocked(ip)
     }
@@ -263,6 +265,8 @@ mod tests {
             domain: Mutex::new(HashSet::new()),
             allow_loopback: true,
         };
+        assert!(g.allowed("127.0.0.1".parse().unwrap()));
+        g.local.insert("127.0.0.1".parse().unwrap());
         assert!(g.allowed("127.0.0.1".parse().unwrap()));
         assert!(!g.allowed("10.0.0.1".parse().unwrap()));
         g.allow_loopback = false;

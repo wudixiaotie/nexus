@@ -205,9 +205,24 @@ impl TlsRead {
                 }
                 self.raw.extend_from_slice(&tmp[..n]);
             }
+            let rec_type = self.raw[0];
             let len = u16::from_be_bytes([self.raw[3], self.raw[4]]) as usize;
             if len > 16640 {
                 return Err(err!("record too large"));
+            }
+            // TLS 1.3 middlebox compatibility: a plaintext ChangeCipherSpec
+            // sits between ClientHello and the encrypted handshake.
+            if rec_type == 0x14 {
+                while self.raw.len() < 5 + len {
+                    let mut tmp = [0u8; 4096];
+                    let n = self.sock.read(&mut tmp).await?;
+                    if n == 0 {
+                        return Err(err!("eof"));
+                    }
+                    self.raw.extend_from_slice(&tmp[..n]);
+                }
+                self.raw.drain(..5 + len);
+                continue;
             }
             while self.raw.len() < 5 + len {
                 let mut tmp = [0u8; 4096];

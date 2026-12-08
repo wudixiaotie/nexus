@@ -63,7 +63,7 @@ pub async fn endpoint(
                 let out = out_tx.clone();
                 tokio::spawn(async move {
                     if let Err(e) = drive_conn(peer, scid, rx, ingress_tx, egress_rx, certs_c, pool_c, out).await {
-                        ::log::debug!("quic conn: {e}");
+                        ::log::info!("quic conn: {e}");
                     }
                 });
             }
