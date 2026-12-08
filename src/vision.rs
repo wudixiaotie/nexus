@@ -260,7 +260,9 @@ impl Pad {
             uuid: Some(uuid),
             is_tls: false,
             tls12_or_above: false,
-            enable_xtls: true,
+            // Xray turns direct copy on only after seeing a TLS 1.3
+            // ServerHello whose suite is not CCM_8 (M7).
+            enable_xtls: false,
             packets_left: 8,
             padding: true,
             direct: false,
@@ -450,6 +452,7 @@ mod tests {
         let mut pad = Pad::new(uuid);
         pad.is_tls = true;
         pad.tls12_or_above = true;
+        pad.enable_xtls = true;
         let frame = pad.wrap(&app, true).unwrap();
         assert!(pad.direct);
         let mut u = Unpad::new(uuid);
@@ -492,5 +495,40 @@ mod tests {
             let mut u = Unpad::new(uuid);
             let _ = u.push(&buf);
         }
+    }
+
+    fn server_hello(cipher: u16, tls13: bool) -> Vec<u8> {
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[7u8; 32]);
+        body.push(32);
+        body.extend_from_slice(&[8u8; 32]);
+        body.extend_from_slice(&cipher.to_be_bytes());
+        body.push(0);
+        let ext: Vec<u8> = if tls13 {
+            vec![0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]
+        } else {
+            vec![0xff, 0x01, 0x00, 0x01, 0x00]
+        };
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut hs = vec![0x02, 0, (body.len() >> 8) as u8, body.len() as u8];
+        hs.extend_from_slice(&body);
+        let mut rec = vec![0x16, 0x03, 0x03, (hs.len() >> 8) as u8, hs.len() as u8];
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    #[test]
+    fn direct_copy_only_after_a_tls13_server_hello_without_ccm8() {
+        let mut p = Pad::new([1u8; 16]);
+        assert!(!p.enable_xtls, "off until a ServerHello is seen");
+        p.observe(&server_hello(0x1301, true));
+        assert!(p.enable_xtls);
+        let mut p = Pad::new([1u8; 16]);
+        p.observe(&server_hello(0xc02f, false));
+        assert!(!p.enable_xtls, "TLS 1.2 must not splice");
+        let mut p = Pad::new([1u8; 16]);
+        p.observe(&server_hello(0x1305, true));
+        assert!(!p.enable_xtls, "CCM_8 must not splice");
     }
 }

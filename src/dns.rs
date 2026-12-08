@@ -20,13 +20,33 @@ use crate::Result;
 /// file would send ACME and the domain blacklist at the public DNS for names
 /// that only exist locally.
 fn read_hosts(host: &str) -> Option<Vec<IpAddr>> {
-    let text = std::fs::read_to_string("/etc/hosts").ok()?;
+    let text = hosts_text()?;
     let ips = hosts_in(&text, host);
     if ips.is_empty() {
         None
     } else {
         Some(ips)
     }
+}
+
+/// /etc/hosts, read once and again only when its mtime or size changes
+/// (L6), instead of on every lookup.
+fn hosts_text() -> Option<std::sync::Arc<String>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Key = (std::time::SystemTime, u64);
+    static CACHE: OnceLock<Mutex<Option<(Key, Arc<String>)>>> = OnceLock::new();
+    let meta = std::fs::metadata("/etc/hosts").ok()?;
+    let key = (meta.modified().ok()?, meta.len());
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, text)) = g.as_ref() {
+        if *k == key {
+            return Some(Arc::clone(text));
+        }
+    }
+    let text = Arc::new(std::fs::read_to_string("/etc/hosts").ok()?);
+    *g = Some((key, Arc::clone(&text)));
+    Some(text)
 }
 
 fn hosts_in(text: &str, host: &str) -> Vec<IpAddr> {

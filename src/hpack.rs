@@ -2,7 +2,6 @@
 //! Huffman codes are the ones in RFC 7541 Appendix B. QPACK indices are
 //! 0-based (RFC 9204); HPACK indices are 1-based (RFC 7541).
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::util::varint_parse;
@@ -51,62 +50,76 @@ const HUFF_BITS: [u8; 256] = [
     22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
 ];
 
-fn huff_maps() -> &'static [HashMap<u32, u16>; 31] {
-    static MAPS: OnceLock<Box<[HashMap<u32, u16>; 31]>> = OnceLock::new();
-    MAPS.get_or_init(|| {
-        let mut maps: Box<[HashMap<u32, u16>; 31]> =
-            Box::new(std::array::from_fn(|_| HashMap::new()));
-        for (sym, (&code, &bits)) in HUFF_CODE.iter().zip(HUFF_BITS.iter()).enumerate() {
-            maps[bits as usize].insert(code, sym as u16);
+/// Canonical-code tables (L2): the HPACK code is canonical, so a code of
+/// length L is valid when `code - first[L] < count[L]`, and its symbol is
+/// `syms[offset[L] + code - first[L]]`. Decoding is one compare per bit,
+/// with no hashing.
+struct Canon {
+    first: [u32; 31],
+    count: [u32; 31],
+    offset: [u32; 31],
+    syms: [u16; 257],
+}
+
+fn canon() -> &'static Canon {
+    static C: OnceLock<Canon> = OnceLock::new();
+    C.get_or_init(|| {
+        let mut all: Vec<(u8, u32, u16)> = HUFF_CODE
+            .iter()
+            .zip(HUFF_BITS.iter())
+            .enumerate()
+            .map(|(sym, (&code, &bits))| (bits, code, sym as u16))
+            .collect();
+        all.push((30, 0x3fff_ffff, 256));
+        all.sort_unstable();
+        let mut c = Canon {
+            first: [0; 31],
+            count: [0; 31],
+            offset: [0; 31],
+            syms: [0; 257],
+        };
+        for (i, &(bits, code, sym)) in all.iter().enumerate() {
+            let l = bits as usize;
+            if c.count[l] == 0 {
+                c.first[l] = code;
+                c.offset[l] = i as u32;
+            }
+            c.count[l] += 1;
+            c.syms[i] = sym;
         }
-        maps[30].insert(0x3fff_ffff, 256);
-        maps
+        c
     })
 }
 
 pub fn huffman_decode(input: &[u8]) -> Result<Vec<u8>> {
-    let maps = huff_maps();
-    let mut acc: u64 = 0;
-    let mut n: u32 = 0;
-    let mut out = Vec::new();
+    let t = canon();
+    let mut out = Vec::with_capacity(input.len() * 8 / 5);
+    let mut code: u32 = 0;
+    let mut len: usize = 0;
     for &b in input {
-        acc = (acc << 8) | b as u64;
-        n += 8;
-        loop {
-            let mut matched = false;
-            let max = n.min(30);
-            if max < 5 {
-                break;
+        for k in (0..8).rev() {
+            code = (code << 1) | ((b >> k) & 1) as u32;
+            len += 1;
+            if len > 30 {
+                return Err(err!("huffman"));
             }
-            for bits in 5..=max {
-                let code = ((acc >> (n - bits)) & ((1u64 << bits) - 1)) as u32;
-                if let Some(&sym) = maps[bits as usize].get(&code) {
-                    if sym == 256 {
-                        return Err(err!("huffman eos"));
-                    }
-                    out.push(sym as u8);
-                    n -= bits;
-                    acc &= if n == 0 { 0 } else { (1u64 << n) - 1 };
-                    matched = true;
-                    break;
+            if t.count[len] > 0 && code >= t.first[len] && code - t.first[len] < t.count[len] {
+                let sym = t.syms[(t.offset[len] + code - t.first[len]) as usize];
+                if sym == 256 {
+                    return Err(err!("huffman eos"));
                 }
-            }
-            if !matched {
-                if n >= 30 {
-                    return Err(err!("huffman"));
-                }
-                break;
+                out.push(sym as u8);
+                code = 0;
+                len = 0;
             }
         }
     }
-    if n > 7 {
+    // Padding: at most 7 bits, all ones (a prefix of EOS).
+    if len > 7 {
         return Err(err!("huffman padding"));
     }
-    if n > 0 {
-        let mask = (1u64 << n) - 1;
-        if acc & mask != mask {
-            return Err(err!("huffman padding bits"));
-        }
+    if len > 0 && code != (1u32 << len) - 1 {
+        return Err(err!("huffman padding bits"));
     }
     Ok(out)
 }
@@ -549,4 +562,27 @@ mod tests {
         assert_eq!(got[1].0, b"hysteria-auth");
         assert_eq!(got[1].1, b"ada:secret");
     }
+
+    #[test]
+    fn huffman_round_trips_every_symbol() {
+        let input: Vec<u8> = (0..=255u8).chain((0..=255u8).rev()).collect();
+        let mut bits: u64 = 0;
+        let mut n = 0u32;
+        let mut out = Vec::new();
+        for &b in &input {
+            let (code, len) = (super::HUFF_CODE[b as usize] as u64, super::HUFF_BITS[b as usize] as u32);
+            bits = (bits << len) | code;
+            n += len;
+            while n >= 8 {
+                n -= 8;
+                out.push((bits >> n) as u8);
+            }
+            bits &= (1u64 << n) - 1;
+        }
+        if n > 0 {
+            out.push(((bits << (8 - n)) | ((1 << (8 - n)) - 1)) as u8);
+        }
+        assert_eq!(super::huffman_decode(&out).unwrap(), input);
+    }
+
 }

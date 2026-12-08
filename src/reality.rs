@@ -57,19 +57,31 @@ impl Identity {
 }
 
 /// 120-second replay window, capped at 4096 entries. A hit forces fallback.
+/// Expiries are kept in insertion order, so pruning pops from the front
+/// instead of scanning the whole map on every hello (L1).
 pub struct Replay {
     map: HashMap<[u8; 32], u64>,
+    order: std::collections::VecDeque<(u64, [u8; 32])>,
 }
 
 impl Replay {
     pub fn new() -> Self {
         Replay {
             map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
         }
     }
 
     fn prune(&mut self, now: u64) {
-        self.map.retain(|_, exp| *exp > now);
+        while let Some(&(exp, key)) = self.order.front() {
+            if exp > now {
+                break;
+            }
+            self.order.pop_front();
+            if self.map.get(&key) == Some(&exp) {
+                self.map.remove(&key);
+            }
+        }
     }
 
     /// True when this session id was already accepted inside the window.
@@ -80,22 +92,24 @@ impl Replay {
         self.prune(now);
         let mut key = [0u8; 32];
         key.copy_from_slice(id);
-        self.map.contains_key(&key)
+        self.map.get(&key).map(|&exp| exp > now).unwrap_or(false)
     }
 
-    /// Remember a session id that just authenticated. A full cache refuses
-    /// the insert and the caller treats that as a replay.
+    /// Remember a session id that just authenticated. False when it was
+    /// already seen (a replay) or the cache is full; the caller treats both
+    /// as a replay.
     pub fn remember(&mut self, id: &[u8], now: u64) -> bool {
-        if id.len() != 32 {
+        if id.len() != 32 || self.contains(id, now) {
             return false;
         }
-        self.prune(now);
         if self.map.len() >= 4096 {
             return false;
         }
         let mut key = [0u8; 32];
         key.copy_from_slice(id);
-        self.map.insert(key, now.saturating_add(120));
+        let exp = now.saturating_add(120);
+        self.map.insert(key, exp);
+        self.order.push_back((exp, key));
         true
     }
 }
