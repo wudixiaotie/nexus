@@ -728,20 +728,24 @@ async fn relay(
         }
         Ok::<(), Error>(())
     };
-    let idle_task = async {
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            if millis().saturating_sub(idle.load(Ordering::Relaxed))
-                > IDLE_TIMEOUT.as_millis() as u64
-            {
-                break;
-            }
-        }
-    };
+    let idle_task = idle_wait(&idle);
     tokio::select! {
         r = up => r,
         r = down => r,
         _ = idle_task => Err(err!("idle timeout")),
+    }
+}
+
+/// Resolves once `last` (millis) is older than `IDLE_TIMEOUT`.
+async fn idle_wait(last: &std::sync::atomic::AtomicU64) {
+    loop {
+        let idle = millis().saturating_sub(last.load(Ordering::Relaxed));
+        let limit = IDLE_TIMEOUT.as_millis() as u64;
+        if idle > limit {
+            return;
+        }
+        let left = (limit - idle).clamp(1000, 30_000);
+        tokio::time::sleep(Duration::from_millis(left)).await;
     }
 }
 
@@ -1166,15 +1170,10 @@ async fn hy2_bidi(
                 )
                 .await;
                 if res.is_err() {
-                    // Finish our side so the QUIC stream can be reaped and
-                    // its MAX_STREAMS slot returned to the client.
-                    let _ = egress
-                        .send(Egress::Stream {
-                            id,
-                            data: Vec::new(),
-                            fin: true,
-                        })
-                        .await;
+                    // Reset both directions so the QUIC stream is reaped and
+                    // its MAX_STREAMS slot returned even if the client never
+                    // finishes its side.
+                    let _ = egress.send(Egress::Abort { id }).await;
                 }
                 res?;
             }
@@ -1319,9 +1318,12 @@ async fn relay_quic(
         dw.write_all(&first[already..]).await?;
     }
     let id = stream.id;
+    // Same 300 s idle rule as the VLESS relay (Xray's connIdle).
+    let last = std::sync::atomic::AtomicU64::new(millis());
     let up = async {
         let mut nup = 0usize;
         while let Some(chunk) = stream.recv.recv().await {
+            last.store(millis(), Ordering::Relaxed);
             if !chunk.data.is_empty() {
                 dw.write_all(&chunk.data).await?;
                 nup += chunk.data.len();
@@ -1362,6 +1364,7 @@ async fn relay_quic(
                     .await;
                 break;
             }
+            last.store(millis(), Ordering::Relaxed);
             pool.grow_wait(&credit, n).await;
             backlog.add(n);
             egress
@@ -1380,7 +1383,11 @@ async fn relay_quic(
     // A client FIN after the request is normal TCP: the upload is done and
     // the download must still be copied. `select!` would cancel that copy.
     // Hysteria runs the two directions as independent copies.
-    let (up_res, down_res) = tokio::join!(up, down);
+    let both = async { tokio::join!(up, down) };
+    let (up_res, down_res) = tokio::select! {
+        r = both => r,
+        _ = idle_wait(&last) => return Err(err!("idle timeout")),
+    };
     if std::env::var_os("NEXUS_POOL_LOG").is_some() {
         ::log::info!("hy2 relay {id} up {up_res:?} down {down_res:?}");
     }
@@ -1399,6 +1406,18 @@ fn pool_class() -> Class {
 mod tests {
     use super::*;
     use crate::quic::{BytesIn, StreamOut};
+
+    #[tokio::test]
+    async fn idle_wait_fires_only_after_the_idle_timeout() {
+        let old = std::sync::atomic::AtomicU64::new(0);
+        assert!(tokio::time::timeout(Duration::from_millis(200), idle_wait(&old))
+            .await
+            .is_ok());
+        let fresh = std::sync::atomic::AtomicU64::new(millis());
+        assert!(tokio::time::timeout(Duration::from_millis(200), idle_wait(&fresh))
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn upload_fin_does_not_cancel_the_hy2_download() {

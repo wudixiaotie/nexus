@@ -27,6 +27,29 @@ use super::recovery::{
 };
 use super::{Backlog, BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_UNI_CLIENT};
 
+/// RFC 9000 20.1 transport error codes sent in CONNECTION_CLOSE.
+pub(crate) mod code {
+    pub(crate) const NO_ERROR: u64 = 0x00;
+    pub(crate) const INTERNAL: u64 = 0x01;
+    pub(crate) const REFUSED: u64 = 0x02;
+    pub(crate) const FLOW_CONTROL: u64 = 0x03;
+    pub(crate) const STREAM_LIMIT: u64 = 0x04;
+    pub(crate) const STREAM_STATE: u64 = 0x05;
+    pub(crate) const FINAL_SIZE: u64 = 0x06;
+    pub(crate) const FRAME_ENCODING: u64 = 0x07;
+    pub(crate) const PROTOCOL: u64 = 0x0a;
+    pub(crate) const CRYPTO_BUFFER: u64 = 0x0d;
+    /// CRYPTO_ERROR carrying TLS alert 40 (handshake_failure).
+    pub(crate) const HANDSHAKE_FAILURE: u64 = 0x128;
+    /// CRYPTO_ERROR carrying TLS alert 51 (decrypt_error).
+    pub(crate) const DECRYPT_ERROR: u64 = 0x133;
+}
+
+/// Out-of-order CRYPTO bytes buffered past the contiguous prefix. quic-go
+/// allows 16 KiB per level (protocol.MaxCryptoStreamOffset) before it closes
+/// with CRYPTO_BUFFER_EXCEEDED.
+const CRYPTO_REORDER_MAX: u64 = 16 * 1024;
+
 pub(crate) struct StreamState {
     pub(crate) recv_off: u64,
     pub(crate) recv_buf: Vec<(u64, Vec<u8>, bool)>,
@@ -98,7 +121,16 @@ pub struct Conn {
     pub(crate) streams: HashMap<u64, StreamState>,
     pub(crate) data_recvd: u64,
     pub(crate) data_sent: u64,
+    /// Done: the run loop exits. Set on draining (peer closed), idle
+    /// timeout, or when the closing period after our own close ends.
     pub(crate) closed: bool,
+    /// Our CONNECTION_CLOSE error code once we decided to close.
+    pub(crate) close_code: Option<u64>,
+    /// Sealed CONNECTION_CLOSE packets, resent while closing (RFC 9000 10.2.1).
+    close_pkts: Vec<Vec<u8>>,
+    close_until: Option<Instant>,
+    close_resend: bool,
+    close_seen: u32,
     pub(crate) handshake_done_sent: bool,
     pub(crate) brutal: Option<Brutal>,
     pub(crate) bw: Arc<Bandwidth>,
@@ -193,6 +225,11 @@ impl Conn {
             data_recvd: 0,
             data_sent: 0,
             closed: false,
+            close_code: None,
+            close_pkts: Vec::new(),
+            close_until: None,
+            close_resend: false,
+            close_seen: 0,
             handshake_done_sent: false,
             brutal: None,
             bw,
@@ -398,6 +435,15 @@ impl Conn {
         // value told to the client. Pacing here would delay ACKs.
         self.bytes_rx += dgram.len();
         self.last_rx = Instant::now();
+        if self.close_code.is_some() {
+            // Closing state: answer with the CONNECTION_CLOSE again, backing
+            // off to every 2^n-th packet like quic-go's closedLocalConn.
+            self.close_seen = self.close_seen.saturating_add(1);
+            if self.close_seen.is_power_of_two() {
+                self.close_resend = true;
+            }
+            return Ok(());
+        }
         if self.odcid.is_empty() {
             if let Some(dcid) = peek_dcid(dgram) {
                 self.odcid = dcid.as_slice().to_vec();
@@ -433,12 +479,26 @@ impl Conn {
             if self.peer_cid.is_empty() && !pkt.scid.is_empty() {
                 self.peer_cid = pkt.scid.clone();
             }
-            let space = &mut self.spaces[pkt.level as usize];
-            space.note_recv(pkt.pn);
+            if self.close_code.is_some() || self.closed {
+                break;
+            }
+            // RFC 9001 5.7: the server must not process 1-RTT packets before
+            // the handshake completes. A Finished in the same datagram was
+            // handled first, so only a 1-RTT packet that overtook it is
+            // dropped (unacknowledged, the client sends it again).
+            if pkt.level == Level::App && !matches!(self.hs, Hs::Done) {
+                continue;
+            }
             let frames = match parse_frames(&pkt.payload) {
                 Ok(f) => f,
-                Err(_) => continue,
+                Err(e) => {
+                    ::log::debug!("quic frame: {e}");
+                    self.fail(code::FRAME_ENCODING);
+                    break;
+                }
             };
+            let space = &mut self.spaces[pkt.level as usize];
+            space.note_recv(pkt.pn);
             self.handle_frames(pkt.level, frames, certs).await?;
         }
         Ok(())
@@ -479,6 +539,15 @@ impl Conn {
         certs: &RwLock<Option<CertSnap>>,
     ) -> Result<()> {
         for f in frames {
+            if self.close_code.is_some() || self.closed {
+                return Ok(());
+            }
+            // RFC 9000 12.4: Initial and Handshake packets carry only
+            // PADDING, PING, ACK, CRYPTO and CONNECTION_CLOSE.
+            if level != Level::App && !f.allowed_in_long() {
+                self.fail(code::PROTOCOL);
+                return Ok(());
+            }
             match f {
                 Frame::Crypto { offset, data } => {
                     self.ingest_crypto(level, offset, data);
@@ -497,15 +566,28 @@ impl Conn {
                 Frame::Ack { ranges } => self.on_ack(level, &ranges),
                 Frame::MaxData(v) => self.peer_max_data = self.peer_max_data.max(v),
                 Frame::MaxStreamData { id, max } => {
-                    if let Some(s) = self.streams.get_mut(&id) {
+                    if id % 4 == 2 || (id % 4 == 1 && !self.streams.contains_key(&id)) {
+                        // Receive-only, or a server stream never opened.
+                        self.fail(code::STREAM_STATE);
+                    } else if let Some(s) = self.streams.get_mut(&id) {
                         s.send_max = s.send_max.max(max);
                     }
                 }
                 Frame::ResetStream { id, final_size } => self.on_reset_stream(id, final_size),
                 Frame::StopSending { id } => self.on_stop_sending(id),
-                Frame::Close { .. } => self.closed = true,
+                // Draining: the peer is gone, send nothing more.
+                Frame::Close { code, app } => {
+                    ::log::debug!("quic peer close {code:#x} app {app}");
+                    self.closed = true;
+                }
+                Frame::PathChallenge(d) => self.sendq.push_front(Frame::PathResponse(d)),
+                // Only a server sends these.
+                Frame::HandshakeDone | Frame::Other(0x07) => self.fail(code::PROTOCOL),
                 _ => {}
             }
+        }
+        if self.close_code.is_some() || self.closed {
+            return Ok(());
         }
         if level == Level::Initial {
             self.maybe_start_hs(certs).await?;
@@ -516,46 +598,49 @@ impl Conn {
         Ok(())
     }
 
+    /// Reassemble CRYPTO into a contiguous buffer. Retransmits that overlap
+    /// what we have are trimmed, duplicates of buffered chunks are dropped,
+    /// and data past `CRYPTO_REORDER_MAX` closes the connection.
     pub(crate) fn ingest_crypto(&mut self, level: Level, offset: u64, data: Vec<u8>) {
         let space = &mut self.spaces[level as usize];
-        if offset == space.crypto_have {
-            space.crypto_have += data.len() as u64;
-            // stash contiguous by appending when it matches; keep chunks otherwise
-            space.crypto_in.push((offset, data));
-            // advance through any now-contiguous queued chunks
-            loop {
-                let mut progressed = false;
-                let have = space.crypto_have;
-                if let Some(pos) = space.crypto_in.iter().position(|(o, _)| *o == have) {
-                    let (_, d) = space.crypto_in.remove(pos);
-                    space.crypto_have += d.len() as u64;
-                    space.crypto_in.push((have, d));
-                    progressed = true;
-                }
-                if !progressed {
-                    break;
-                }
+        let have = space.crypto_buf.len() as u64;
+        let end = offset.saturating_add(data.len() as u64);
+        if end <= have {
+            return;
+        }
+        if end > have + CRYPTO_REORDER_MAX {
+            self.fail(code::CRYPTO_BUFFER);
+            return;
+        }
+        if offset > have {
+            let dup = space
+                .crypto_pending
+                .iter()
+                .any(|(o, d)| *o <= offset && *o + d.len() as u64 >= end);
+            if !dup {
+                space.crypto_pending.push((offset, data));
             }
-        } else {
-            space.crypto_in.push((offset, data));
+            return;
+        }
+        space
+            .crypto_buf
+            .extend_from_slice(&data[(have - offset) as usize..]);
+        // Pull in queued chunks that are now contiguous.
+        loop {
+            let have = space.crypto_buf.len() as u64;
+            let Some(pos) = space.crypto_pending.iter().position(|(o, _)| *o <= have) else {
+                break;
+            };
+            let (o, d) = space.crypto_pending.swap_remove(pos);
+            let e = o + d.len() as u64;
+            if e > have {
+                space.crypto_buf.extend_from_slice(&d[(have - o) as usize..]);
+            }
         }
     }
 
     pub(crate) fn crypto_contiguous(&self, level: Level) -> Vec<u8> {
-        let space = &self.spaces[level as usize];
-        let mut parts: Vec<&(u64, Vec<u8>)> = space.crypto_in.iter().collect();
-        parts.sort_by_key(|p| p.0);
-        let mut out = Vec::new();
-        let mut expect = 0u64;
-        for (off, data) in parts {
-            if *off == expect {
-                out.extend_from_slice(data);
-                expect += data.len() as u64;
-            } else if *off > expect {
-                break;
-            }
-        }
-        out
+        self.spaces[level as usize].crypto_buf.clone()
     }
 
     pub(crate) async fn maybe_start_hs(&mut self, certs: &RwLock<Option<CertSnap>>) -> Result<()> {
@@ -575,12 +660,13 @@ impl Conn {
             Ok(h) => h,
             Err(e) => {
                 ::log::info!("quic client hello: {e}");
+                self.fail(code::HANDSHAKE_FAILURE);
                 return Ok(());
             }
         };
         let snap = certs.read().await;
         let Some(snap) = snap.as_ref() else {
-            self.closed = true;
+            self.fail(code::REFUSED);
             return Ok(());
         };
         let key = handshake::p384_from_pkcs8(&snap.key_pkcs8)?;
@@ -589,7 +675,7 @@ impl Conn {
             chain: snap.chain.clone(),
         };
         if self.max_data_local == 0 {
-            self.closed = true;
+            self.fail(code::REFUSED);
             return Ok(());
         }
         let params = server_params(
@@ -607,7 +693,7 @@ impl Conn {
             Ok(f) => f,
             Err(e) => {
                 ::log::info!("quic handshake: {e}");
-                self.closed = true;
+                self.fail(code::HANDSHAKE_FAILURE);
                 return Ok(());
             }
         };
@@ -686,12 +772,11 @@ impl Conn {
         }
         if handshake::verify_client_finished(&client_secret, &hash, &buf[..36]).is_ok() {
             ::log::info!("quic handshake complete");
+            // Reading already uses the client app keys in spaces[2];
+            // sending uses server_ap_keys.
             self.hs = Hs::Done;
-            // Switch read keys to application. Send keys are server_ap_keys.
-            if let Some(k) = self.server_ap_keys.clone() {
-                // reading uses client app keys already installed in spaces[2]
-                let _ = k;
-            }
+        } else {
+            self.fail(code::DECRYPT_ERROR);
         }
         Ok(())
     }
@@ -700,6 +785,12 @@ impl Conn {
     /// Never waits on the application: a full channel leaves the bytes in
     /// `recv_buf` so the connection loop can still send and run loss recovery.
     pub(crate) fn ingest_stream(&mut self, id: u64, offset: u64, data: Vec<u8>, fin: bool) {
+        // Server-initiated IDs: a bidi one we never opened, or any of our
+        // send-only uni streams (RFC 9000 19.8: STREAM_STATE_ERROR).
+        if id % 4 == 3 || (id % 4 == 1 && !self.streams.contains_key(&id)) {
+            self.fail(code::STREAM_STATE);
+            return;
+        }
         if id % 4 == 0 && !self.streams.contains_key(&id) {
             let idx = id / 4;
             if idx < self.bidi_next {
@@ -707,8 +798,8 @@ impl Conn {
                 return;
             }
             if idx >= self.bidi_limit {
-                // STREAM_LIMIT_ERROR: past the MAX_STREAMS we granted.
-                self.closed = true;
+                // Past the MAX_STREAMS we granted.
+                self.fail(code::STREAM_LIMIT);
                 return;
             }
             // Opening stream N implicitly opens the lower ones (RFC 9000 3.2).
@@ -721,12 +812,12 @@ impl Conn {
         if id % 4 == 2 {
             let uni_index = id / 4;
             if uni_index >= MAX_UNI_CLIENT && !self.streams.contains_key(&id) {
-                self.closed = true;
+                self.fail(code::STREAM_LIMIT);
                 return;
             }
         }
         if self.max_data_local == 0 {
-            self.closed = true;
+            self.fail(code::INTERNAL);
             return;
         }
         let send_max = self.send_limit(id);
@@ -751,7 +842,7 @@ impl Conn {
         let end = offset.saturating_add(data.len() as u64);
         let fresh = end.saturating_sub(st.recv_hi);
         if end > stream_limit || self.data_recvd.saturating_add(fresh) > self.max_data_local {
-            self.closed = true;
+            self.fail(code::FLOW_CONTROL);
             return;
         }
         if !data.is_empty()
@@ -966,9 +1057,17 @@ impl Conn {
     /// The peer abandoned its side. Count the final size against flow
     /// control, end the application's read side, and let the stream be reaped.
     fn on_reset_stream(&mut self, id: u64, final_size: u64) {
+        if id % 4 == 3 || (id % 4 == 1 && !self.streams.contains_key(&id)) {
+            self.fail(code::STREAM_STATE);
+            return;
+        }
         let Some(st) = self.streams.get_mut(&id) else {
             return;
         };
+        if final_size < st.recv_hi || (st.fin_recv && final_size != st.recv_hi) {
+            self.fail(code::FINAL_SIZE);
+            return;
+        }
         if final_size > st.recv_hi {
             self.data_recvd = self.data_recvd.saturating_add(final_size - st.recv_hi);
             st.recv_hi = final_size;
@@ -981,6 +1080,29 @@ impl Conn {
     /// quic-go and hysteria answer STOP_SENDING with RESET_STREAM and stop
     /// writing. Queued data for the stream is dropped and the relay stops.
     fn on_stop_sending(&mut self, id: u64) {
+        if id % 4 == 2 || (id % 4 == 1 && !self.streams.contains_key(&id)) {
+            self.fail(code::STREAM_STATE);
+            return;
+        }
+        self.reset_send(id);
+    }
+
+    /// The relay gave up (origin error or idle timeout): reset our side and
+    /// ask the client to stop sending, like quic-go's CancelWrite+CancelRead.
+    pub(crate) fn abort_stream(&mut self, id: u64) {
+        self.reset_send(id);
+        let Some(st) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if !st.fin_recv {
+            st.fin_recv = true;
+            st.recv_buf.clear();
+            self.sendq.push_back(Frame::StopSending { id });
+        }
+        self.stream_tx.remove(&id);
+    }
+
+    fn reset_send(&mut self, id: u64) {
         let Some(st) = self.streams.get_mut(&id) else {
             return;
         };
@@ -1150,7 +1272,8 @@ impl Conn {
     fn requeue(&mut self, level: Level, frames: Vec<Frame>) {
         for f in frames.into_iter().rev() {
             match f {
-                Frame::Ack { .. } | Frame::Padding => {}
+                // PATH_RESPONSE is never retransmitted (RFC 9000 13.3).
+                Frame::Ack { .. } | Frame::Padding | Frame::PathResponse(_) => {}
                 Frame::HandshakeDone => self.handshake_done_sent = false,
                 // CRYPTO lives in the per-level buffer. Replaying it on the
                 // application send queue delivers EncryptedExtensions again
@@ -1215,6 +1338,10 @@ impl Conn {
             return pkts;
         }
         let now = Instant::now();
+        if let Some(code) = self.close_code {
+            self.closing_output(code, now, &mut pkts);
+            return pkts;
+        }
         self.sync_down_demand();
         if std::env::var_os("NEXUS_POOL_LOG").is_some()
             && now.saturating_duration_since(self.stat_at) >= Duration::from_secs(2)
@@ -1259,6 +1386,79 @@ impl Conn {
         }
         self.sync_down_demand();
         pkts
+    }
+
+    /// Decide to close with a transport error. The next `drain_output`
+    /// sends CONNECTION_CLOSE and the connection stays in the closing state
+    /// for three PTOs (RFC 9000 10.2), as quic-go's closedLocalConn does.
+    pub(crate) fn fail(&mut self, code: u64) {
+        if self.close_code.is_none() && !self.closed {
+            ::log::info!("quic close {code:#x} to {}", self.peer);
+            self.close_code = Some(code);
+        }
+    }
+
+    fn closing_output(&mut self, code: u64, now: Instant, out: &mut Vec<Vec<u8>>) {
+        if self.close_until.is_none() {
+            let frames = [Frame::Close { code, app: false }];
+            // Before the handshake completes the client may hold only the
+            // Initial or only the Handshake keys: send both (RFC 9000 10.2.3).
+            let levels: &[Level] = if matches!(self.hs, Hs::Done) {
+                &[Level::App]
+            } else {
+                &[Level::Initial, Level::Handshake]
+            };
+            for &level in levels {
+                if let Some(p) = self.seal(level, &frames) {
+                    self.close_pkts.push(p);
+                }
+            }
+            let pto = pto_duration(&self.rtt, 0, Duration::ZERO);
+            let hold = (pto * 3).clamp(Duration::from_millis(100), Duration::from_secs(3));
+            self.close_until = Some(now + hold);
+            self.close_resend = true;
+            // Nothing queued for the peer any more.
+            self.sendq.clear();
+            for s in &mut self.spaces {
+                s.sent.clear();
+            }
+            self.in_flight = 0;
+            self.stream_tx.clear();
+            for b in self.backlogs.values() {
+                b.stop();
+            }
+        }
+        if self.close_resend {
+            self.close_resend = false;
+            out.extend(self.close_pkts.iter().cloned());
+        }
+        if self.close_pkts.is_empty() || self.close_until.map(|t| now >= t).unwrap_or(true) {
+            self.closed = true;
+        }
+    }
+
+    /// Seal one packet outside the loss-recovery path (CONNECTION_CLOSE).
+    fn seal(&mut self, level: Level, frames: &[Frame]) -> Option<Vec<u8>> {
+        let keys = match level {
+            Level::Initial => self.server_in_keys.clone(),
+            Level::Handshake => self.server_hs_keys.clone(),
+            Level::App => self.server_ap_keys.clone(),
+        }?;
+        let mut payload = encode_frames(frames);
+        while payload.len() < 4 {
+            payload.push(0);
+        }
+        let pn = self.spaces[level as usize].next_pn;
+        let pkt = if level == Level::App {
+            protect_short(&keys, &self.peer_cid, pn, 2, &payload, self.key_phase)
+        } else {
+            let tb = if level == Level::Initial { 0 } else { 2 };
+            protect_long(&keys, tb, &self.peer_cid, self.scid.as_slice(), &[], pn, 2, &payload)
+        }
+        .ok()?;
+        self.spaces[level as usize].next_pn = pn + 1;
+        self.bytes_tx += pkt.len();
+        Some(pkt)
     }
 
     pub(crate) fn emit(&mut self, level: Level, out: &mut Vec<Vec<u8>>) {
@@ -1785,5 +1985,156 @@ mod tests {
         let last = s.recv.try_recv().expect("FIN was dropped");
         assert!(last.fin && last.data.is_empty());
         assert!(conn.streams.get(&4).unwrap().fin_recv);
+    }
+
+    fn client_1rtt(conn: &Conn, pn: u64, frames: &[Frame]) -> Vec<u8> {
+        let keys = conn.spaces[2].keys.clone().unwrap();
+        let mut payload = super::encode_frames(frames);
+        while payload.len() < 4 {
+            payload.push(0);
+        }
+        super::protect_short(&keys, conn.scid.as_slice(), pn, 2, &payload, false).unwrap()
+    }
+
+    fn no_certs() -> tokio::sync::RwLock<Option<crate::quic::CertSnap>> {
+        tokio::sync::RwLock::new(None)
+    }
+
+    #[test]
+    fn client_frames_on_server_stream_ids_are_a_stream_state_error() {
+        for id in [1u64, 3, 7] {
+            let mut conn = app_conn();
+            conn.ingest_stream(id, 0, b"x".to_vec(), false);
+            assert_eq!(conn.close_code, Some(super::code::STREAM_STATE), "id {id}");
+            assert!(conn.streams.is_empty());
+        }
+        let mut conn = app_conn();
+        conn.on_stop_sending(2);
+        assert_eq!(conn.close_code, Some(super::code::STREAM_STATE));
+    }
+
+    #[tokio::test]
+    async fn stream_frames_in_handshake_packets_are_a_protocol_violation() {
+        let mut conn = app_conn();
+        let certs = no_certs();
+        let f = Frame::Stream {
+            id: 0,
+            offset: 0,
+            data: b"x".to_vec(),
+            fin: false,
+        };
+        conn.handle_frames(super::Level::Handshake, vec![f], &certs)
+            .await
+            .unwrap();
+        assert_eq!(conn.close_code, Some(super::code::PROTOCOL));
+        assert!(conn.streams.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_rtt_before_the_handshake_completes_is_dropped_unacked() {
+        let mut conn = app_conn();
+        conn.hs = Hs::Start;
+        let certs = no_certs();
+        let f = Frame::Stream {
+            id: 0,
+            offset: 0,
+            data: b"early".to_vec(),
+            fin: false,
+        };
+        let pkt = client_1rtt(&conn, 0, &[f]);
+        conn.input(&pkt, &certs).await.unwrap();
+        assert!(conn.streams.is_empty());
+        assert!(!conn.spaces[2].ack_pending);
+    }
+
+    #[tokio::test]
+    async fn local_close_sends_connection_close_and_holds_the_closing_state() {
+        let mut conn = app_conn();
+        let certs = no_certs();
+        conn.enqueue_stream(0, b"queued".to_vec(), false);
+        conn.fail(super::code::PROTOCOL);
+        let pkts = conn.drain_output();
+        assert_eq!(pkts.len(), 1, "one CONNECTION_CLOSE at the 1-RTT level");
+        let keys = [None, None, conn.server_ap_keys.clone()];
+        let opened = super::open_datagram(&pkts[0], &keys, &[0, 0, 0], 8).unwrap();
+        let frames = super::parse_frames(&opened[0].payload).unwrap();
+        assert!(matches!(frames[0], Frame::Close { code: 0x0a, app: false }));
+        assert!(conn.sendq.is_empty(), "nothing else goes out once closing");
+        assert!(conn.drain_output().is_empty());
+        assert!(!conn.closed);
+        // Peer keeps sending: answer on the 1st, 2nd, 4th packet.
+        let mut resent = 0;
+        for pn in 0..5 {
+            let pkt = client_1rtt(&conn, pn, &[Frame::Ping]);
+            conn.input(&pkt, &certs).await.unwrap();
+            resent += conn.drain_output().len();
+        }
+        assert_eq!(resent, 3);
+        conn.close_until = Some(Instant::now() - Duration::from_millis(1));
+        assert!(conn.drain_output().is_empty());
+        assert!(conn.closed);
+    }
+
+    #[tokio::test]
+    async fn peer_close_drains_without_sending() {
+        let mut conn = app_conn();
+        let certs = no_certs();
+        let pkt = client_1rtt(&conn, 0, &[Frame::Close { code: 0, app: true }]);
+        conn.input(&pkt, &certs).await.unwrap();
+        assert!(conn.closed);
+        assert!(conn.drain_output().is_empty());
+    }
+
+    #[test]
+    fn crypto_reassembly_trims_overlaps_and_caps_reordering() {
+        let mut conn = app_conn();
+        let lv = super::Level::Initial;
+        conn.ingest_crypto(lv, 0, b"abcdef".to_vec());
+        conn.ingest_crypto(lv, 10, b"klmn".to_vec());
+        conn.ingest_crypto(lv, 10, b"klmn".to_vec());
+        assert_eq!(conn.spaces[0].crypto_pending.len(), 1, "duplicate dropped");
+        conn.ingest_crypto(lv, 4, b"efghijkl".to_vec());
+        assert_eq!(conn.crypto_contiguous(lv), b"abcdefghijklmn".to_vec());
+        assert!(conn.spaces[0].crypto_pending.is_empty());
+        conn.ingest_crypto(lv, 0, b"abc".to_vec());
+        assert_eq!(conn.crypto_contiguous(lv).len(), 14);
+        assert!(conn.close_code.is_none());
+        conn.ingest_crypto(lv, 14 + 16 * 1024, b"z".to_vec());
+        assert_eq!(conn.close_code, Some(super::code::CRYPTO_BUFFER));
+    }
+
+    #[test]
+    fn aborted_stream_is_reset_both_ways_and_reaped() {
+        let (mut conn, _rx) = app_conn_held();
+        conn.ingest_stream(0, 0, b"req".to_vec(), false);
+        conn.enqueue_stream(0, vec![7u8; 4000], false);
+        conn.abort_stream(0);
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::StopSending { id: 0 })));
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::ResetStream { id: 0, .. })));
+        assert!(!conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::Stream { id: 0, .. })));
+        let _ = conn.drain_output();
+        assert!(!conn.streams.contains_key(&0), "stream not reaped");
+        assert!(conn.bidi_limit > super::MAX_BIDI);
+    }
+
+    #[tokio::test]
+    async fn path_challenge_is_answered() {
+        let mut conn = app_conn();
+        let certs = no_certs();
+        let pkt = client_1rtt(&conn, 0, &[Frame::PathChallenge([5; 8])]);
+        conn.input(&pkt, &certs).await.unwrap();
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::PathResponse(d) if *d == [5; 8])));
     }
 }
