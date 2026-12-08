@@ -281,6 +281,10 @@ async fn handle_provider_cmd(conn: &Connection, action: ProviderAction) -> anyho
             }
         }
         ProviderAction::Model { name, model } => {
+            let model = clean_model_id(&model);
+            if model.is_empty() {
+                anyhow::bail!("模型名是空的");
+            }
             let n = conn.execute(
                 "UPDATE providers SET default_model = ?1 WHERE name = ?2",
                 params![model, name],
@@ -798,6 +802,7 @@ async fn chat_completions(
     Json(mut req): Json<ChatRequest>,
 ) -> Result<Response, StatusCode> {
     let user_id = auth(&headers, &state.db).await?;
+    req.model = clean_model_id(&req.model);
 
     // 选择 provider
     let provider_name = req.provider.clone().unwrap_or_else(|| "default".to_string());
@@ -979,7 +984,7 @@ async fn list_conversations(
                 "created_at": row.get::<_, i64>(2)?,
                 "updated_at": row.get::<_, i64>(3)?,
                 "provider": row.get::<_, String>(4)?,
-                "model": row.get::<_, String>(5)?,
+                "model": clean_model_id(&row.get::<_, String>(5)?),
             }))
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1011,6 +1016,7 @@ async fn set_conversation_choice(
     if model.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let model = clean_model_id(&model);
     let n = db
         .execute(
             "UPDATE conversations SET provider = ?1, model = ?2 WHERE id = ?3 AND user_id = ?4",
@@ -1098,13 +1104,18 @@ async fn get_messages(
     Ok(Json(msgs))
 }
 
+fn clean_model_id(id: &str) -> String {
+    let id = id.trim();
+    id.strip_prefix("models/").unwrap_or(id).to_string()
+}
+
 fn model_ids_from_body(body: &serde_json::Value) -> Vec<String> {
     body.get("data")
         .and_then(|data| data.as_array())
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| item.get("id").and_then(|id| id.as_str()).map(|id| id.to_string()))
+                .filter_map(|item| item.get("id").and_then(|id| id.as_str()).map(clean_model_id))
                 .filter(|id| !id.is_empty())
                 .collect()
         })
@@ -1129,7 +1140,7 @@ async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Resul
         if model.is_empty() {
             errors.push(serde_json::json!({"provider": name, "error": "未设置默认模型"}));
         } else {
-            data.push(serde_json::json!({"id": model, "provider": name, "object": "model"}));
+            data.push(serde_json::json!({"id": clean_model_id(&model), "provider": name, "object": "model"}));
         }
     }
     Ok(Json(serde_json::json!({"object": "list", "data": data, "errors": errors})).into_response())
@@ -1197,7 +1208,7 @@ mod tests {
 
     #[test]
     fn reads_openai_model_list() {
-        let body = serde_json::json!({"object": "list", "data": [{"id": "gpt-4o"}, {"id": ""}, {"name": "skip"}]});
-        assert_eq!(model_ids_from_body(&body), vec!["gpt-4o"]);
+        let body = serde_json::json!({"data": [{"id": "gpt-4o"}, {"id": "models/gemini-4-neon"}, {"id": ""}]});
+        assert_eq!(model_ids_from_body(&body), vec!["gpt-4o", "gemini-4-neon"]);
     }
 }
