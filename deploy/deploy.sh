@@ -321,8 +321,16 @@ chmod 755 "$NEXUS"
 echo "   [通过] Nexus ${NEXUS_TAG} 已安装"
 
 mkdir -p /var/lib/nexus
+# busybox adduser -S 不会建同名组（默认进 nogroup），先建组再把用户放进去。
+if ! grep -q '^nexus:' /etc/group; then
+    addgroup -S nexus
+fi
 if ! grep -q '^nexus:' /etc/passwd; then
-    adduser -S -D -H -s /sbin/nologin -h /var/lib/nexus nexus
+    adduser -S -D -H -s /sbin/nologin -h /var/lib/nexus -G nexus nexus
+elif [ "$(id -gn nexus)" != "nexus" ]; then
+    # 旧版脚本建的用户在 nogroup 里，改成 nexus 组。
+    deluser nexus
+    adduser -S -D -H -s /sbin/nologin -h /var/lib/nexus -G nexus nexus
 fi
 chmod 700 /var/lib/nexus
 chown nexus:nexus /var/lib/nexus
