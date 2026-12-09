@@ -427,7 +427,13 @@ mod tests {
         ];
         let out = parse_frames(&encode_frames(&frames)).unwrap();
         assert!(matches!(out[0], Frame::PathChallenge(d) if d == [1, 2, 3, 4, 5, 6, 7, 8]));
-        assert!(matches!(out[1], Frame::Close { code: 0x0a, app: false }));
+        assert!(matches!(
+            out[1],
+            Frame::Close {
+                code: 0x0a,
+                app: false
+            }
+        ));
         // 0x1d with a reason phrase.
         let out = parse_frames(&[0x1d, 0x05, 0x02, b'h', b'i']).unwrap();
         assert!(matches!(out[0], Frame::Close { code: 5, app: true }));
@@ -437,7 +443,11 @@ mod tests {
     #[test]
     fn long_header_frame_table() {
         assert!(Frame::Ping.allowed_in_long());
-        assert!(Frame::Close { code: 0, app: false }.allowed_in_long());
+        assert!(Frame::Close {
+            code: 0,
+            app: false
+        }
+        .allowed_in_long());
         assert!(!Frame::Close { code: 0, app: true }.allowed_in_long());
         assert!(!Frame::HandshakeDone.allowed_in_long());
         assert!(!Frame::Datagram(vec![]).allowed_in_long());

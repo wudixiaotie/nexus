@@ -85,11 +85,15 @@ pub fn tcp_hello(data: &[u8]) {
     let input = cap(&data[1..]);
     let pool = crate::pool::Pool::new(256 * 1024);
     let got = harness_rt().block_on(async {
-        let mut r = Chunked { data: input, step: chunk };
+        let mut r = Chunked {
+            data: input,
+            step: chunk,
+        };
         crate::tls::clienthello::read_records(&mut r, &pool).await
     });
     let Ok((hello, prefix)) = got else { return };
-    let _ = crate::reality::authenticate(&[7u8; 32], &[1, 2, 3, 4, 5, 6, 7, 8], &hello, 1_700_000_000);
+    let _ =
+        crate::reality::authenticate(&[7u8; 32], &[1, 2, 3, 4, 5, 6, 7, 8], &hello, 1_700_000_000);
     let _ = hello.offers_alpn(b"h2");
     if hello.x25519_share().is_some() {
         let id = decoy_identity();
@@ -260,10 +264,28 @@ mod tests {
         let seeds = std::cell::RefCell::new(std::collections::BTreeMap::<String, String>::new());
         let put = |target: &str, name: &str, bytes: &[u8]| {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            seeds.borrow_mut().entry(target.to_string()).or_default().push_str(&format!("{name} {hex}\n"));
+            seeds
+                .borrow_mut()
+                .entry(target.to_string())
+                .or_default()
+                .push_str(&format!("{name} {hex}\n"));
         };
-        let hello = build_client_hello(&[1; 32], &[2; 32], &[3; 32], "fuzz.example", &[b"h2", b"http/1.1"], None);
-        let qhello = build_client_hello(&[1; 32], &[], &[3; 32], "fuzz.example", &[b"h3"], Some(&[0x0f, 2, 1, 2, 0x04, 2, 0x44, 0]));
+        let hello = build_client_hello(
+            &[1; 32],
+            &[2; 32],
+            &[3; 32],
+            "fuzz.example",
+            &[b"h2", b"http/1.1"],
+            None,
+        );
+        let qhello = build_client_hello(
+            &[1; 32],
+            &[],
+            &[3; 32],
+            "fuzz.example",
+            &[b"h3"],
+            Some(&[0x0f, 2, 1, 2, 0x04, 2, 0x44, 0]),
+        );
         put("clienthello", "tcp", &hello);
         put("clienthello", "quic", &qhello);
         // TCP: one record; two records; hello followed by a VLESS request.
@@ -313,7 +335,14 @@ mod tests {
         ]);
         put("h3_qpack", "auth", &auth);
         put("h3_qpack", "settings", &crate::h3::settings_frame());
-        put("hpack", "rfc7541_c4_1", &[0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]);
+        put(
+            "hpack",
+            "rfc7541_c4_1",
+            &[
+                0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab,
+                0x90, 0xf4, 0xff,
+            ],
+        );
         crate::quic::fuzzing::write_seeds(&put, &qhello);
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz");
         std::fs::create_dir_all(base.join("seeds")).unwrap();
@@ -326,7 +355,6 @@ mod tests {
             std::fs::write(d.join(name), bytes).unwrap();
         }
     }
-
 
     /// Every input a fuzzer once crashed on, kept in
     /// `fuzz/regressions/<target>.txt`, must now run cleanly.
@@ -351,5 +379,4 @@ mod tests {
         }
         assert!(n > 0);
     }
-
 }

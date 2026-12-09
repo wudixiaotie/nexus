@@ -158,7 +158,14 @@ pub async fn endpoint(
         routes.insert(dcid.clone(), tx.clone());
         routes.insert(scid.clone(), tx.clone());
         let _ = tx.try_send((peer, pkt));
-        let mut conn = Conn::new(peer, scid.clone(), Vec::new(), ingress_tx, Arc::clone(&quic_pool), Arc::clone(&bw));
+        let mut conn = Conn::new(
+            peer,
+            scid.clone(),
+            Vec::new(),
+            ingress_tx,
+            Arc::clone(&quic_pool),
+            Arc::clone(&bw),
+        );
         conn.half_open = Some(slot);
         if let Some(r) = retried {
             // The client proved its address: no anti-amplification limit.

@@ -127,8 +127,12 @@ pub fn flight_len_max(sni_ack: bool, alpn: Option<&[u8]>, certs: &[Vec<u8>], p38
     let sig = if p384 { P384_SIG_MAX } else { 64 };
     encrypted_extensions(sni_ack, alpn, None).len()
         + certificate_msg(certs).len()
-        + 4 + 2 + 2 + sig
-        + 4 + 32
+        + 4
+        + 2
+        + 2
+        + sig
+        + 4
+        + 32
 }
 
 pub fn verify_client_finished(
