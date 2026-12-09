@@ -1128,89 +1128,124 @@ fn status_table(
     cert_db: Option<u64>,
 ) -> String {
     let now = crate::util::now_unix();
-    let na = "不可用";
-    let mut pairs: Vec<(&str, String)> = Vec::new();
-    let state = if daemon {
+    let na = "不可用".to_string();
+    // Groups of (label, value) rows; a separator line goes between groups.
+    let mut groups: Vec<Vec<(&str, String)>> = Vec::new();
+
+    let mut g = vec![("状态", if daemon { "运行中" } else { "未运行" }.to_string())];
+    if daemon {
         let online = rows.iter().filter(|r| r.online()).count();
         let total = rows.iter().filter(|r| r.current).count();
-        format!("运行中    在线 {online}/{total}")
-    } else {
-        "未运行".to_string()
-    };
-    pairs.push(("守护进程", state));
+        g.push(("在线用户", format!("{online} 人（共 {total} 人）")));
+    }
+    groups.push(g);
 
-    pairs.push((
-        "内存",
-        match live {
-            Some(r) => {
-                let rss = r.rss.map(human).unwrap_or_else(|| "未知".to_string());
+    if let Some(r) = live {
+        let rss = r.rss.map(size_text).unwrap_or_else(|| "未知".to_string());
+        groups.push(vec![
+            (
+                "内存",
                 format!(
-                    "RSS {rss} / 上限 {}    缓冲池 {} / {}",
-                    human(r.ceiling),
-                    human(r.pool_used),
-                    human(r.pool_budget)
-                )
-            }
-            None => na.to_string(),
-        },
-    ));
-    pairs.push((
-        "带宽",
-        match live {
-            Some(r) => format!(
-                "上行 {} / {}    下行 {} / {}",
-                mbit(r.rate_up),
-                mbit(r.bw_up),
-                mbit(r.rate_down),
-                mbit(r.bw_down)
+                    "{rss}（上限 {}，{}）",
+                    size_text(r.ceiling),
+                    percent(r.rss, r.ceiling)
+                ),
             ),
-            None => na.to_string(),
-        },
-    ));
-    let (not_after, acme) = match live {
+            (
+                "缓冲池",
+                format!(
+                    "{}（上限 {}，{}）",
+                    size_text(r.pool_used),
+                    size_text(r.pool_budget),
+                    percent(Some(r.pool_used), r.pool_budget)
+                ),
+            ),
+        ]);
+        groups.push(vec![
+            (
+                "上行速率",
+                format!("{}（上限 {}）", mbps(r.rate_up), mbps(r.bw_up)),
+            ),
+            (
+                "下行速率",
+                format!("{}（上限 {}）", mbps(r.rate_down), mbps(r.bw_down)),
+            ),
+        ]);
+    }
+
+    let (not_after, last) = match live {
         Some(r) => (
             r.cert_not_after,
             match &r.acme {
                 Some(a) => format!(
-                    "上次续期 {} {}",
+                    "{}，{}",
                     if a.ok { "成功" } else { "失败" },
                     crate::config::utc_minute(a.at)
                 ),
                 None => "本次启动后未续期".to_string(),
             },
         ),
-        None => (cert_db, format!("上次续期 {na}")),
+        None => (cert_db, na),
     };
     let expiry = match not_after {
-        Some(a) if a > now => format!("剩 {} 天", (a - now) / 86400),
+        Some(a) if a > now => format!("还剩 {} 天", (a - now) / 86400),
         Some(_) => "已过期".to_string(),
         None => "未申请".to_string(),
     };
-    pairs.push(("证书", format!("{expiry}    {acme}")));
+    groups.push(vec![("证书", expiry), ("上次续期", last)]);
 
-    let lw = pairs.iter().map(|(k, _)| dw(k)).max().unwrap_or(0);
-    let vw = pairs.iter().map(|(_, v)| dw(v)).max().unwrap_or(0);
-    let body = pairs
+    let lw = groups
         .iter()
-        .map(|(k, v)| vec![Cell::new(k, Align::Left), Cell::new(v, Align::Left)])
+        .flatten()
+        .map(|(k, _)| dw(k))
+        .max()
+        .unwrap_or(0);
+    let vw = groups
+        .iter()
+        .flatten()
+        .map(|(_, v)| dw(v))
+        .max()
+        .unwrap_or(0);
+    let body = groups
+        .iter()
+        .map(|g| {
+            g.iter()
+                .map(|(k, v)| vec![Cell::new(k, Align::Left), Cell::new(v, Align::Left)])
+                .collect()
+        })
         .collect();
-    Table {
-        borders: simple_borders(2, 2),
+    let table = Table {
+        borders: simple_borders(2, groups.len() + 1),
         w: vec![lw, vw],
-        rows: vec![body],
+        rows: body,
     }
-    .render()
+    .render();
+    format!("守护进程\n{table}")
 }
 
-/// Decimal megabits per second, as `nexus config show` prints bandwidth.
-fn mbit(bytes_per_sec: u64) -> String {
+/// [`human`] without a trailing `.0` (`200 MiB`, not `200.0 MiB`).
+fn size_text(n: u64) -> String {
+    human(n).replacen(".0 ", " ", 1)
+}
+
+/// `used` as a whole percentage of `limit`; an unknown `used` gives 未知.
+fn percent(used: Option<u64>, limit: u64) -> String {
+    match used {
+        Some(u) if limit > 0 => format!("{}%", (u as f64 * 100.0 / limit as f64).round() as u64),
+        Some(_) => "0%".to_string(),
+        None => "未知".to_string(),
+    }
+}
+
+/// Decimal megabits per second, written `Mbps`.
+fn mbps(bytes_per_sec: u64) -> String {
     let m = bytes_per_sec as f64 * 8.0 / 1_000_000.0;
     if m > 0.0 && m < 0.1 {
-        "<0.1 Mbit/s".to_string()
+        "<0.1 Mbps".to_string()
     } else if (m - m.round()).abs() < 0.05 {
-        format!("{m:.0} Mbit/s")
+        format!("{m:.0} Mbps")
     } else {
-        format!("{m:.1} Mbit/s")
+        format!("{m:.1} Mbps")
     }
 }
 
@@ -1693,11 +1728,11 @@ mod tests {
             pool_budget: 96 * 1024 * 1024,
             rate_up: 150_000,
             rate_down: 2_325_000,
-            bw_up: 12_500_000,
-            bw_down: 12_500_000,
+            bw_up: 37_500_000,
+            bw_down: 37_500_000,
             cert_not_after: Some(crate::util::now_unix() + 61 * 86400 + 3600),
             acme: Some(AcmeAttempt {
-                at: 1_764_558_720, // 2025-12-01 03:12 UTC
+                at: 1_796_094_720, // 2026-12-01 03:12 UTC
                 ok: true,
             }),
         }
@@ -1706,12 +1741,20 @@ mod tests {
     #[test]
     fn render_user_example_running_and_stopped() {
         let running = "\
-┌──────────┬───────────────────────────────────────────────────────────────┐
-│ 守护进程 │ 运行中    在线 1/2                                            │
-│ 内存     │ RSS 14.3 MiB / 上限 200.0 MiB    缓冲池 0 B / 96.0 MiB        │
-│ 带宽     │ 上行 1.2 Mbit/s / 100 Mbit/s    下行 18.6 Mbit/s / 100 Mbit/s │
-│ 证书     │ 剩 61 天    上次续期 成功 2025-12-01 03:12 UTC                │
-└──────────┴───────────────────────────────────────────────────────────────┘
+守护进程
+┌──────────┬──────────────────────────────┐
+│ 状态     │ 运行中                       │
+│ 在线用户 │ 1 人（共 2 人）              │
+├──────────┼──────────────────────────────┤
+│ 内存     │ 14.3 MiB（上限 200 MiB，7%） │
+│ 缓冲池   │ 0 B（上限 96 MiB，0%）       │
+├──────────┼──────────────────────────────┤
+│ 上行速率 │ 1.2 Mbps（上限 300 Mbps）    │
+│ 下行速率 │ 18.6 Mbps（上限 300 Mbps）   │
+├──────────┼──────────────────────────────┤
+│ 证书     │ 还剩 61 天                   │
+│ 上次续期 │ 成功，2026-12-01 03:12 UTC   │
+└──────────┴──────────────────────────────┘
 
 连接
 ┌─────────┬──────┬───────┬─────┬──────────────────┐
@@ -1737,12 +1780,13 @@ mod tests {
             running
         );
         let stopped = "\
-┌──────────┬─────────────────────────────┐
-│ 守护进程 │ 未运行                      │
-│ 内存     │ 不可用                      │
-│ 带宽     │ 不可用                      │
-│ 证书     │ 剩 61 天    上次续期 不可用 │
-└──────────┴─────────────────────────────┘
+守护进程
+┌──────────┬────────────┐
+│ 状态     │ 未运行     │
+├──────────┼────────────┤
+│ 证书     │ 还剩 61 天 │
+│ 上次续期 │ 不可用     │
+└──────────┴────────────┘
 "
         .to_string()
             + &running[running.find("\n流量\n").unwrap()..];
@@ -1753,7 +1797,11 @@ mod tests {
     #[test]
     fn render_online_view() {
         let t = render(&sample(), true, None, None);
-        assert!(t.contains("│ 运行中    在线 1/2"), "{t}");
+        assert!(t.starts_with("守护进程\n┌"), "{t}");
+        assert!(
+            t.contains("│ 状态     │ 运行中") && t.contains("│ 在线用户 │ 1 人（共 2 人）"),
+            "{t}"
+        );
         assert!(t.contains("alice") && t.contains("203.0.113.5×4"));
         assert!(t.contains("300.0 MiB") && t.contains("40.0 GiB") && t.contains("42.0 GiB"));
         assert!(t.contains("过去 24 小时") && t.contains("过去 30 天"));
@@ -1774,7 +1822,8 @@ mod tests {
     #[test]
     fn render_without_daemon_says_so_and_has_no_live_columns() {
         let t = render(&sample(), false, None, None);
-        assert!(t.contains("│ 守护进程 │ 未运行"), "{t}");
+        assert!(t.contains("│ 状态     │ 未运行"), "{t}");
+        assert!(!t.contains("│ 内存") && !t.contains("速率"), "{t}");
         assert!(!t.contains("来源 IP") && !t.contains("连接\n"));
         assert!(t.contains("40.0 GiB"));
         let none = render(&[], true, None, None);
@@ -1835,6 +1884,52 @@ mod tests {
     }
 
     #[test]
+    fn daemon_table_renewal_cases_and_alignment() {
+        let head = |t: String| t[..t.find("\n\n").unwrap()].to_string();
+        // No renewal since the daemon started.
+        let mut r = example_resources();
+        r.acme = None;
+        let t = head(render(&user_example(), true, Some(&r), None));
+        assert!(t.contains("│ 上次续期 │ 本次启动后未续期"), "{t}");
+        // Failed renewal.
+        let mut r = example_resources();
+        r.acme = Some(AcmeAttempt {
+            at: 1_796_094_720,
+            ok: false,
+        });
+        let t = head(render(&user_example(), true, Some(&r), None));
+        assert!(t.contains("│ 上次续期 │ 失败，2026-12-01 03:12 UTC"), "{t}");
+        // No certificate yet, and an expired one.
+        let mut r = example_resources();
+        r.cert_not_after = None;
+        let t = head(render(&user_example(), true, Some(&r), None));
+        assert!(t.contains("│ 证书     │ 未申请"), "{t}");
+        let t = head(render(&user_example(), false, None, Some(1)));
+        assert!(t.contains("│ 证书     │ 已过期"), "{t}");
+        // Every line of the daemon box has its vertical bars at the same
+        // display columns (CJK and full-width parentheses count double).
+        for (daemon, live) in [(true, Some(example_resources())), (false, None)] {
+            let t = head(render(&user_example(), daemon, live.as_ref(), None));
+            let mut cols: Option<Vec<usize>> = None;
+            for l in t.lines().skip(1) {
+                let mut pos = Vec::new();
+                let mut c = 0;
+                for ch in l.chars() {
+                    if "│┌┐└┘├┤┼┬┴".contains(ch) {
+                        pos.push(c);
+                    }
+                    c += dw(&ch.to_string());
+                }
+                assert_eq!(pos.len(), 3, "{l}");
+                match &cols {
+                    None => cols = Some(pos),
+                    Some(p) => assert_eq!(&pos, p, "{t}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rate_window_averages_recent_samples() {
         let t0 = Instant::now();
         let mut w = RateWindow::default();
@@ -1868,10 +1963,10 @@ mod tests {
 
     #[test]
     fn mbit_units() {
-        assert_eq!(mbit(0), "0 Mbit/s");
-        assert_eq!(mbit(1000), "<0.1 Mbit/s");
-        assert_eq!(mbit(150_000), "1.2 Mbit/s");
-        assert_eq!(mbit(12_500_000), "100 Mbit/s");
+        assert_eq!(mbps(0), "0 Mbps");
+        assert_eq!(mbps(1000), "<0.1 Mbps");
+        assert_eq!(mbps(150_000), "1.2 Mbps");
+        assert_eq!(mbps(12_500_000), "100 Mbps");
     }
 
     #[test]
