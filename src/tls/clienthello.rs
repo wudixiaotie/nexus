@@ -604,5 +604,4 @@ mod tests {
         assert!(take_hello(s, peer, &Pool::new(64 * 1024)).await.is_err());
         assert_eq!(client.await.unwrap(), alert_record(ALERT_HANDSHAKE_FAILURE));
     }
-
 }

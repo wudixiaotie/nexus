@@ -570,7 +570,10 @@ mod tests {
         let mut n = 0u32;
         let mut out = Vec::new();
         for &b in &input {
-            let (code, len) = (super::HUFF_CODE[b as usize] as u64, super::HUFF_BITS[b as usize] as u32);
+            let (code, len) = (
+                super::HUFF_CODE[b as usize] as u64,
+                super::HUFF_BITS[b as usize] as u32,
+            );
             bits = (bits << len) | code;
             n += len;
             while n >= 8 {
@@ -584,5 +587,4 @@ mod tests {
         }
         assert_eq!(super::huffman_decode(&out).unwrap(), input);
     }
-
 }

@@ -83,7 +83,13 @@ impl Space {
 
     /// Record a received packet. False for a duplicate (or one too old to
     /// tell), which the caller drops without processing.
-    pub(crate) fn note_recv(&mut self, pn: u64, eliciting: bool, immediate: bool, now: Instant) -> bool {
+    pub(crate) fn note_recv(
+        &mut self,
+        pn: u64,
+        eliciting: bool,
+        immediate: bool,
+        now: Instant,
+    ) -> bool {
         if self.recvd.iter().any(|&(lo, hi)| pn >= lo && pn <= hi) {
             return false;
         }
@@ -185,7 +191,12 @@ impl RttEstimate {
     /// rttvar = latest/2. Later samples subtract the peer's ACK delay (capped
     /// at its max_ack_delay once the handshake is confirmed) unless that
     /// would go below min_rtt.
-    pub(crate) fn update(&mut self, latest: Duration, ack_delay: Duration, max_ack_delay: Option<Duration>) {
+    pub(crate) fn update(
+        &mut self,
+        latest: Duration,
+        ack_delay: Duration,
+        max_ack_delay: Option<Duration>,
+    ) {
         self.latest = latest;
         if !self.has_sample {
             self.smoothed = latest;
@@ -285,7 +296,7 @@ impl Reordering {
             .min(MAX_REORDER_PACKETS);
         if self
             .adapted_at
-            .map_or(true, |t| now.saturating_duration_since(t) >= srtt)
+            .is_none_or(|t| now.saturating_duration_since(t) >= srtt)
         {
             self.time_eighths = match self.time_eighths {
                 9 => 10,
@@ -397,7 +408,12 @@ mod tests {
         assert_eq!((r.packets, r.time_eighths), (61, 10));
         r.on_spurious(5, Duration::ZERO, t + Duration::from_millis(200), srtt);
         assert_eq!((r.packets, r.time_eighths), (61, 12));
-        r.on_spurious(10_000, Duration::from_secs(9), t + Duration::from_millis(400), srtt);
+        r.on_spurious(
+            10_000,
+            Duration::from_secs(9),
+            t + Duration::from_millis(400),
+            srtt,
+        );
         r.on_spurious(1, Duration::ZERO, t + Duration::from_millis(600), srtt);
         assert_eq!(r.slow_rtt, MAX_SLOW_RTT);
         // Small RTT samples no longer shrink the time threshold below it.
@@ -433,7 +449,11 @@ mod tests {
         let mut r = RttEstimate::new();
         r.update(Duration::from_millis(50), Duration::ZERO, None);
         // 90 ms sample with 40 ms of peer delay is a 50 ms path.
-        r.update(Duration::from_millis(90), Duration::from_millis(40), Some(Duration::from_millis(25)));
+        r.update(
+            Duration::from_millis(90),
+            Duration::from_millis(40),
+            Some(Duration::from_millis(25)),
+        );
         // Capped at max_ack_delay: adjusted 65 ms.
         let want = Duration::from_millis(50) * 7 / 8 + Duration::from_millis(65) / 8;
         assert_eq!(r.smoothed, want);
@@ -441,7 +461,10 @@ mod tests {
         let mut r = RttEstimate::new();
         r.update(Duration::from_millis(50), Duration::ZERO, None);
         r.update(Duration::from_millis(60), Duration::from_millis(30), None);
-        assert_eq!(r.smoothed, Duration::from_millis(50) * 7 / 8 + Duration::from_millis(60) / 8);
+        assert_eq!(
+            r.smoothed,
+            Duration::from_millis(50) * 7 / 8 + Duration::from_millis(60) / 8
+        );
     }
 
     #[test]
@@ -479,7 +502,10 @@ mod tests {
         let t = Instant::now();
         let mut s = Space::new();
         s.note_recv(0, false, false, t);
-        assert!(!s.ack_pending && s.ack_deadline.is_none(), "ACK-only packets are not acked");
+        assert!(
+            !s.ack_pending && s.ack_deadline.is_none(),
+            "ACK-only packets are not acked"
+        );
         s.note_recv(1, true, false, t);
         assert!(!s.ack_pending);
         assert_eq!(s.ack_deadline, Some(t + MAX_ACK_DELAY));

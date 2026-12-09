@@ -345,7 +345,13 @@ impl TlsRead {
             let mut hold = self.hold.take().unwrap();
             let opened = if total <= self.raw_len {
                 // M2: the whole record is in the raw block: open it in place.
-                decrypt_in_place(&keys, seq, &mut raw_block.buf_mut()[..total], dst, hold.buf_mut())
+                decrypt_in_place(
+                    &keys,
+                    seq,
+                    &mut raw_block.buf_mut()[..total],
+                    dst,
+                    hold.buf_mut(),
+                )
             } else {
                 decrypt_record(
                     &keys,
@@ -749,7 +755,8 @@ pub async fn read_handshake_message(r: &mut TlsRead) -> Result<Vec<u8>> {
     let mut tmp = [0u8; 4096];
     loop {
         if buf.len() >= 4 {
-            let total = 4 + (((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | buf[3] as usize);
+            let total =
+                4 + (((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | buf[3] as usize);
             if buf.len() >= total {
                 r.pending = buf.split_off(total);
                 return Ok(buf);
@@ -852,7 +859,11 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = r.read_into(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"hello");
-        assert_eq!(r.read_into(&mut buf).await.unwrap(), 0, "close_notify is a clean end");
+        assert_eq!(
+            r.read_into(&mut buf).await.unwrap(),
+            0,
+            "close_notify is a clean end"
+        );
     }
 
     #[tokio::test]
@@ -861,12 +872,15 @@ mod tests {
         let mut wire = Vec::new();
         seal_record(&hs, 0, 0x17, b"early", &mut wire).unwrap();
         let mut r = reader_with(wire).await;
-        assert!(read_handshake_message(&mut r).await.is_err(), "app data before Finished");
+        assert!(
+            read_handshake_message(&mut r).await.is_err(),
+            "app data before Finished"
+        );
         // EOF without close_notify is an error, not a clean end.
         let mut r = reader_with(Vec::new()).await;
-        r.install_keys(TrafficKeys::from_secret([2u8; 32], false).unwrap()).unwrap();
+        r.install_keys(TrafficKeys::from_secret([2u8; 32], false).unwrap())
+            .unwrap();
         let mut buf = [0u8; 8];
         assert!(r.read_into(&mut buf).await.is_err());
     }
-
 }
