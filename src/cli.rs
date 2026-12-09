@@ -26,6 +26,7 @@ pub enum Command {
     RmUser(String),
     Check,
     Show { reveal: bool },
+    Stats,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +129,15 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
     if rest[0] == "help" {
         return Ok(Command::Help(help()));
     }
+    if rest[0] == "stats" {
+        if rest.len() == 1 {
+            return Ok(Command::Stats);
+        }
+        if rest.len() == 2 && matches!(rest[1].as_str(), "-h" | "--help" | "help") {
+            return Ok(Command::Help(stats_help()));
+        }
+        return Err(err!("stats takes no arguments: {}", rest[1..].join(" ")));
+    }
     if rest[0] != "config" {
         return Err(err!("unknown command {}", rest[0]));
     }
@@ -217,6 +227,7 @@ nexus — VLESS Reality 与 Hysteria2 服务器
   nexus                            显示本说明，退出码 0
   nexus [全局选项] run             前台运行服务器（OpenRC 使用这一条）
   nexus [全局选项] config ...      读写二进制数据库
+  nexus [全局选项] stats           在线用户、连接数与 24 小时 / 30 天流量
   nexus -h | --help | help         本说明，退出码 0
 
 全局选项
@@ -238,6 +249,35 @@ nexus — VLESS Reality 与 Hysteria2 服务器
 整数单位是字节/秒；kbit mbit gbit（以及 kbps mbps gbps）是十进制比特/秒。
 
 配置子命令见：nexus config -h
+流量与在线查询见：nexus stats -h
+"
+    .to_string()
+}
+
+pub fn stats_help() -> String {
+    "\
+nexus stats — 谁在线、各有多少连接、各用了多少流量
+
+用法
+  nexus [--db PATH] stats
+
+显示
+  守护进程  是否在运行。运行时数据来自守护进程本身，含尚未落盘的最近流量
+  在线与连接  每个用户当前的 VLESS 连接数、Hy2 连接数（含 Hy2 UDP 会话）和来源 IP。
+              至少有一个活动的代理连接才算在线
+  流量        每个用户最近 24 小时、最近 30 天的上行、下行、合计。
+              上行 = 客户端 → 服务器，下行 = 服务器 → 客户端，按代理的有效载荷计
+              （不含 TLS/QUIC 开销）。按整点小时分桶累计，所以“24 小时”是最近
+              24 个整点桶（当前这一小时算半个桶），30 天是最近 720 个桶
+
+守护进程没运行时只显示已落盘的历史流量（<db>.traffic，每分钟落盘一次，
+退出时再落盘一次，超过 30 天的桶自动丢弃）。
+查询通过 <db>.sock 本地套接字（权限 0600，属于守护进程用户），请用 root 运行。
+不显示密码、UUID 和链接。
+
+访问日志（--log 指定的文件）每个代理连接两行：
+  conn open  proto=vless|hy2|hy2-udp user=名字 src=来源IP:端口 dst=目标域名或IP:端口
+  conn close ... dur=时长 up=上行字节 down=下行字节
 "
     .to_string()
 }
@@ -342,6 +382,11 @@ mod tests {
         assert!(matches!(o.cmd, Command::Show { reveal: true }));
         let o = Opts::parse(&args("config del limit rtt")).unwrap();
         assert!(matches!(o.cmd, Command::DelLimit(k) if k == "rtt"));
+        let o = Opts::parse(&args("stats")).unwrap();
+        assert!(matches!(o.cmd, Command::Stats));
+        assert!(Opts::parse(&args("stats extra")).is_err());
+        let o = Opts::parse(&args("stats -h")).unwrap();
+        assert!(matches!(o.cmd, Command::Help(t) if t.contains("conn open")));
         let o = Opts::parse(&args("config -h")).unwrap();
         assert!(matches!(o.cmd, Command::Help(t) if t.contains("acme-email")));
         let o = Opts::parse(&args("-h")).unwrap();

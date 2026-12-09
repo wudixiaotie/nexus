@@ -797,7 +797,7 @@ pub fn cmd_del_limit(path: &Path, key: &str) -> Result<()> {
 }
 
 /// Display width of a string: CJK characters take two terminal columns.
-fn width(s: &str) -> usize {
+pub(crate) fn width(s: &str) -> usize {
     s.chars()
         .map(|c| {
             let c = c as u32;
@@ -817,7 +817,7 @@ fn width(s: &str) -> usize {
         .sum()
 }
 
-fn pad(s: &str, w: usize) -> String {
+pub(crate) fn pad(s: &str, w: usize) -> String {
     let mut out = s.to_string();
     out.push_str(&" ".repeat(w.saturating_sub(width(s))));
     out

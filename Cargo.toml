@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 # Current-thread runtime only. DNS, file IO, and ACME are async, so the
 # blocking pool stays tiny (config fsync and the log rotate rename).
-tokio = { version = "1.42", features = ["rt", "net", "time", "macros", "io-util", "sync"] }
+tokio = { version = "1.42", features = ["rt", "net", "time", "macros", "io-util", "sync", "signal"] }
 # Traffic AEAD (TLS 1.3, QUIC, Reality session_id). Pure Rust.
 aes-gcm = "0.10"
 # QUIC header protection is AES-ECB of one block. aes-gcm does not expose ECB.

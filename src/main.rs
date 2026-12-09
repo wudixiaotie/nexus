@@ -27,6 +27,15 @@ fn main() -> ExitCode {
         println!("{text}");
         return ExitCode::SUCCESS;
     }
+    if matches!(opts.cmd, Command::Stats) {
+        return match nexus::stats::cmd_stats(&opts.db) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nexus: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if !matches!(opts.cmd, Command::Run) {
         return match dispatch_config(&opts) {
             Ok(()) => ExitCode::SUCCESS,
@@ -87,6 +96,6 @@ fn dispatch_config_inner(opts: &Opts) -> nexus::Result<()> {
         Command::RmUser(n) => config::cmd_rm_user(&opts.db, n),
         Command::Check => config::cmd_check(&opts.db),
         Command::Show { reveal } => config::cmd_show(&opts.db, *reveal),
-        Command::Help(_) | Command::Run => unreachable!(),
+        Command::Help(_) | Command::Run | Command::Stats => unreachable!(),
     }
 }

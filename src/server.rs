@@ -25,6 +25,7 @@ use crate::http::{self, PAGE};
 use crate::pool::{Class, Pool};
 use crate::quic::{self, CertSnap, Egress, Ingress, QuicSession};
 use crate::reality::{self, Identity, Replay};
+use crate::stats::{self, Conn, Proto, Stats, UserMeter};
 use crate::timer::{CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT};
 use crate::tls::clienthello::{self, ClientHello};
 use crate::tls::handshake::{self, ServerIdentity};
@@ -70,6 +71,8 @@ pub struct Shared {
     pub acme_lock: Mutex<()>,
     pub udp_started: AtomicBool,
     pub udp_addr: SocketAddr,
+    /// Per-user byte counters, live connection counts, hourly history.
+    pub stats: Arc<Stats>,
     plan_line: String,
 }
 
@@ -105,6 +108,7 @@ pub async fn serve(opts: Opts) -> Result<()> {
     // Shared.udp_addr was set from the requested address. Override via the
     // atomic path in spawn_udp by passing the bound port explicitly.
     ::log::info!("tcp {}", bound);
+    spawn_stats_tasks(&shared);
     if shared.has_cert().await {
         spawn_udp(Arc::clone(&shared), udp_addr).await;
     }
@@ -165,6 +169,48 @@ pub async fn serve(opts: Opts) -> Result<()> {
     }
 }
 
+/// Minute flush of the traffic buckets, the control socket for
+/// `nexus stats`, and a final flush on SIGTERM / SIGINT.
+fn spawn_stats_tasks(shared: &Arc<Shared>) {
+    let st = Arc::clone(&shared.stats);
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(Duration::from_secs(60));
+        t.tick().await;
+        loop {
+            t.tick().await;
+            if let Some(bytes) = st.pending(util::now_unix()) {
+                let st = Arc::clone(&st);
+                // fsync stays off the runtime thread.
+                let _ = tokio::task::spawn_blocking(move || st.write(&bytes)).await;
+            }
+        }
+    });
+    let sock = stats::socket_path(&shared.db_path);
+    tokio::spawn(stats::serve_control(
+        Arc::clone(&shared.stats),
+        sock.clone(),
+    ));
+    let st = Arc::clone(&shared.stats);
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        ::log::info!("shutting down");
+        st.flush_now(util::now_unix());
+        let _ = std::fs::remove_file(&sock);
+        ::log::logger().flush();
+        std::process::exit(0);
+    });
+}
+
 impl Shared {
     fn from_config(opts: Opts, cfg: Config) -> Result<Self> {
         cfg.require_bandwidth()?;
@@ -186,6 +232,8 @@ impl Shared {
         } else {
             None
         };
+        let names: Vec<String> = cfg.users.iter().map(|u| u.name.clone()).collect();
+        let stats = Arc::new(Stats::load(stats::traffic_path(&opts.db), &names));
         Ok(Shared {
             db_path: opts.db,
             listen: opts.listen,
@@ -219,6 +267,7 @@ impl Shared {
             challenge: Arc::new(Mutex::new(None)),
             acme_lock: Mutex::new(()),
             udp_started: AtomicBool::new(false),
+            stats,
             plan_line: plan.line(),
         })
     }
@@ -556,7 +605,7 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
             )
             .await
             .map_err(|_| err!("reality handshake timeout"))??;
-            let res = vless_session(r, w, Arc::clone(&shared)).await;
+            let res = vless_session(r, w, Arc::clone(&shared), peer).await;
             drop(vpermit);
             return res;
         }
@@ -698,7 +747,12 @@ async fn write_plain(sock: &mut OwnedWriteHalf, msg: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn vless_session(mut read: TlsRead, mut write: TlsWrite, shared: Arc<Shared>) -> Result<()> {
+async fn vless_session(
+    mut read: TlsRead,
+    mut write: TlsWrite,
+    shared: Arc<Shared>,
+    peer: SocketAddr,
+) -> Result<()> {
     let mut buf = Vec::new();
     let req = loop {
         if buf.len() > 4096 {
@@ -726,18 +780,30 @@ async fn vless_session(mut read: TlsRead, mut write: TlsWrite, shared: Arc<Share
         .find(|u| ct_eq(&u.uuid, &req.uuid))
         .ok_or_else(|| err!("vless user"))?;
     let uuid = user.uuid;
+    let meter = shared
+        .stats
+        .meter(&user.name)
+        .ok_or_else(|| err!("vless user has no meter"))?;
     drop(users);
     let host = match &req.addr {
         Addr::Domain(d) => d.clone(),
         other => other.host(),
     };
-    let dest = connect_out(&shared, &host, req.port).await?;
+    let dst = stats::target(&host, req.port);
+    let dest = match connect_out(&shared, &host, req.port).await {
+        Ok(d) => d,
+        Err(e) => {
+            meter.failed(Proto::Vless, peer, &dst, &e.0);
+            return Err(e);
+        }
+    };
+    let conn = meter.open(Proto::Vless, peer, &dst);
     write.write_all(&vless::response_header()).await?;
     let rest = buf[req.header_len..].to_vec();
     if req.flow.is_empty() {
-        relay(read, write, dest, rest, false, uuid, &shared).await
+        relay(read, write, dest, rest, false, uuid, &shared, &conn).await
     } else {
-        relay(read, write, dest, rest, true, uuid, &shared).await
+        relay(read, write, dest, rest, true, uuid, &shared, &conn).await
     }
 }
 
@@ -769,6 +835,7 @@ async fn relay(
     vision_on: bool,
     uuid: [u8; 16],
     shared: &Shared,
+    conn: &Conn,
 ) -> Result<()> {
     let pool = &shared.vless_pool;
     let read_cap = shared.per_conn.clamp(1024, 8192);
@@ -790,6 +857,7 @@ async fn relay(
                 let n = unpad.push_into(&rest, outbuf.buf_mut())?;
                 if n > 0 {
                     dw.write_all(&outbuf.buf()[..n]).await?;
+                    conn.add_up(n);
                     touch.store(millis(), Ordering::Relaxed);
                 }
                 drop(outbuf);
@@ -811,12 +879,14 @@ async fn relay(
                 pace(&mut up_pacer, &bw, false, n).await;
                 if read.is_direct() {
                     dw.write_all(&inbuf[..n]).await?;
+                    conn.add_up(n);
                     continue;
                 }
                 let mut outbuf = pool.alloc_wait(Class::B16).await;
                 let m = unpad.push_into(&inbuf[..n], outbuf.buf_mut())?;
                 if m > 0 {
                     dw.write_all(&outbuf.buf()[..m]).await?;
+                    conn.add_up(m);
                 }
                 drop(outbuf);
                 if unpad.direct {
@@ -826,6 +896,7 @@ async fn relay(
         } else {
             if !rest.is_empty() {
                 dw.write_all(&rest).await?;
+                conn.add_up(rest.len());
             }
             loop {
                 let mut inbuf = [0u8; 8192];
@@ -837,6 +908,7 @@ async fn relay(
                 touch.store(millis(), Ordering::Relaxed);
                 pace(&mut up_pacer, &bw, false, n).await;
                 dw.write_all(&inbuf[..n]).await?;
+                conn.add_up(n);
             }
         }
     };
@@ -862,11 +934,13 @@ async fn relay(
                 pace(&mut down_pacer, &bw, true, n).await;
                 if write_is_direct(&pad) {
                     write.write_all(&buf.buf()[..n]).await?;
+                    conn.add_down(n);
                     continue;
                 }
                 let complete = vision::is_complete_app_record(&buf.buf()[..n]);
                 let m = pad.wrap_into(&buf.buf()[..n], complete, framed.buf_mut())?;
                 write.write_all(&framed.buf()[..m]).await?;
+                conn.add_down(n);
                 drop(buf);
                 drop(framed);
                 if pad.direct {
@@ -886,6 +960,7 @@ async fn relay(
                 touch.store(millis(), Ordering::Relaxed);
                 pace(&mut down_pacer, &bw, true, n).await;
                 write.write_all(&buf.buf()[..n]).await?;
+                conn.add_down(n);
                 drop(buf);
             }
         }
@@ -1047,7 +1122,11 @@ async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()
     send_uni(&session.egress, 7, &crate::h3::uni_stream_header(0x02)).await?;
     send_uni(&session.egress, 11, &crate::h3::uni_stream_header(0x03)).await?;
     let authed = Arc::new(AtomicBool::new(false));
-    let udp = Arc::new(Hy2Udp::new(session.egress.clone(), Arc::clone(&shared)));
+    let udp = Arc::new(Hy2Udp::new(
+        session.egress.clone(),
+        Arc::clone(&shared),
+        session.peer,
+    ));
     let peer_ip = session.peer.ip();
     while let Some(ev) = session.ingress.recv().await {
         match ev {
@@ -1078,6 +1157,11 @@ struct Hy2Udp {
     shared: Arc<Shared>,
     inner: Mutex<Hy2UdpInner>,
     permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    /// QUIC peer address, for the access log.
+    peer: SocketAddr,
+    /// The user this QUIC connection authenticated as. Set once, before the
+    /// `authed` flag, so any stream that sees the flag sees the user.
+    user: std::sync::Mutex<Option<Arc<UserMeter>>>,
 }
 
 struct Hy2UdpInner {
@@ -1092,6 +1176,7 @@ struct UdpSession {
     /// the socket after [`HY2_UDP_IDLE`] without traffic (hysteria's
     /// udpIdleTimeout), so a client cannot leak sockets and tasks.
     last: Arc<std::sync::atomic::AtomicU64>,
+    conn: Arc<Conn>,
 }
 
 const HY2_UDP_IDLE: Duration = Duration::from_secs(60);
@@ -1099,8 +1184,14 @@ const HY2_UDP_IDLE: Duration = Duration::from_secs(60);
 const HY2_UDP_MAX: usize = 256;
 
 impl Hy2Udp {
-    fn new(egress: tokio::sync::mpsc::Sender<Egress>, shared: Arc<Shared>) -> Self {
+    fn new(
+        egress: tokio::sync::mpsc::Sender<Egress>,
+        shared: Arc<Shared>,
+        peer: SocketAddr,
+    ) -> Self {
         Hy2Udp {
+            peer,
+            user: std::sync::Mutex::new(None),
             egress,
             shared,
             inner: Mutex::new(Hy2UdpInner {
@@ -1109,6 +1200,10 @@ impl Hy2Udp {
             }),
             permit: Mutex::new(None),
         }
+    }
+
+    fn user(&self) -> Option<Arc<UserMeter>> {
+        self.user.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     async fn push_client(self: &Arc<Self>, raw: Vec<u8>) {
@@ -1134,14 +1229,14 @@ impl Hy2Udp {
             let g = self.inner.lock().await;
             g.socks.get(&session).map(|s| {
                 s.last.store(millis(), Ordering::Relaxed);
-                s.sock.clone()
+                (s.sock.clone(), Arc::clone(&s.conn))
             })
         };
-        if let Some(sock) = sock {
+        if let Some((sock, conn)) = sock {
             // H15: UDP upload is charged to the global up cap. Over the cap
             // the datagram is dropped, as a congested link would.
-            if self.shared.bw.up.try_take(payload.len()) {
-                let _ = sock.send(&payload).await;
+            if self.shared.bw.up.try_take(payload.len()) && sock.send(&payload).await.is_ok() {
+                conn.add_up(payload.len());
             }
         }
     }
@@ -1157,6 +1252,9 @@ impl Hy2Udp {
                 return Err(err!("too many udp sessions"));
             }
         }
+        let meter = self
+            .user()
+            .ok_or_else(|| err!("udp session without user"))?;
         let (host, port) = crate::hy2::split_host_port(addr)?;
         let ips = self.shared.dns.lookup(host).await?;
         let mut last = err!("udp no address");
@@ -1183,6 +1281,8 @@ impl Hy2Udp {
             let addr_owned = addr.to_string();
             let last = Arc::new(std::sync::atomic::AtomicU64::new(millis()));
             let seen = Arc::clone(&last);
+            let conn = Arc::new(meter.open(Proto::Hy2Udp, self.peer, addr));
+            let counted = Arc::clone(&conn);
             let owner = Arc::downgrade(self);
             tokio::spawn(async move {
                 // hysteria's udpBufferSize. Replies above one datagram are
@@ -1202,6 +1302,7 @@ impl Hy2Udp {
                         }
                     };
                     seen.store(millis(), Ordering::Relaxed);
+                    counted.add_down(n);
                     packet_id = packet_id.wrapping_add(1).max(1);
                     let parts =
                         crate::hy2::fragment_udp(session, packet_id, &addr_owned, &buf[..n]);
@@ -1234,10 +1335,13 @@ impl Hy2Udp {
                     sock,
                     addr: addr.to_string(),
                     last,
+                    conn,
                 },
             );
             return Ok(());
         }
+        // Not logged: a client retrying a blocked target would write one line
+        // per datagram.
         Err(last)
     }
 }
@@ -1323,8 +1427,10 @@ async fn hy2_bidi(
         if std::env::var_os("NEXUS_POOL_LOG").is_some() {
             ::log::info!("hy2 tcp {} {host}:{port} buffered {}", stream.id, buf.len());
         }
+        let meter = udp.user().ok_or_else(|| err!("hy2 stream without user"))?;
         match connect_out(&shared, host, port).await {
             Ok(dest) => {
+                let conn = meter.open(Proto::Hy2, udp.peer, &req.addr);
                 let resp = crate::hy2::encode_tcp_response(0x00, "", &util::random::<8>());
                 egress
                     .send(Egress::Stream {
@@ -1346,6 +1452,7 @@ async fn hy2_bidi(
                     egress.clone(),
                     Arc::clone(&shared.quic_pool),
                     Arc::clone(&shared.bw),
+                    &conn,
                 )
                 .await;
                 if res.is_err() {
@@ -1357,6 +1464,7 @@ async fn hy2_bidi(
                 res?;
             }
             Err(e) => {
+                meter.failed(Proto::Hy2, udp.peer, &req.addr, &e.0);
                 let resp = crate::hy2::encode_tcp_response(0x01, &e.0, &[]);
                 egress
                     .send(Egress::Stream {
@@ -1396,14 +1504,18 @@ async fn hy2_bidi(
             .lock()
             .map(|b| b.blocked(peer_ip, now))
             .unwrap_or(false);
-    let ok = is_auth && !backing_off && {
+    let who: Option<String> = if is_auth && !backing_off {
         // Constant-time on both fields, and every user is compared (M6).
         let users = shared.users.read().await;
-        crate::hy2::auth_ok(
+        crate::hy2::auth_index(
             &req,
             users.iter().map(|u| (u.name.as_str(), u.password.as_str())),
         )
+        .map(|i| users[i].name.clone())
+    } else {
+        None
     };
+    let ok = who.is_some();
     if is_auth && !backing_off {
         if let Ok(mut b) = shared.auth_fail.lock() {
             if ok {
@@ -1419,6 +1531,11 @@ async fn hy2_bidi(
                 // One permit per QUIC connection, held until this session
                 // task drops the Arc that owns it. Subsequent /auth retries
                 // on the same connection see the flag already set.
+                if !authed.load(Ordering::Acquire) {
+                    if let Some(m) = who.as_deref().and_then(|n| shared.stats.meter(n)) {
+                        *udp.user.lock().unwrap_or_else(|p| p.into_inner()) = Some(m);
+                    }
+                }
                 if !authed.swap(true, Ordering::AcqRel) {
                     *udp.permit.lock().await = Some(p);
                 }
@@ -1509,10 +1626,12 @@ async fn relay_quic(
     egress: tokio::sync::mpsc::Sender<Egress>,
     pool: Arc<Pool>,
     bw: Arc<Bandwidth>,
+    conn: &Conn,
 ) -> Result<()> {
     let (dr, mut dw) = dest.into_split();
     if first.len() > already {
         dw.write_all(&first[already..]).await?;
+        conn.add_up(first.len() - already);
     }
     let id = stream.id;
     // Same 300 s idle rule as the VLESS relay (Xray's connIdle).
@@ -1528,6 +1647,7 @@ async fn relay_quic(
                 // what slows the client down.
                 pace(&mut up_pacer, &bw, false, chunk.data.len()).await;
                 dw.write_all(&chunk.data).await?;
+                conn.add_up(chunk.data.len());
                 nup += chunk.data.len();
             }
             if chunk.fin {
@@ -1577,6 +1697,7 @@ async fn relay_quic(
                 })
                 .await
                 .map_err(|_| err!("egress"))?;
+            conn.add_down(n);
             drop(buf);
             ndown += n;
         }
@@ -1673,6 +1794,7 @@ mod tests {
             etx,
             pool,
             Bandwidth::new(1 << 30, 1 << 30),
+            &UserMeter::new("t").open(Proto::Hy2, "127.0.0.1:1".parse().unwrap(), "origin:80"),
         )
         .await
         .unwrap();

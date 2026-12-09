@@ -23,6 +23,7 @@ nexus config del limit rtt
 nexus config check
 nexus config show                 # hides the Reality public key, short id, user UUIDs and passwords; no links
 nexus config show --reveal        # shows those (never the Reality private key, never client links)
+nexus stats                       # who is online, connections per protocol, 24 h / 30 d traffic per user
 nexus                             # prints this help, exit 0
 nexus run                         # runs the server in the foreground (OpenRC uses this)
 nexus -h
@@ -70,6 +71,10 @@ Any of these knobs can be overridden with `nexus config set limit KEY VALUE`:
 QUIC `max_idle_timeout` is 30 seconds, the same default Hysteria uses; clients keepalive. A proxied TCP or UDP tunnel still closes after 300 seconds with no payload in either direction.
 
 Client-initiated QUIC unidirectional streams are limited to three: the HTTP/3 control stream and the two QPACK streams. Any other unidirectional stream type is ignored.
+
+Access log and per-user accounting. Every proxied connection writes two INFO lines to the log: `conn open proto=vless|hy2|hy2-udp user=NAME src=IP:PORT dst=HOST:PORT` when the outbound connection is up (the target is the domain the client sent, or the IP), and `conn close ... dur=SECONDS up=BYTES down=BYTES` when it ends. A Hysteria2 UDP tunnel logs once per session, not per datagram. A target that could not be reached logs `conn fail ... err=...`. The log therefore records which sites each user visits; it is rotated like before (32 MiB, one old generation).
+
+Payload bytes (up = client to server, down = server to client) are counted per user in atomic counters, rolled into hourly buckets once a minute, and written to `<db>.traffic` (same style as the database: magic, checksum, atomic rename) only when something changed, and again on SIGTERM/SIGINT. Buckets older than 30 days are dropped. A crash loses at most the last minute. The same process answers `nexus stats` on a mode-0600 unix socket `<db>.sock` in the data directory, so the CLI has to run as root (or the daemon's user). `nexus stats` shows, per user: online yes/no (at least one active proxied connection), VLESS connection count, Hysteria2 connection count (TCP streams plus UDP sessions), source IPs, and up/down/total for the last 24 hours and 30 days, from hourly buckets (24 h is the last 24 hour-buckets, the current one included). Without the daemon it prints the saved history and says the daemon is not running. It never prints passwords, UUIDs or links.
 
 Outbound connections are refused when the address is local, special-purpose, or one of the addresses the configured domain currently resolves to. That set is refreshed every 10 seconds, the same cap as the DNS cache. A NAT guest cannot see its public ingress address, so the domain's answers are what get blocked.
 

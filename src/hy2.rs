@@ -29,13 +29,24 @@ pub fn auth_ok<'a>(
     req: &AuthRequest<'_>,
     users: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> bool {
-    let mut hit = false;
-    for (name, pass) in users {
+    auth_index(req, users).is_some()
+}
+
+/// Like [`auth_ok`], but returns the position of the matching user. All
+/// users are still compared, so timing does not depend on which one matched.
+pub fn auth_index<'a>(
+    req: &AuthRequest<'_>,
+    users: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<usize> {
+    let mut found = None;
+    for (i, (name, pass)) in users.into_iter().enumerate() {
         let m = crate::util::ct_eq(name.as_bytes(), req.name)
             & crate::util::ct_eq(pass.as_bytes(), req.pass);
-        hit |= m;
+        if m && found.is_none() {
+            found = Some(i);
+        }
     }
-    hit
+    found
 }
 
 /// Fields of a Hysteria 2 auth request (an HTTP/3 POST /auth).
@@ -356,6 +367,17 @@ mod tests {
             let h = auth_headers(auth);
             assert_eq!(auth_ok(&auth_request(&h), users), ok, "{auth:?}");
         }
+    }
+
+    #[test]
+    fn auth_index_names_the_matching_user() {
+        let users = [("alice", "pw-alice"), ("bob", "pw-bob")];
+        let h = auth_headers("bob:pw-bob");
+        assert_eq!(auth_index(&auth_request(&h), users), Some(1));
+        let h = auth_headers("alice:pw-alice");
+        assert_eq!(auth_index(&auth_request(&h), users), Some(0));
+        let h = auth_headers("bob:pw-alice");
+        assert_eq!(auth_index(&auth_request(&h), users), None);
     }
     use super::*;
 
