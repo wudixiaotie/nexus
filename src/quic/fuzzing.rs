@@ -13,7 +13,6 @@ use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-
 use tokio::sync::{mpsc, RwLock};
 
 use super::conn::{Conn, Hs};
@@ -68,7 +67,16 @@ pub fn packet(data: &[u8]) {
     let ikeys = initial_keys(dcid, true).expect("initial keys");
     let sealed = match ty {
         0 => protect_long(&ikeys, 0, dcid, &[1, 2, 3], &[], pn, pn_len, &payload),
-        1 => protect_long(&keys[1].clone().unwrap(), 2, dcid, &[1, 2, 3], &[], pn, pn_len, &payload),
+        1 => protect_long(
+            &keys[1].clone().unwrap(),
+            2,
+            dcid,
+            &[1, 2, 3],
+            &[],
+            pn,
+            pn_len,
+            &payload,
+        ),
         _ => protect_short(&app, dcid, pn, pn_len, &payload, sel & 0x80 != 0),
     }
     .expect("seal");
@@ -205,7 +213,7 @@ fn client_hello(params_tail: &[u8], with_isrc: bool) -> Vec<u8> {
 }
 
 async fn conn_session(mut data: &[u8]) -> bool {
-    let established = data.first().map_or(false, |b| b & 1 == 1);
+    let established = data.first().is_some_and(|b| b & 1 == 1);
     if !data.is_empty() {
         data = &data[1..];
     }
@@ -278,8 +286,17 @@ async fn conn_session(mut data: &[u8]) -> bool {
                 match c.spaces[1].keys.clone() {
                     Some(k) => {
                         cl.pn[1] += 1 + gap;
-                        protect_long(&k, 2, &SCID, &CLIENT_CID, &[], cl.pn[1], 4, &pad(payload, 4))
-                            .ok()
+                        protect_long(
+                            &k,
+                            2,
+                            &SCID,
+                            &CLIENT_CID,
+                            &[],
+                            cl.pn[1],
+                            4,
+                            &pad(payload, 4),
+                        )
+                        .ok()
                     }
                     None => None,
                 }
@@ -317,7 +334,9 @@ async fn conn_session(mut data: &[u8]) -> bool {
                     0 => c.enqueue_stream(id, body.clone(), false),
                     1 => c.enqueue_stream(id, body.clone(), true),
                     2 => c.abort_stream(id),
-                    3 => c.set_rate(u32::from_le_bytes(pad(body.clone(), 4)[..4].try_into().unwrap()) as u64),
+                    3 => c.set_rate(u32::from_le_bytes(
+                        pad(body.clone(), 4)[..4].try_into().unwrap(),
+                    ) as u64),
                     _ => c.sendq.push_back(Frame::Datagram(body.clone())),
                 }
                 None
@@ -367,7 +386,11 @@ fn check(c: &Conn, cl: &Client) {
     assert!(c.streams.len() <= 4096, "{} streams", c.streams.len());
     for s in &c.spaces {
         assert!(s.recvd.len() <= 1024, "{} ack ranges", s.recvd.len());
-        assert!(s.crypto_buf.len() <= 64 * 1024, "crypto buffer {}", s.crypto_buf.len());
+        assert!(
+            s.crypto_buf.len() <= 64 * 1024,
+            "crypto buffer {}",
+            s.crypto_buf.len()
+        );
     }
 }
 
@@ -376,29 +399,61 @@ fn check(c: &Conn, cl: &Client) {
 pub(crate) fn write_seeds(put: &dyn Fn(&str, &str, &[u8]), hello: &[u8]) {
     let frames = vec![
         Frame::Ping,
-        Frame::Ack { ranges: vec![(10, 12), (3, 5), (0, 1)], delay: 7 },
-        Frame::Crypto { offset: 5, data: b"crypto".to_vec() },
-        Frame::Stream { id: 4, offset: 1000, data: b"stream".to_vec(), fin: true },
+        Frame::Ack {
+            ranges: vec![(10, 12), (3, 5), (0, 1)],
+            delay: 7,
+        },
+        Frame::Crypto {
+            offset: 5,
+            data: b"crypto".to_vec(),
+        },
+        Frame::Stream {
+            id: 4,
+            offset: 1000,
+            data: b"stream".to_vec(),
+            fin: true,
+        },
         Frame::MaxData(1 << 20),
         Frame::MaxStreamData { id: 0, max: 4096 },
         Frame::Datagram(b"dgram".to_vec()),
-        Frame::ResetStream { id: 8, final_size: 3 },
+        Frame::ResetStream {
+            id: 8,
+            final_size: 3,
+        },
         Frame::StopSending { id: 0 },
         Frame::MaxStreamsBidi(100),
         Frame::PathChallenge([1; 8]),
-        Frame::Close { code: 0x0a, app: false },
+        Frame::Close {
+            code: 0x0a,
+            app: false,
+        },
     ];
     for (i, f) in frames.iter().enumerate() {
-        put("quic_frames", &format!("f{i}"), &encode_frames(std::slice::from_ref(f)));
+        put(
+            "quic_frames",
+            &format!("f{i}"),
+            &encode_frames(std::slice::from_ref(f)),
+        );
     }
     put("quic_frames", "all", &encode_frames(&frames));
     let k = initial_keys(&ODCID, true).unwrap();
     let mut init = crypto_frame(0, hello.to_vec());
     init.extend(encode_frames(&[Frame::Ping]));
-    let pkt = pad(protect_long(&k, 0, &ODCID, &CLIENT_CID, &[], 0, 4, &init).unwrap(), 1200);
+    let pkt = pad(
+        protect_long(&k, 0, &ODCID, &CLIENT_CID, &[], 0, 4, &init).unwrap(),
+        1200,
+    );
     put("quic_packet", "client_initial", &pkt);
-    put("quic_packet", "sealed_short", &[0x0b, 0, 0, 1, 0, 1, 0, 0, 0]);
-    put("quic_packet", "sealed_long", &[0x04, 0, 0, 0, 4, 6, 0, 1, 2]);
+    put(
+        "quic_packet",
+        "sealed_short",
+        &[0x0b, 0, 0, 1, 0, 1, 0, 0, 0],
+    );
+    put(
+        "quic_packet",
+        "sealed_long",
+        &[0x04, 0, 0, 0, 4, 6, 0, 1, 2],
+    );
     // Conn: handshake, Finished, then streams, acks, timers, app writes.
     let op = |v: &mut Vec<u8>, op: u8, body: &[u8]| {
         v.push(op);
@@ -410,20 +465,56 @@ pub(crate) fn write_seeds(put: &dyn Fn(&str, &str, &[u8]), hello: &[u8]) {
     op(&mut hs, 2, &[254]);
     op(&mut hs, 4, &[]);
     let mut app = hs.clone();
-    op(&mut app, 5, &encode_frames(&[Frame::Stream { id: 0, offset: 0, data: vec![0x44, 0x01, 0x0b], fin: false }]));
+    op(
+        &mut app,
+        5,
+        &encode_frames(&[Frame::Stream {
+            id: 0,
+            offset: 0,
+            data: vec![0x44, 0x01, 0x0b],
+            fin: false,
+        }]),
+    );
     op(&mut app, 9, &[]);
     op(&mut app, 8, &[0, 0, b'x']);
-    op(&mut app, 5, &encode_frames(&[Frame::Ack { ranges: vec![(0, 3)], delay: 1 }]));
+    op(
+        &mut app,
+        5,
+        &encode_frames(&[Frame::Ack {
+            ranges: vec![(0, 3)],
+            delay: 1,
+        }]),
+    );
     op(&mut app, 7, &[1, 0]);
     op(&mut app, 6, &encode_frames(&[Frame::Ping]));
-    op(&mut app, 0x85, &encode_frames(&[Frame::PathChallenge([2; 8])]));
+    op(
+        &mut app,
+        0x85,
+        &encode_frames(&[Frame::PathChallenge([2; 8])]),
+    );
     put("quic_conn", "handshake", &hs);
     put("quic_conn", "app", &app);
     let mut est = vec![1u8];
-    op(&mut est, 5, &encode_frames(&[Frame::Stream { id: 0, offset: 0, data: b"hi".to_vec(), fin: true }]));
+    op(
+        &mut est,
+        5,
+        &encode_frames(&[Frame::Stream {
+            id: 0,
+            offset: 0,
+            data: b"hi".to_vec(),
+            fin: true,
+        }]),
+    );
     op(&mut est, 8, &[0, 1, b'y']);
     op(&mut est, 7, &[0, 200]);
-    op(&mut est, 5, &encode_frames(&[Frame::Ack { ranges: vec![(5, 9), (0, 2)], delay: 3 }]));
+    op(
+        &mut est,
+        5,
+        &encode_frames(&[Frame::Ack {
+            ranges: vec![(5, 9), (0, 2)],
+            delay: 3,
+        }]),
+    );
     put("quic_conn", "established", &est);
 }
 

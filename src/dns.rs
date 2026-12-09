@@ -404,7 +404,9 @@ mod tests {
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             loop {
-                let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    return;
+                };
                 c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let q = buf[..n].to_vec();
                 tokio::time::sleep(delay).await;

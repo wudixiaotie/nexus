@@ -68,7 +68,11 @@ impl TokenBucket {
     /// of the queue sleeps for exactly its deficit instead of polling.
     pub async fn take_fifo(&self, n: usize) {
         let n = n.min(self.burst as usize).max(1);
-        let empty = self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let empty = self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
         if empty && self.try_take(n) {
             return;
         }
@@ -489,7 +493,10 @@ mod tests {
         let t0 = Instant::now();
         while b.try_take_at(100, t0) {}
         let w = b.time_until(1_000, t0);
-        assert!(w >= Duration::from_millis(90) && w <= Duration::from_millis(101), "{w:?}");
+        assert!(
+            w >= Duration::from_millis(90) && w <= Duration::from_millis(101),
+            "{w:?}"
+        );
     }
 
     #[test]

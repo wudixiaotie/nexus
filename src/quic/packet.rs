@@ -492,5 +492,4 @@ baf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b000302030400\
         // A length past the datagram end is not a packet.
         assert_eq!(super::long_len(&[0xe0, 0, 0, 0, 1, 0, 0, 9, 1]), None);
     }
-
 }
