@@ -333,8 +333,11 @@ pub async fn take_hello(
     })
 }
 
-async fn read_records(
-    sock: &mut TcpStream,
+/// Read the ClientHello records (possibly split across several records and
+/// reads). Returns the hello and any bytes that followed it. Generic over
+/// the reader so the fuzzer can drive it with chunked byte slices.
+pub async fn read_records<R: AsyncRead + Unpin>(
+    sock: &mut R,
     pool: &std::sync::Arc<Pool>,
 ) -> Result<(ClientHello, Vec<u8>)> {
     let mut block = pool

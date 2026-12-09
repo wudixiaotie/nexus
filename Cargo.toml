@@ -39,6 +39,10 @@ udpbuf = { path = "udpbuf" }
 # Non-pooled allocations (connection objects, header maps). See README.
 mimalloc = { version = "0.1", default-features = false }
 
+[lints.rust]
+# cargo fuzz builds with --cfg fuzzing (src/quic/fuzzing.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
 [profile.release]
 opt-level = 3
 lto = true
