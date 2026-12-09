@@ -222,9 +222,79 @@ fn mul_duration(d: Duration, num: u32, den: u32) -> Duration {
 }
 
 /// `kTimeThreshold * max(smoothed_rtt, latest_rtt)`, at least 1 ms.
-pub(crate) fn loss_delay(rtt: &RttEstimate) -> Duration {
+pub(crate) fn loss_delay(rtt: &RttEstimate, eighths: u32) -> Duration {
     let base = rtt.smoothed.max(rtt.latest);
-    mul_duration(base, 9, 8).max(Duration::from_millis(1))
+    mul_duration(base, eighths, 8).max(Duration::from_millis(1))
+}
+
+/// Most packets a reordered packet may trail before it is called lost.
+pub(crate) const MAX_REORDER_PACKETS: u64 = 2048;
+
+/// Loss thresholds. They start at RFC 9002's kPacketThreshold (3) and
+/// kTimeThreshold (9/8 RTT) and grow when the peer acknowledges a packet
+/// already declared lost, i.e. the path reorders (6.1.1 and 6.1.2 allow
+/// adaptive thresholds; this is what Linux RACK and Chromium's QUIC do).
+/// Without it, jitter or a reordering link makes the sender declare most
+/// of its window lost every round trip and send it again.
+pub(crate) struct Reordering {
+    pub(crate) packets: u64,
+    /// Time threshold in eighths of an RTT: 9, then 10, 12, 16.
+    pub(crate) time_eighths: u32,
+    adapted_at: Option<Instant>,
+    /// Longest send-to-ACK time of a packet that was declared lost but
+    /// arrived. On a path where some packets skip a queue, the RTT samples
+    /// (taken on the newest, i.e. fastest, packets) understate how long
+    /// the others take; the time threshold must cover those too.
+    pub(crate) slow_rtt: Duration,
+}
+
+/// Upper bound on `Reordering::slow_rtt`.
+const MAX_SLOW_RTT: Duration = Duration::from_secs(2);
+
+impl Reordering {
+    pub(crate) fn new() -> Self {
+        Reordering {
+            packets: 3,
+            time_eighths: 9,
+            adapted_at: None,
+            slow_rtt: Duration::ZERO,
+        }
+    }
+
+    /// Time after which an unacknowledged packet below the largest acked
+    /// is lost: the RFC 9002 time threshold, widened by what reordering
+    /// was seen to need.
+    pub(crate) fn loss_delay(&self, rtt: &RttEstimate) -> Duration {
+        loss_delay(rtt, self.time_eighths).max(mul_duration(self.slow_rtt, 9, 8))
+    }
+
+    /// A packet declared lost `distance` packets below the largest acked
+    /// arrived after all. The packet threshold moves past that distance
+    /// at once; the time threshold steps up at most once per RTT.
+    pub(crate) fn on_spurious(
+        &mut self,
+        distance: u64,
+        took: Duration,
+        now: Instant,
+        srtt: Duration,
+    ) {
+        self.slow_rtt = self.slow_rtt.max(took).min(MAX_SLOW_RTT);
+        self.packets = self
+            .packets
+            .max(distance.saturating_add(1))
+            .min(MAX_REORDER_PACKETS);
+        if self
+            .adapted_at
+            .map_or(true, |t| now.saturating_duration_since(t) >= srtt)
+        {
+            self.time_eighths = match self.time_eighths {
+                9 => 10,
+                10 => 12,
+                _ => 16,
+            };
+            self.adapted_at = Some(now);
+        }
+    }
 }
 
 /// Longest PTO after backoff (quic-go maxPTODuration).
@@ -241,15 +311,16 @@ pub(crate) fn pto_duration(rtt: &RttEstimate, pto_count: u32, max_ack_delay: Dur
     base.saturating_mul(1u32 << shift).min(MAX_PTO)
 }
 
-/// `kPacketThreshold` is 3. A packet below the largest acked is lost when
-/// three later packets were acked past it, or when `delay` has elapsed since
-/// it was sent. Returns the lost packets and, for those not yet lost, the
+/// A packet below the largest acked is lost when `threshold` later packets
+/// (3 unless the path was seen to reorder) were acked past it, or when
+/// `delay` has elapsed since it was sent. Returns the lost packets and, for those not yet lost, the
 /// earliest time one will be (RFC 9002 6.1.2 loss timer).
 pub(crate) fn detect_lost(
     sent: &mut VecDeque<Sent>,
     largest_acked: u64,
     now: Instant,
     delay: Duration,
+    threshold: u64,
 ) -> (Vec<Sent>, Option<Instant>) {
     let mut lost = Vec::new();
     let mut loss_time: Option<Instant> = None;
@@ -257,7 +328,7 @@ pub(crate) fn detect_lost(
         if s.pn >= largest_acked {
             return true;
         }
-        let by_packet = largest_acked >= s.pn.saturating_add(3);
+        let by_packet = largest_acked >= s.pn.saturating_add(threshold);
         let by_time = now.saturating_duration_since(s.at) >= delay;
         if by_packet || by_time {
             lost.push(s.clone());
@@ -289,7 +360,7 @@ mod tests {
     fn packet_threshold_declares_three_in_a_row_lost() {
         let t = Instant::now();
         let mut q = VecDeque::from([sent(0, t), sent(1, t), sent(2, t), sent(3, t)]);
-        let (lost, timer) = detect_lost(&mut q, 3, t, Duration::from_secs(10));
+        let (lost, timer) = detect_lost(&mut q, 3, t, Duration::from_secs(10), 3);
         let pns: Vec<_> = lost.iter().map(|s| s.pn).collect();
         assert_eq!(pns, vec![0]);
         assert!(q.iter().all(|s| s.pn != 0));
@@ -306,9 +377,38 @@ mod tests {
             2,
             t + Duration::from_millis(40),
             Duration::from_millis(20),
+            3,
         );
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[0].pn, 1);
+    }
+
+    #[test]
+    fn reordering_raises_the_thresholds() {
+        let t = Instant::now();
+        let mut r = Reordering::new();
+        let srtt = Duration::from_millis(100);
+        r.on_spurious(40, Duration::from_millis(250), t, srtt);
+        assert_eq!(r.slow_rtt, Duration::from_millis(250));
+        assert_eq!(r.packets, 41);
+        assert_eq!(r.time_eighths, 10);
+        // Same RTT: the packet threshold follows, the time threshold waits.
+        r.on_spurious(60, Duration::ZERO, t + Duration::from_millis(10), srtt);
+        assert_eq!((r.packets, r.time_eighths), (61, 10));
+        r.on_spurious(5, Duration::ZERO, t + Duration::from_millis(200), srtt);
+        assert_eq!((r.packets, r.time_eighths), (61, 12));
+        r.on_spurious(10_000, Duration::from_secs(9), t + Duration::from_millis(400), srtt);
+        r.on_spurious(1, Duration::ZERO, t + Duration::from_millis(600), srtt);
+        assert_eq!(r.slow_rtt, MAX_SLOW_RTT);
+        // Small RTT samples no longer shrink the time threshold below it.
+        let mut rtt = RttEstimate::new();
+        rtt.update(Duration::from_millis(2), Duration::ZERO, None);
+        assert!(r.loss_delay(&rtt) >= MAX_SLOW_RTT);
+        assert_eq!((r.packets, r.time_eighths), (MAX_REORDER_PACKETS, 16));
+        // A packet 40 below the largest is not lost by count any more.
+        let mut q = VecDeque::from([sent(0, t), sent(41, t)]);
+        let (lost, _) = detect_lost(&mut q, 41, t, Duration::from_secs(1), r.packets);
+        assert!(lost.is_empty());
     }
 
     #[test]

@@ -262,6 +262,11 @@ pub(crate) fn skip_varints(buf: &[u8], n: usize) -> Result<usize> {
 }
 
 pub(crate) fn parse_ack(buf: &[u8]) -> Result<(Frame, usize)> {
+    // Callers pass the frame starting at its type byte; an empty slice is
+    // an error, not an index panic (found by the quic_frames fuzzer).
+    if buf.is_empty() {
+        return Err(err!("ack short"));
+    }
     let mut i = 1;
     let (largest, n) = varint_parse(&buf[i..])?;
     i += n;

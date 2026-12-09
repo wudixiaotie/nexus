@@ -409,6 +409,12 @@ pub(crate) struct Bbr {
     min_rtt: Option<Duration>,
     min_rtt_at: Instant,
     stats_min_rtt: Option<Duration>,
+    /// Lower bound on the min RTT used for the window (not part of the
+    /// hysteria port): on a path that lets some packets skip the queue the
+    /// measured minimum is near zero, which would pin the window at four
+    /// packets while most packets take the long way. Zero unless the
+    /// connection has seen reordering (see `Reordering::slow_rtt`).
+    rtt_floor: Duration,
     cwnd: u64,
     initial_cwnd: u64,
     max_cwnd: u64,
@@ -446,6 +452,7 @@ impl Bbr {
             min_rtt: None,
             min_rtt_at: now,
             stats_min_rtt: None,
+            rtt_floor: Duration::ZERO,
             cwnd: INITIAL_CWND_PACKETS as u64 * mds,
             initial_cwnd: INITIAL_CWND_PACKETS as u64 * mds,
             max_cwnd: MAX_CWND_PACKETS as u64 * mds,
@@ -508,6 +515,11 @@ impl Bbr {
         self.min_rtt
             .or(self.stats_min_rtt)
             .unwrap_or(Duration::from_millis(100))
+            .max(self.rtt_floor)
+    }
+
+    pub(crate) fn set_rtt_floor(&mut self, floor: Duration) {
+        self.rtt_floor = floor;
     }
 
     fn target_cwnd(&self, gain: f64) -> u64 {

@@ -23,8 +23,8 @@ use super::frame::{encode_frames, parse_frames, Frame};
 use super::packet::{
     open_datagram, peek_dcid, protect_long, protect_short, short_key_phase, Cid, Level, Opened,
 };
-use super::recovery::{
-    detect_lost, loss_delay, pto_duration, RttEstimate, Sent, Space, MAX_ACK_DELAY,
+use super::recovery::{Reordering, 
+    detect_lost, pto_duration, RttEstimate, Sent, Space, MAX_ACK_DELAY,
 };
 use super::{Backlog, BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_UNI_CLIENT};
 
@@ -102,6 +102,10 @@ fn trim_recv(st: &StreamState, offset: u64, data: Vec<u8>) -> (u64, Vec<u8>) {
     }
     (st.recv_off, data[skip..].to_vec())
 }
+
+/// How many declared-lost packet numbers are remembered to detect
+/// spurious losses.
+const RECENT_LOST: usize = 4096;
 
 pub struct Conn {
     pub(crate) peer: SocketAddr,
@@ -193,6 +197,14 @@ pub struct Conn {
     pub(crate) cwnd_cap: Option<usize>,
     /// min(ours, the client's max_idle_timeout).
     pub(crate) idle_timeout: Duration,
+    /// 1-RTT packets declared lost, and how many of those the peer later
+    /// acknowledged (spurious: reordering, not loss).
+    pub(crate) lost_pkts: u64,
+    pub(crate) spurious_pkts: u64,
+    /// Recently declared-lost 1-RTT packets (pn, largest acked then), to
+    /// spot spurious losses.
+    recent_lost: VecDeque<(u64, u64, Instant)>,
+    pub(crate) reordering: Reordering,
 }
 
 /// Bytes of application payload a packet holds for retransmission.
@@ -303,6 +315,10 @@ impl Conn {
             tx_credit: pool.reservation(),
             cwnd_cap: None,
             idle_timeout: crate::timer::QUIC_IDLE,
+            lost_pkts: 0,
+            spurious_pkts: 0,
+            recent_lost: VecDeque::new(),
+            reordering: Reordering::new(),
         }
     }
 
@@ -425,7 +441,10 @@ impl Conn {
                 // Cap in-flight so a high declared rate cannot dump a megabyte
                 // into a socket buffer before the first ACK. A zero RTT does
                 // not shrink this below 64 packets.
-                let cap = super::cc::brutal_window(b.rate, self.rtt.smoothed, self.rtt.has_sample);
+                // On a reordering path the smoothed RTT follows the fast
+                // packets; size the window for the slow ones as well.
+                let rtt = self.rtt.smoothed.max(self.reordering.slow_rtt);
+                let cap = super::cc::brutal_window(b.rate, rtt, self.rtt.has_sample);
                 if self.in_flight.saturating_add(nbytes) > cap && !self.pto_probe {
                     return false;
                 }
@@ -1369,6 +1388,25 @@ impl Conn {
         }
         let mut asc: Vec<(u64, u64)> = ranges.to_vec();
         asc.sort_unstable_by_key(|r| r.0);
+        if level == Level::App && !self.recent_lost.is_empty() {
+            let mut distance = 0u64;
+            let mut took = Duration::ZERO;
+            let mut spurious = 0u64;
+            self.recent_lost.retain(|&(pn, at_largest, sent_at)| {
+                let acked = asc.iter().any(|&(lo, hi)| pn >= lo && pn <= hi);
+                if acked {
+                    spurious += 1;
+                    distance = distance.max(at_largest.saturating_sub(pn));
+                    took = took.max(now.saturating_duration_since(sent_at));
+                }
+                !acked
+            });
+            if spurious > 0 {
+                self.spurious_pkts += spurious;
+                self.reordering
+                    .on_spurious(distance, took, now, self.rtt.smoothed);
+            }
+        }
         let prior_in_flight = self.in_flight;
         let mut acked: Vec<(u64, u64)> = Vec::new();
         let mut released = 0usize;
@@ -1427,6 +1465,10 @@ impl Conn {
         let lost = self.declare_lost(level, now);
         if level == Level::App {
             let min_rtt = self.rtt.has_sample.then_some(self.rtt.min);
+            // Reordering seen: size the window for the slow packets (3/4 of
+            // the slowest late-acked one), not the ones that overtook.
+            self.cc
+                .set_rtt_floor(self.reordering.slow_rtt.mul_f64(0.75));
             self.cc
                 .on_congestion_event(prior_in_flight, now, &acked, &lost, min_rtt);
         }
@@ -1435,13 +1477,14 @@ impl Conn {
     /// Declare packets lost by the packet or time threshold and requeue
     /// their frames. Returns (pn, size) of lost ack-eliciting packets.
     fn declare_lost(&mut self, level: Level, now: Instant) -> Vec<(u64, u64)> {
-        let delay = loss_delay(&self.rtt);
+        let delay = self.reordering.loss_delay(&self.rtt);
+        let threshold = self.reordering.packets;
         let (lost, loss_time) = {
             let space = &mut self.spaces[level as usize];
             if !space.has_ack {
                 return Vec::new();
             }
-            detect_lost(&mut space.sent, space.largest_acked, now, delay)
+            detect_lost(&mut space.sent, space.largest_acked, now, delay, threshold)
         };
         self.spaces[level as usize].loss_time = loss_time;
         let mut out = Vec::new();
@@ -1449,6 +1492,14 @@ impl Conn {
             if pkt.eliciting {
                 self.in_flight = self.in_flight.saturating_sub(pkt.size);
                 out.push((pkt.pn, pkt.size as u64));
+                if level == Level::App {
+                    self.lost_pkts += 1;
+                    if self.recent_lost.len() >= RECENT_LOST {
+                        self.recent_lost.pop_front();
+                    }
+                    let largest = self.spaces[2].largest_acked;
+                    self.recent_lost.push_back((pkt.pn, largest, pkt.at));
+                }
             }
             self.tx_credit.release(held_bytes(&pkt.frames));
             self.requeue(level, pkt.frames);
@@ -1494,6 +1545,7 @@ impl Conn {
             let now = Instant::now();
             self.cc = Bbr::new(now);
             self.rtt = RttEstimate::new();
+            self.reordering = Reordering::new();
             self.egress_pacer = Pacer::new();
             self.pto_count = 0;
             // Probe the new path; its PATH_RESPONSE is not required, but it
@@ -1566,7 +1618,7 @@ impl Conn {
     /// A PTO sends one or two probes carrying the oldest unacknowledged data
     /// (quic-go QueueProbePacket); the packets stay counted as sent but not
     /// as lost, so the congestion controller does not react.
-    fn on_timers(&mut self, now: Instant) {
+    pub(crate) fn on_timers(&mut self, now: Instant) {
         for s in &mut self.spaces {
             s.ack_timer(now);
         }
@@ -1661,7 +1713,7 @@ impl Conn {
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
             ::log::info!(
-                "sendq {} in_flight {} cwnd {} peer_sent {} pto {} share {} brutal {} bbr_bw {:.0} tokens {:.0} wait_ms {}",
+                "sendq {} in_flight {} cwnd {} peer_sent {} pto {} share {} brutal {} bbr_bw {:.0} tokens {:.0} wait_ms {} lost {} spurious {} reorder_thr {}/{}e/{}ms srtt_ms {} min_ms {} latest_ms {}",
                 self.sendq.len(),
                 self.in_flight,
                 self.cwnd(),
@@ -1671,7 +1723,15 @@ impl Conn {
                 self.brutal.as_ref().map(|b| b.rate).unwrap_or(0.0),
                 self.cc.bandwidth() as f64,
                 self.egress_pacer.budget(rate, now),
-                wait
+                wait,
+                self.lost_pkts,
+                self.spurious_pkts,
+                self.reordering.packets,
+                self.reordering.time_eighths,
+                self.reordering.slow_rtt.as_millis(),
+                self.rtt.smoothed.as_millis(),
+                self.rtt.min.as_millis(),
+                self.rtt.latest.as_millis()
             );
         }
         self.pace_wait = None;
@@ -2600,6 +2660,32 @@ mod tests {
             b.extend(bad);
             assert!(conn.parse_peer_params(Some(&b)).is_err());
         }
+    }
+
+
+    #[test]
+    fn a_reordering_path_raises_the_loss_thresholds_instead_of_resending_everything() {
+        let mut conn = app_conn();
+        conn.enqueue_stream(0, vec![7u8; 40 * 1200], false);
+        let pkts = conn.drain_output();
+        let sent = conn.spaces[2].next_pn;
+        assert!(pkts.len() >= 8 && sent >= 8, "sent {sent}");
+        // The newest packet overtakes the rest: by RFC 9002's packet
+        // threshold the older ones are lost.
+        conn.on_ack(super::Level::App, &[(sent - 1, sent - 1)], 0);
+        let lost = conn.lost_pkts;
+        assert!(lost >= sent - 4, "lost {lost} of {sent}");
+        // Then they all arrive.
+        conn.on_ack(super::Level::App, &[(0, sent - 1)], 0);
+        assert_eq!(conn.spurious_pkts, lost);
+        assert!(conn.reordering.packets >= sent - 1);
+        assert!(conn.reordering.time_eighths > 9);
+        // The same pattern again costs nothing.
+        conn.enqueue_stream(0, vec![8u8; 20 * 1200], false);
+        let _ = conn.drain_output();
+        let top = conn.spaces[2].next_pn - 1;
+        conn.on_ack(super::Level::App, &[(top, top)], 0);
+        assert_eq!(conn.lost_pkts, lost, "no new losses within the learned reordering");
     }
 
 }
