@@ -1132,30 +1132,6 @@ pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
         }
     }
 
-    // Links, one per line.
-    if reveal && !cfg.domain.is_empty() {
-        if let Some(pk) = cfg.reality_public() {
-            let sid = cfg.short_id.map(|s| hex_encode(&s)).unwrap_or_default();
-            if !cfg.users.is_empty() {
-                out.push_str("\n链接（每行一条，可直接复制）\n");
-            }
-            for u in &cfg.users {
-                out.push_str(&format!(
-                    "  vless://{}@{}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=tcp#{}\n",
-                    uuid_format(&u.uuid),
-                    cfg.domain,
-                    cfg.domain,
-                    hex_encode(&pk),
-                    sid,
-                    u.name
-                ));
-                out.push_str(&format!(
-                    "  hy2://{}:{}@{}:443?sni={}&alpn=h3#{}\n",
-                    u.name, u.password, cfg.domain, cfg.domain, u.name
-                ));
-            }
-        }
-    }
     print!("{}", out.trim_end_matches('\n'));
     println!();
     Ok(())

@@ -295,7 +295,7 @@ set / add / del
 show
   打印域名、证书有效期、带宽与推导的内存方案、用户名。
   Reality 公钥、short_id、用户 UUID 与密码默认隐藏（显示“已隐藏（--reveal 显示）”或 ***），
-  也不打印链接。--reveal 才显示这些，并在最后逐行打印 vless:// 与 hy2:// 链接。
+  --reveal 才显示这些。客户端链接（vless://、hy2://）从不打印。
   Reality 私钥不显示。
 
 check

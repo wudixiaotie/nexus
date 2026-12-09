@@ -22,7 +22,7 @@ nexus config set limit rtt 250ms  # optional override; see below
 nexus config del limit rtt
 nexus config check
 nexus config show                 # hides the Reality public key, short id, user UUIDs and passwords; no links
-nexus config show --reveal        # shows those and the vless:// / hy2:// links (never the Reality private key)
+nexus config show --reveal        # shows those (never the Reality private key, never client links)
 nexus                             # prints this help, exit 0
 nexus run                         # runs the server in the foreground (OpenRC uses this)
 nexus -h
@@ -66,7 +66,7 @@ Any of these knobs can be overridden with `nexus config set limit KEY VALUE`:
 | `quic-window`, `stream-window` | Flow-control windows |
 | `per-conn` | Bytes one relay reads at a time |
 
-`nexus config show` prints the inputs and the derived values in sections (server and certificate, Reality, bandwidth and memory, users, client links), with aligned columns and a short Chinese note on the important rows. Without `--reveal` the Reality public key, short id, user UUIDs and passwords are hidden and the client links are left out. `--reveal` shows them and prints the `vless://` and `hy2://` links one per line. The Reality private key is never printed.
+`nexus config show` prints the inputs and the derived values in sections (server and certificate, Reality, bandwidth and memory, users), with aligned columns and a short Chinese note on the important rows. Without `--reveal` the Reality public key, short id, user UUIDs and passwords are hidden. `--reveal` shows them. The Reality private key and the `vless://` / `hy2://` client links are never printed.
 QUIC `max_idle_timeout` is 30 seconds, the same default Hysteria uses; clients keepalive. A proxied TCP or UDP tunnel still closes after 300 seconds with no payload in either direction.
 
 Client-initiated QUIC unidirectional streams are limited to three: the HTTP/3 control stream and the two QPACK streams. Any other unidirectional stream type is ignored.
