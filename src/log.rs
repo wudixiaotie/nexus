@@ -176,4 +176,45 @@ mod tests {
         assert!(fresh.contains("rotated"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The service runs as `nexus`, which owns `/var/log/nexus` (0750) but
+    /// cannot write `/var/log`. Rotation must work in the owned directory
+    /// and fail when the directory is not writable.
+    #[test]
+    fn rotation_needs_a_writable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("nexus-logdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let owned = base.join("owned");
+        let locked = base.join("locked");
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::create_dir_all(&locked).unwrap();
+        for (dir, expect_rotated) in [(&owned, true), (&locked, false)] {
+            let path = dir.join("nexus.log");
+            let log = RotatingLog::open(&path).unwrap();
+            if !expect_rotated {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            }
+            {
+                let mut inner = log.inner.lock().unwrap();
+                inner.written = MAX_BYTES;
+            }
+            log.log(
+                &log::Record::builder()
+                    .args(format_args!("after"))
+                    .level(log::Level::Info)
+                    .target("test")
+                    .build(),
+            );
+            log.flush();
+            assert_eq!(
+                rotated_path(&path).exists(),
+                expect_rotated,
+                "{}",
+                dir.display()
+            );
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use crate::{Error, Result};
 
 pub const DEFAULT_DB: &str = "/var/lib/nexus/nexus.db";
-pub const DEFAULT_LOG: &str = "/var/log/nexus.log";
+pub const DEFAULT_LOG: &str = "/var/log/nexus/nexus.log";
 pub const DEFAULT_ACME: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
 #[derive(Clone, Debug)]
@@ -212,7 +212,7 @@ nexus — VLESS Reality 与 Hysteria2 服务器
 
 全局选项
   --db PATH              数据库，默认 /var/lib/nexus/nexus.db
-  --log PATH             日志，默认 /var/log/nexus.log（32 MiB 后轮转为 nexus.log.1）
+  --log PATH             日志，默认 /var/log/nexus/nexus.log（32 MiB 后轮转为 nexus.log.1）
   --listen ADDR          监听地址，默认 0.0.0.0:443（TCP 立即绑定，UDP 在证书就绪后绑定）
   --acme-directory URL   未写入数据库时使用的 ACME 目录，默认
                          https://acme-v02.api.letsencrypt.org/directory

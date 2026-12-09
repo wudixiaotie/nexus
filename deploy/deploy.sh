@@ -321,9 +321,10 @@ addgroup -S nexus
 adduser -S -D -H -s /sbin/nologin -h /var/lib/nexus -G nexus nexus
 chmod 700 /var/lib/nexus
 chown nexus:nexus /var/lib/nexus
-touch /var/log/nexus.log
-chown nexus:nexus /var/log/nexus.log
-chmod 640 /var/log/nexus.log
+# 日志放在自己的目录里，目录归 nexus，轮转时的 rename/新建才有权限。
+mkdir -p /var/log/nexus
+chown nexus:nexus /var/log/nexus
+chmod 750 /var/log/nexus
 
 SCRIPT_DIR=$(cd -- "$(dirname "$0")" && pwd)
 if [ -f "${SCRIPT_DIR}/nexus.openrc" ]; then
@@ -397,7 +398,7 @@ while [ "$i" -lt 60 ]; do
     sleep 5
 done
 if [ "$CERT_OK" -ne 1 ]; then
-    echo "错误: 证书申请超时。请看 /var/log/nexus.log，确认 ${DOMAIN} 已解析到本机并且 443 从公网可达。"
+    echo "错误: 证书申请超时。请看 /var/log/nexus/nexus.log，确认 ${DOMAIN} 已解析到本机并且 443 从公网可达。"
     exit 1
 fi
 echo "   [通过] 证书已写入（TLS-ALPN-01）"

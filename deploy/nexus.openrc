@@ -1,12 +1,12 @@
 #!/sbin/openrc-run
 # Example OpenRC service. Install the static binary at /usr/local/bin/nexus
 # and the database at /var/lib/nexus/nexus.db (mode 0600). The daemon is the
-# only process. It logs to /var/log/nexus.log and rotates that file itself.
+# only process. It logs to /var/log/nexus/nexus.log and rotates that file itself.
 
 name="nexus"
 description="VLESS Reality and Hysteria2"
 command="/usr/local/bin/nexus"
-command_args="--db /var/lib/nexus/nexus.db --log /var/log/nexus.log"
+command_args="--db /var/lib/nexus/nexus.db --log /var/log/nexus/nexus.log"
 command_background=true
 pidfile="/run/${RC_SVCNAME}.pid"
 command_user="nexus:nexus"

@@ -29,7 +29,7 @@ nexus config -h
 
 `UP` is the cap on bytes from clients into nexus. `DOWN` is the cap on bytes from nexus out to clients. A bare integer is bytes per second. `kbit`, `mbit`, and `gbit` (and the `kbps` / `mbps` / `gbps` spellings) are decimal bits per second. A token bucket enforces that total. The even split is only among flows that are trying to send right then: an idle session, one blocked on the buffer pool, or one whose transfer already finished does not keep a share. A pacing wait is recomputed within 5 ms, so the last flow picks up bandwidth the others stopped using. Brutal uses `min(that live share, the client's Hysteria-CC-RX)`. With no declared rate the sender is BBR, still bounded by the share. The Hysteria auth response reports the server's ingress share as `Hysteria-CC-RX`.
 
-Global flags: `--db`, `--log` (default `/var/log/nexus.log`), `--listen` (default `0.0.0.0:443`), `--acme-directory`, and the test-only `--allow-loopback`. `--allow-loopback` is not stored in the database.
+Global flags: `--db`, `--log` (default `/var/log/nexus/nexus.log`), `--listen` (default `0.0.0.0:443`), `--acme-directory`, and the test-only `--allow-loopback`. `--allow-loopback` is not stored in the database.
 
 The log implements `log::Log`. It buffers writes and, at 32 MiB, renames `nexus.log` to `nexus.log.1` and starts again.
 
