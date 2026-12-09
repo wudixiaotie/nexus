@@ -796,136 +796,367 @@ pub fn cmd_del_limit(path: &Path, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Display width of a string: CJK characters take two terminal columns.
+fn width(s: &str) -> usize {
+    s.chars()
+        .map(|c| {
+            let c = c as u32;
+            if (0x1100..=0x115f).contains(&c)
+                || (0x2e80..=0xa4cf).contains(&c)
+                || (0xac00..=0xd7a3).contains(&c)
+                || (0xf900..=0xfaff).contains(&c)
+                || (0xfe30..=0xfe4f).contains(&c)
+                || (0xff00..=0xff60).contains(&c)
+                || (0xffe0..=0xffe6).contains(&c)
+            {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+fn pad(s: &str, w: usize) -> String {
+    let mut out = s.to_string();
+    out.push_str(&" ".repeat(w.saturating_sub(width(s))));
+    out
+}
+
+/// One `  key   value   note` line. The note column starts after the widest
+/// value of the section so notes line up.
+fn row(key: &str, value: &str, note: &str, vw: usize) -> String {
+    let mut line = format!("  {}  {}", pad(key, 18), pad(value, vw));
+    if !note.is_empty() {
+        line.push_str("  ");
+        line.push_str(note);
+    }
+    line.trim_end().to_string()
+}
+
+fn section(title: &str, rows: &[(String, String, String)]) -> String {
+    let vw = rows.iter().map(|r| width(&r.1)).max().unwrap_or(0);
+    let mut out = format!("{title}\n");
+    for (k, v, n) in rows {
+        out.push_str(&row(k, v, n, vw));
+        out.push('\n');
+    }
+    out
+}
+
+fn mib(bytes: u64) -> String {
+    let m = bytes as f64 / (1024.0 * 1024.0);
+    if m >= 100.0 {
+        format!("{m:.0} MiB")
+    } else if m >= 1.0 {
+        format!("{m:.1} MiB")
+    } else {
+        format!("{:.0} KiB", bytes as f64 / 1024.0)
+    }
+}
+
+/// Decimal megabits per second, the unit of `mbit` on the command line.
+fn mbit(bytes_per_sec: u64) -> String {
+    let m = bytes_per_sec as f64 * 8.0 / 1_000_000.0;
+    if (m - m.round()).abs() < 0.05 {
+        format!("{m:.0} Mbit/s")
+    } else {
+        format!("{m:.1} Mbit/s")
+    }
+}
+
+/// `YYYY-MM-DD HH:MM UTC` from unix seconds (Howard Hinnant civil date).
+fn utc_minute(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let tod = secs % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        tod / 3600,
+        (tod % 3600) / 60
+    )
+}
+
+fn r3(k: &str, v: String, n: &str) -> (String, String, String) {
+    (k.to_string(), v, n.to_string())
+}
+
 pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
     let cfg = Config::load(path)?;
-    println!(
-        "domain {}",
+    let mut out = String::new();
+
+    // Server: domain and certificate.
+    let mut rows = vec![r3(
+        "域名 domain",
         if cfg.domain.is_empty() {
-            "-"
+            "未设置".into()
         } else {
-            &cfg.domain
-        }
-    );
-    match cfg.reality_public() {
-        Some(pk) => println!("reality_public {}", hex_encode(&pk)),
-        None => println!("reality_public -"),
-    }
-    match cfg.short_id {
-        Some(sid) => println!("short_id {}", hex_encode(&sid)),
-        None => println!("short_id -"),
-    }
-    println!(
-        "acme_account {}",
-        if cfg.acme_sk_pkcs8.is_some() {
-            "present"
-        } else {
-            "absent"
-        }
-    );
+            cfg.domain.clone()
+        },
+        "Reality SNI 与证书名",
+    )];
     match (cfg.cert_not_before, cfg.cert_not_after) {
-        (Some(b), Some(a)) => println!(
-            "cert not_before {b} not_after {a} chain {}",
-            cfg.certs.len()
-        ),
-        _ => println!("cert absent"),
-    }
-    if reveal {
-        match cfg.reality_sk {
-            Some(sk) => println!("reality_private {}", hex_encode(&sk)),
-            None => println!("reality_private -"),
+        (Some(b), Some(a)) => {
+            let now = crate::util::now_unix();
+            let left = if a > now {
+                format!("剩 {} 天", (a - now) / 86400)
+            } else {
+                "已过期".to_string()
+            };
+            rows.push(r3(
+                "证书 certificate",
+                format!("{} 至 {}", utc_minute(b), utc_minute(a)),
+                &format!(
+                    "{left}，到期前自动续期（TLS-ALPN-01），链 {} 张",
+                    cfg.certs.len()
+                ),
+            ));
         }
-    } else {
-        println!("reality_private redacted");
+        _ => rows.push(r3(
+            "证书 certificate",
+            "未申请".into(),
+            "启动后自动申请；此前 VLESS 仍可用，Hy2 等证书",
+        )),
     }
-    println!(
-        "cert_private {}",
+    rows.push(r3(
+        "证书私钥",
         if cfg.cert_key_pkcs8.is_some() {
-            "present"
+            "已保存"
         } else {
-            "absent"
+            "无"
         }
-    );
-    match &cfg.acme_email {
-        Some(e) => println!("acme_email {e}"),
-        None => println!("acme_email -"),
-    }
-    match &cfg.acme_directory {
-        Some(u) => println!("acme_directory {u}"),
-        None => println!("acme_directory default"),
-    }
+        .into(),
+        "",
+    ));
+    rows.push(r3(
+        "ACME 账户",
+        if cfg.acme_sk_pkcs8.is_some() {
+            "已注册"
+        } else {
+            "未注册"
+        }
+        .into(),
+        "",
+    ));
+    rows.push(r3(
+        "ACME 邮箱",
+        cfg.acme_email.clone().unwrap_or_else(|| "未设置".into()),
+        "",
+    ));
+    rows.push(r3(
+        "ACME 目录",
+        cfg.acme_directory
+            .clone()
+            .unwrap_or_else(|| "默认 Let's Encrypt".into()),
+        "",
+    ));
+    out.push_str(&section("服务器与证书", &rows));
+
+    // Reality.
+    let mut rows = vec![
+        r3(
+            "公钥 public key",
+            cfg.reality_public()
+                .map(|pk| hex_encode(&pk))
+                .unwrap_or_else(|| "未生成".into()),
+            "填到客户端 pbk",
+        ),
+        r3(
+            "short id",
+            cfg.short_id
+                .map(|s| hex_encode(&s))
+                .unwrap_or_else(|| "未生成".into()),
+            "填到客户端 sid",
+        ),
+    ];
+    rows.push(r3(
+        "私钥 private key",
+        match (reveal, cfg.reality_sk) {
+            (true, Some(sk)) => hex_encode(&sk),
+            (true, None) => "未生成".into(),
+            (false, _) => "已隐藏（--reveal 显示）".into(),
+        },
+        "只在服务器，勿外传",
+    ));
+    out.push('\n');
+    out.push_str(&section("Reality", &rows));
+
+    // Bandwidth and memory plan.
+    let mut rows = Vec::new();
     match (cfg.limits.bw_up, cfg.limits.bw_down) {
         (Some(up), Some(down)) => {
-            println!("bandwidth_up {up}");
-            println!("bandwidth_down {down}");
-            let plan = cfg.memory_plan();
-            println!("{}", plan.line());
+            rows.push(r3("上行 upload", mbit(up), "客户端 → 服务器，整机总量"));
+            rows.push(r3(
+                "下行 download",
+                mbit(down),
+                "服务器 → 客户端，整机总量；活跃连接平分",
+            ));
+            let p = cfg.memory_plan();
+            rows.push(r3(
+                "可用内存",
+                mib(p.available),
+                if p.cgroup { "cgroup 限制" } else { "" },
+            ));
+            rows.push(r3(
+                "内存预算 budget",
+                mib(p.budget),
+                &format!(
+                    "min(可用 × {}%, {}) − 基线 {}",
+                    p.fraction_ppm as f64 / 10_000.0,
+                    mib(p.ceiling),
+                    mib(p.baseline)
+                ),
+            ));
+            rows.push(r3(
+                "缓冲池 pool",
+                mib(p.pool),
+                &format!(
+                    "min(带宽 × {} ms × {:.1}, 预算)，两协议共用",
+                    p.rtt_ms,
+                    p.headroom_x100 as f64 / 100.0
+                ),
+            ));
+            rows.push(r3(
+                "  VLESS 上限/保底",
+                format!("{} / {}", mib(p.vless_cap), mib(p.vless_floor)),
+                "VLESS 一侧最多占用 / 至少保留",
+            ));
+            rows.push(r3(
+                "  QUIC 上限/保底",
+                format!("{} / {}", mib(p.quic_cap), mib(p.quic_floor)),
+                "Hy2 一侧最多占用 / 至少保留",
+            ));
+            rows.push(r3(
+                "  QUIC 连接窗口",
+                mib(p.quic_window),
+                "单连接接收窗口上限，随速率增长",
+            ));
+            rows.push(r3(
+                "  QUIC 流窗口",
+                mib(p.stream_window),
+                "单流接收窗口上限",
+            ));
+            rows.push(r3(
+                "  单连接读取",
+                mib(p.per_conn),
+                "VLESS 单连接一次读取的字节数",
+            ));
+            rows.push(r3(
+                "会话上限 sessions",
+                format!("VLESS {} / Hy2 {}", p.vless_sessions, p.hy2_sessions),
+                "由预算减去缓冲池的余量推导",
+            ));
         }
-        _ => println!("bandwidth unset"),
+        _ => rows.push(r3(
+            "带宽 bandwidth",
+            "未设置".into(),
+            "必填：nexus config set bandwidth <上行> <下行>",
+        )),
     }
-    if let Some(v) = cfg.limits.fraction_ppm {
-        println!("override fraction_ppm {v}");
+    let overrides = [
+        (
+            "fraction",
+            cfg.limits
+                .fraction_ppm
+                .map(|v| format!("{}%", v as f64 / 10_000.0)),
+        ),
+        ("ceiling", cfg.limits.ceiling.map(mib)),
+        ("rtt", cfg.limits.rtt_ms.map(|v| format!("{v} ms"))),
+        (
+            "headroom",
+            cfg.limits
+                .headroom_x100
+                .map(|v| format!("{:.1}", v as f64 / 100.0)),
+        ),
+        ("vless-pool", cfg.limits.vless_pool.map(mib)),
+        ("quic-pool", cfg.limits.quic_pool.map(mib)),
+        ("sessions", cfg.limits.sessions.map(|v| v.to_string())),
+        ("quic-window", cfg.limits.quic_window.map(mib)),
+        ("stream-window", cfg.limits.stream_window.map(mib)),
+        ("per-conn", cfg.limits.per_conn_cap.map(mib)),
+    ];
+    for (k, v) in overrides {
+        if let Some(v) = v {
+            rows.push(r3(&format!("覆盖 {k}"), v, "手动设置，替代推导值"));
+        }
     }
-    if let Some(v) = cfg.limits.ceiling {
-        println!("override ceiling {v}");
+    out.push('\n');
+    out.push_str(&section("带宽与内存", &rows));
+
+    // Users.
+    out.push('\n');
+    if cfg.users.is_empty() {
+        out.push_str("用户\n  无（nexus config add user <名字>）\n");
+    } else {
+        let names: Vec<String> = cfg.users.iter().map(|u| u.name.clone()).collect();
+        let nw = names.iter().map(|n| width(n)).max().unwrap_or(4).max(4);
+        let pw = if reveal {
+            cfg.users
+                .iter()
+                .map(|u| width(&u.password))
+                .max()
+                .unwrap_or(8)
+                .max(8)
+        } else {
+            8
+        };
+        out.push_str(&format!(
+            "用户（UUID 用于 VLESS，密码用于 Hysteria2）\n  {}  {}  {}\n",
+            pad("名字", nw),
+            pad("UUID", 36),
+            "密码"
+        ));
+        for u in &cfg.users {
+            let password = if reveal { u.password.as_str() } else { "***" };
+            out.push_str(
+                format!(
+                    "  {}  {}  {}\n",
+                    pad(&u.name, nw),
+                    uuid_format(&u.uuid),
+                    pad(password, pw)
+                )
+                .trim_end(),
+            );
+            out.push('\n');
+        }
     }
-    if let Some(v) = cfg.limits.rtt_ms {
-        println!("override rtt_ms {v}");
-    }
-    if let Some(v) = cfg.limits.headroom_x100 {
-        println!("override headroom_x100 {v}");
-    }
-    if let Some(v) = cfg.limits.vless_pool {
-        println!("override vless_pool {v}");
-    }
-    if let Some(v) = cfg.limits.quic_pool {
-        println!("override quic_pool {v}");
-    }
-    if let Some(v) = cfg.limits.sessions {
-        println!("override sessions {v}");
-    }
-    if let Some(v) = cfg.limits.quic_window {
-        println!("override quic_window {v}");
-    }
-    if let Some(v) = cfg.limits.stream_window {
-        println!("override stream_window {v}");
-    }
-    if let Some(v) = cfg.limits.per_conn_cap {
-        println!("override per_conn {v}");
-    }
-    for u in &cfg.users {
-        let password = if reveal { u.password.as_str() } else { "***" };
-        println!(
-            "user {} uuid {} password {}",
-            u.name,
-            uuid_format(&u.uuid),
-            password
-        );
-        if !cfg.domain.is_empty() {
-            if let Some(pk) = cfg.reality_public() {
-                let sid = cfg.short_id.map(|s| hex_encode(&s)).unwrap_or_default();
-                println!(
-                    "vless://{}@{}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=tcp#{}",
+
+    // Links, one per line.
+    if !cfg.domain.is_empty() {
+        if let Some(pk) = cfg.reality_public() {
+            let sid = cfg.short_id.map(|s| hex_encode(&s)).unwrap_or_default();
+            if !cfg.users.is_empty() {
+                out.push_str("\n链接（每行一条，可直接复制）\n");
+            }
+            for u in &cfg.users {
+                out.push_str(&format!(
+                    "  vless://{}@{}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=tcp#{}\n",
                     uuid_format(&u.uuid),
                     cfg.domain,
                     cfg.domain,
                     hex_encode(&pk),
                     sid,
                     u.name
-                );
-            }
-            if reveal {
-                println!(
-                    "hy2://{}:{}@{}:443?sni={}&alpn=h3#{}",
-                    u.name, u.password, cfg.domain, cfg.domain, u.name
-                );
-            } else {
-                println!(
-                    "hy2://{}:***@{}:443?sni={}&alpn=h3#{}",
-                    u.name, cfg.domain, cfg.domain, u.name
-                );
+                ));
+                let password = if reveal { u.password.as_str() } else { "***" };
+                out.push_str(&format!(
+                    "  hy2://{}:{}@{}:443?sni={}&alpn=h3#{}\n",
+                    u.name, password, cfg.domain, cfg.domain, u.name
+                ));
             }
         }
     }
+    print!("{}", out.trim_end_matches('\n'));
+    println!();
     Ok(())
 }
 

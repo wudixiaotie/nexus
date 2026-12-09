@@ -390,7 +390,7 @@ require_listen tcp 443
 i=0
 CERT_OK=0
 while [ "$i" -lt 60 ]; do
-    if cfg show | grep -q '^cert not_before '; then
+    if cfg show | grep -qE '^  证书 certificate +[0-9]{4}-'; then
         CERT_OK=1
         break
     fi

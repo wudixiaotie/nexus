@@ -23,6 +23,8 @@ nexus config del limit rtt
 nexus config check
 nexus config show                 # masks passwords and the Reality private key
 nexus config show --reveal        # prints passwords, hy2:// links, and the private key
+nexus                             # prints this help, exit 0
+nexus run                         # runs the server in the foreground (OpenRC uses this)
 nexus -h
 nexus config -h
 ```
@@ -64,7 +66,7 @@ Any of these knobs can be overridden with `nexus config set limit KEY VALUE`:
 | `quic-window`, `stream-window` | Flow-control windows |
 | `per-conn` | Bytes one relay reads at a time |
 
-`nexus config show` prints the inputs and the derived values.
+`nexus config show` prints the inputs and the derived values in sections (server and certificate, Reality, bandwidth and memory, users, client links), with aligned columns and a short Chinese note on the important rows. `--reveal` adds passwords, the Reality private key and the full `hy2://` links.
 QUIC `max_idle_timeout` is 30 seconds, the same default Hysteria uses; clients keepalive. A proxied TCP or UDP tunnel still closes after 300 seconds with no payload in either direction.
 
 Client-initiated QUIC unidirectional streams are limited to three: the HTTP/3 control stream and the two QPACK streams. Any other unidirectional stream type is ignored.

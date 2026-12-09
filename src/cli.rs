@@ -84,7 +84,9 @@ impl Opts {
                     acme_directory,
                     cmd: Command::Help(help()),
                 });
-            } else if a.starts_with('-') && rest.is_empty() {
+            } else if a.starts_with('-')
+                && (rest.is_empty() || (rest.len() == 1 && rest[0] == "run"))
+            {
                 return Err(err!("unknown flag {a}"));
             } else {
                 rest.push(a.clone());
@@ -115,7 +117,13 @@ fn parse_listen(s: &str) -> Result<SocketAddr> {
 
 fn parse_cmd(rest: &[String]) -> Result<Command> {
     if rest.is_empty() {
-        return Ok(Command::Run);
+        return Ok(Command::Help(help()));
+    }
+    if rest[0] == "run" {
+        if rest.len() == 1 {
+            return Ok(Command::Run);
+        }
+        return Err(err!("run takes no arguments: {}", rest[1..].join(" ")));
     }
     if rest[0] == "help" {
         return Ok(Command::Help(help()));
@@ -206,7 +214,8 @@ pub fn help() -> String {
 nexus — VLESS Reality 与 Hysteria2 服务器
 
 用法
-  nexus [全局选项]                 前台运行（OpenRC 使用这一条）
+  nexus                            显示本说明，退出码 0
+  nexus [全局选项] run             前台运行服务器（OpenRC 使用这一条）
   nexus [全局选项] config ...      读写二进制数据库
   nexus -h | --help | help         本说明，退出码 0
 
@@ -318,6 +327,8 @@ mod tests {
     #[test]
     fn parses_run_and_config() {
         let o = Opts::parse(&args("--db /tmp/n.db --log /tmp/n.log")).unwrap();
+        assert!(matches!(o.cmd, Command::Help(_)));
+        let o = Opts::parse(&args("run --db /tmp/n.db")).unwrap();
         assert!(matches!(o.cmd, Command::Run));
         assert_eq!(o.db, PathBuf::from("/tmp/n.db"));
         let o = Opts::parse(&args("config gen user ada")).unwrap();

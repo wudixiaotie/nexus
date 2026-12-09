@@ -6,7 +6,7 @@
 name="nexus"
 description="VLESS Reality and Hysteria2"
 command="/usr/local/bin/nexus"
-command_args="--db /var/lib/nexus/nexus.db --log /var/log/nexus/nexus.log"
+command_args="run --db /var/lib/nexus/nexus.db --log /var/log/nexus/nexus.log"
 command_background=true
 pidfile="/run/${RC_SVCNAME}.pid"
 command_user="nexus:nexus"
