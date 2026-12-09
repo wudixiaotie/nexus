@@ -356,12 +356,18 @@ mod tests {
             allow_loopback: true,
         };
         assert!(g.allowed("127.0.0.1".parse().unwrap()));
-        g.local.get_mut().unwrap().insert("127.0.0.1".parse().unwrap());
+        g.local
+            .get_mut()
+            .unwrap()
+            .insert("127.0.0.1".parse().unwrap());
         assert!(g.allowed("127.0.0.1".parse().unwrap()));
         assert!(!g.allowed("10.0.0.1".parse().unwrap()));
         g.allow_loopback = false;
         assert!(!g.allowed("127.0.0.1".parse().unwrap()));
-        g.local.get_mut().unwrap().insert("1.2.3.4".parse().unwrap());
+        g.local
+            .get_mut()
+            .unwrap()
+            .insert("1.2.3.4".parse().unwrap());
         assert!(!g.allowed("1.2.3.4".parse().unwrap()));
         g.set_domain_ips(["9.9.9.9".parse::<IpAddr>().unwrap()]);
         assert!(!g.allowed("9.9.9.9".parse().unwrap()));

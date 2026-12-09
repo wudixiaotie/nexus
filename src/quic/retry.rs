@@ -111,12 +111,23 @@ impl TokenKey {
 }
 
 /// Retry packet (RFC 9000 17.2.5) with its integrity tag (RFC 9001 5.8).
-pub(crate) fn build_retry(client_scid: &[u8], retry_scid: &[u8], odcid: &[u8], token: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn build_retry(
+    client_scid: &[u8],
+    retry_scid: &[u8],
+    odcid: &[u8],
+    token: &[u8],
+) -> Option<Vec<u8>> {
     let first = 0xf0 | (util::random::<1>()[0] & 0x0f);
     retry_with(first, client_scid, retry_scid, odcid, token)
 }
 
-fn retry_with(first: u8, client_scid: &[u8], retry_scid: &[u8], odcid: &[u8], token: &[u8]) -> Option<Vec<u8>> {
+fn retry_with(
+    first: u8,
+    client_scid: &[u8],
+    retry_scid: &[u8],
+    odcid: &[u8],
+    token: &[u8],
+) -> Option<Vec<u8>> {
     let mut pkt = Vec::with_capacity(64 + token.len());
     pkt.push(first);
     pkt.extend_from_slice(&[0, 0, 0, 1]);
@@ -152,7 +163,12 @@ impl HalfOpen {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).0
     }
 
-    pub(crate) fn take(self: &Arc<Self>, peer: SocketAddr, max_total: usize, max_ip: u32) -> Option<HalfOpenSlot> {
+    pub(crate) fn take(
+        self: &Arc<Self>,
+        peer: SocketAddr,
+        max_total: usize,
+        max_ip: u32,
+    ) -> Option<HalfOpenSlot> {
         let key = source_key(peer.ip());
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.0 >= max_total {
@@ -224,7 +240,9 @@ mod tests {
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
         let t = k.mint(ip, b"odcid123", b"retry-scid", 1000);
         assert_eq!(k.check(&t, ip, b"retry-scid", 1005).unwrap(), b"odcid123");
-        assert!(k.check(&t, "192.0.2.2".parse().unwrap(), b"retry-scid", 1005).is_none());
+        assert!(k
+            .check(&t, "192.0.2.2".parse().unwrap(), b"retry-scid", 1005)
+            .is_none());
         assert!(k.check(&t, ip, b"other-scid", 1005).is_none());
         assert!(k.check(&t, ip, b"retry-scid", 1011).is_none());
         let mut bad = t.clone();
@@ -249,7 +267,9 @@ mod tests {
 
     #[test]
     fn parses_initial_header_and_rejects_others() {
-        let mut p = vec![0xc3, 0, 0, 0, 1, 4, 1, 2, 3, 4, 2, 9, 9, 3, b'a', b'b', b'c'];
+        let mut p = vec![
+            0xc3, 0, 0, 0, 1, 4, 1, 2, 3, 4, 2, 9, 9, 3, b'a', b'b', b'c',
+        ];
         p.extend_from_slice(&[0; 20]);
         let h = parse_initial(&p).unwrap();
         assert_eq!(h.dcid, vec![1, 2, 3, 4]);

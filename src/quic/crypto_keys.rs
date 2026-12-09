@@ -64,7 +64,13 @@ mod tests {
 
     #[test]
     fn idle_timeout_is_thirty_seconds() {
-        let params = server_params(&[1, 2, 3, 4], None, &[5, 6, 7, 8], 1024 * 1024, super::super::MAX_STREAM_DATA);
+        let params = server_params(
+            &[1, 2, 3, 4],
+            None,
+            &[5, 6, 7, 8],
+            1024 * 1024,
+            super::super::MAX_STREAM_DATA,
+        );
         let mut i = 0;
         let mut found = false;
         while i < params.len() {

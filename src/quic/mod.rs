@@ -88,7 +88,8 @@ impl Backlog {
     }
 
     pub fn add(&self, n: usize) {
-        self.unsent.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+        self.unsent
+            .fetch_add(n, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub(crate) fn sent(&self, n: usize) {
@@ -106,7 +107,8 @@ impl Backlog {
     }
 
     pub(crate) fn stop(&self) {
-        self.stopped.store(true, std::sync::atomic::Ordering::Release);
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
         self.notify.notify_one();
     }
 
