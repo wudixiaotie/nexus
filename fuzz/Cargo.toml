@@ -53,5 +53,23 @@ path = "fuzz_targets/vision.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "quic_frames"
+path = "fuzz_targets/quic_frames.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "quic_conn"
+path = "fuzz_targets/quic_conn.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "tcp_hello"
+path = "fuzz_targets/tcp_hello.rs"
+test = false
+doc = false
+
 [profile.release]
 debug = 1
