@@ -962,31 +962,23 @@ pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
     out.push_str(&section("服务器与证书", &rows));
 
     // Reality.
-    let mut rows = vec![
+    let secret = |v: Option<String>| match v {
+        None => "未生成".to_string(),
+        Some(_) if !reveal => "已隐藏（--reveal 显示）".to_string(),
+        Some(v) => v,
+    };
+    let rows = vec![
         r3(
             "公钥 public key",
-            cfg.reality_public()
-                .map(|pk| hex_encode(&pk))
-                .unwrap_or_else(|| "未生成".into()),
+            secret(cfg.reality_public().map(|pk| hex_encode(&pk))),
             "填到客户端 pbk",
         ),
         r3(
             "short id",
-            cfg.short_id
-                .map(|s| hex_encode(&s))
-                .unwrap_or_else(|| "未生成".into()),
+            secret(cfg.short_id.map(|s| hex_encode(&s))),
             "填到客户端 sid",
         ),
     ];
-    rows.push(r3(
-        "私钥 private key",
-        match (reveal, cfg.reality_sk) {
-            (true, Some(sk)) => hex_encode(&sk),
-            (true, None) => "未生成".into(),
-            (false, _) => "已隐藏（--reveal 显示）".into(),
-        },
-        "只在服务器，勿外传",
-    ));
     out.push('\n');
     out.push_str(&section("Reality", &rows));
 
@@ -1099,6 +1091,11 @@ pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
     } else {
         let names: Vec<String> = cfg.users.iter().map(|u| u.name.clone()).collect();
         let nw = names.iter().map(|n| width(n)).max().unwrap_or(4).max(4);
+        let uw = if reveal {
+            36
+        } else {
+            width("已隐藏（--reveal 显示）")
+        };
         let pw = if reveal {
             cfg.users
                 .iter()
@@ -1112,16 +1109,21 @@ pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
         out.push_str(&format!(
             "用户（UUID 用于 VLESS，密码用于 Hysteria2）\n  {}  {}  {}\n",
             pad("名字", nw),
-            pad("UUID", 36),
+            pad("UUID", uw),
             "密码"
         ));
         for u in &cfg.users {
             let password = if reveal { u.password.as_str() } else { "***" };
+            let uuid = if reveal {
+                uuid_format(&u.uuid)
+            } else {
+                "已隐藏（--reveal 显示）".to_string()
+            };
             out.push_str(
                 format!(
                     "  {}  {}  {}\n",
                     pad(&u.name, nw),
-                    uuid_format(&u.uuid),
+                    pad(&uuid, uw),
                     pad(password, pw)
                 )
                 .trim_end(),
@@ -1131,7 +1133,7 @@ pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
     }
 
     // Links, one per line.
-    if !cfg.domain.is_empty() {
+    if reveal && !cfg.domain.is_empty() {
         if let Some(pk) = cfg.reality_public() {
             let sid = cfg.short_id.map(|s| hex_encode(&s)).unwrap_or_default();
             if !cfg.users.is_empty() {
@@ -1147,10 +1149,9 @@ pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
                     sid,
                     u.name
                 ));
-                let password = if reveal { u.password.as_str() } else { "***" };
                 out.push_str(&format!(
                     "  hy2://{}:{}@{}:443?sni={}&alpn=h3#{}\n",
-                    u.name, password, cfg.domain, cfg.domain, u.name
+                    u.name, u.password, cfg.domain, cfg.domain, u.name
                 ));
             }
         }

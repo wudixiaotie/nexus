@@ -293,9 +293,10 @@ set / add / del
                     清除对应字段
 
 show
-  打印域名、Reality 公钥、short_id、用户 UUID、带宽、推导结果、证书有效期。
-  密码与 Reality 私钥默认打码。--reveal 才打印密码、hy2:// 链接和私钥十六进制。
-  vless:// 链接不含密码，始终打印。
+  打印域名、证书有效期、带宽与推导的内存方案、用户名。
+  Reality 公钥、short_id、用户 UUID 与密码默认隐藏（显示“已隐藏（--reveal 显示）”或 ***），
+  也不打印链接。--reveal 才显示这些，并在最后逐行打印 vless:// 与 hy2:// 链接。
+  Reality 私钥不显示。
 
 check
   域名、Reality、至少一个用户、带宽都齐才打印 ok。
