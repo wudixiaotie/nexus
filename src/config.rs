@@ -1115,7 +1115,7 @@ pub fn show_text(path: &Path, reveal: bool) -> Result<String> {
             8
         };
         out.push_str(&format!(
-            "用户（UUID 用于 VLESS；Hy2 客户端 auth 填密码）\n  {}  {}  {}\n",
+            "用户（UUID 用于 VLESS；Hy2 客户端 auth 填 用户名:密码）\n  {}  {}  {}\n",
             pad("名字", nw),
             pad("UUID", uw),
             "密码"

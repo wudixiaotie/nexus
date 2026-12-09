@@ -23,9 +23,8 @@ pub struct TcpRequest {
 }
 
 /// True if the Hysteria-Auth value authenticates one of `users`, given as
-/// (name, password). Accepted forms: `user:password`, or the bare password
-/// (what a client sends when its URI userinfo is only the password). Every
-/// user is compared, in constant time per field.
+/// (name, password). The auth value must be `user:password`. Every user is
+/// compared, in constant time per field.
 pub fn auth_ok<'a>(
     req: &AuthRequest<'_>,
     users: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -34,8 +33,7 @@ pub fn auth_ok<'a>(
     for (name, pass) in users {
         let m = crate::util::ct_eq(name.as_bytes(), req.name)
             & crate::util::ct_eq(pass.as_bytes(), req.pass);
-        let bare = crate::util::ct_eq(pass.as_bytes(), req.authz);
-        hit |= m | bare;
+        hit |= m;
     }
     hit
 }
@@ -45,8 +43,6 @@ pub struct AuthRequest<'a> {
     pub is_auth: bool,
     pub name: &'a [u8],
     pub pass: &'a [u8],
-    /// The whole Hysteria-Auth value, before splitting at ':'.
-    pub authz: &'a [u8],
     /// Hysteria-CC-RX: the client's receive rate in bytes/s; 0 when absent,
     /// unparsable, or "auto".
     pub cc_rx: u64,
@@ -70,7 +66,6 @@ pub fn auth_request(headers: &[crate::hpack::Header]) -> AuthRequest<'_> {
         is_auth,
         name,
         pass,
-        authz,
         cc_rx,
     }
 }
@@ -346,13 +341,13 @@ mod tests {
     }
 
     #[test]
-    fn auth_accepts_user_colon_password_and_bare_password() {
+    fn auth_accepts_only_user_colon_password() {
         let users = [("alice", "pw-alice"), ("bob", "pw-bob")];
         for (auth, ok) in [
             ("alice:pw-alice", true),
-            ("pw-alice", true),
+            ("pw-alice", false),
             ("bob:pw-bob", true),
-            ("pw-bob", true),
+            ("pw-bob", false),
             ("alice:pw-bob", false),
             ("alice", false),
             ("", false),
