@@ -52,19 +52,47 @@ QUIC pool high-water during the run was 32 MiB of the 48 MiB budget. The VLESS p
 
 ## libFuzzer
 
-`cargo +nightly fuzz run <target> -- -max_total_time=180`. All exited 0.
+Ten `cargo fuzz` targets (nightly only for `fuzz/`; the main build is unchanged). Fork mode, `-rss_limit_mb=1024 -malloc_limit_mb=512 -timeout=10 -max_len=4096`, seeded from `fuzz/seeds/` (hex text; `cargo test write_fuzz_seeds -- --ignored` unpacks it into `fuzz/corpus/`). About 6.8 CPU-hours in total; every target ran until coverage stopped growing.
 
-| Target | Executions | Coverage features |
-| --- | ---: | ---: |
-| clienthello | 75,153,456 | cov 258 |
-| quic_packet | 7,609,218 | cov 584 |
-| h3_qpack | 4,387,676 | cov 315 |
-| hpack | 2,508,950 | cov 191 |
-| hy2 | 65,841,057 | cov 228 |
-| vless | 71,619,100 | cov 143 |
-| vision | 48,917,876 | cov 97 |
+| Target | What it reaches | CPU time | Executions | Coverage |
+| --- | --- | ---: | ---: | ---: |
+| quic_conn | Stateful server connection: arbitrary datagram sequences, real and fuzzed ClientHellos, Handshake Finished, 1-RTT, key update, migration, timers, app writes. Checks datagram size, the 3x anti-amplification limit and bounded streams, ranges and CRYPTO buffer | 2.6 h | 3.8M | cov 5827 |
+| quic_packet | Long and short headers, header protection, AEAD open; protect/open round trip | 35 min | 28M | cov 961 |
+| quic_frames | Every frame type, varints, ACK ranges, CRYPTO/STREAM offsets; encode/re-parse round trip | 35 min | 62M | cov 519 |
+| clienthello | TLS ClientHello parser (QUIC Initial and TCP) | 35 min | 401M | cov 394 |
+| tcp_hello | Chunked TCP records, Reality auth, ALPN, TLS accept with decoy, VLESS header, Vision unpad | 35 min | 33M | cov 2093 |
+| h3_qpack | HTTP/3 frames, QPACK, Hy2 auth headers | 20 min | 65M | cov 1602 |
+| hpack | HPACK | 20 min | 13M | cov 1376 |
+| hy2 | Hy2 TCP request, host:port, UDP message reassembly | 20 min | 24M | cov 398 |
+| vless | VLESS header | 20 min | 181M | cov 154 |
+| vision | Vision padding | 20 min | 111M | cov 96 |
 
-The short deterministic pass over every parser remains in `cargo test` (`fuzz::tests::short_random_runs_do_not_panic`).
+One crash: `parse_ack` indexed an empty slice (`fuzz/regressions/quic_frames.txt`). Fixed. No OOM or timeout. Three slow-unit reports were taken during a box stall; each runs in under 0.1 s.
+
+`cargo test` runs every input in `fuzz/regressions/` (`fuzz::tests::fuzz_regressions`) and a short deterministic pass over every parser.
+
+## Reordering and duplication
+
+The kernel has no `sch_netem`, so `tools/udp_netem.py` emulates netem in user space on both directions of the Hy2 path. Each row: 500 short requests, then four 5 MB downloads in parallel. Every request completed and every sha256 matched.
+
+| Path | Mode | 500 short | 4 x 5 MB | RSS peak | QUIC pool peak |
+| --- | --- | ---: | ---: | ---: | ---: |
+| delay 100ms ±30ms, reorder 25% corr 50% | Brutal | 29 s | 8.5 s | 31.8 MB | 2.3 MB |
+| same | BBR | 30 s | 97 s | 20.5 MB | 1.4 MB |
+| duplicate 1% | Brutal | 11.3 s | 3.7 s | 21.5 MB | 1.7 MB |
+| duplicate 1% | BBR | 12.5 s | 2.7 s | 17.9 MB | 2.3 MB |
+| duplicate 5% | Brutal | | 3.7 s | 21.8 MB | |
+| duplicate 5% | BBR | | 2.5 s | 36.1 MB | |
+| gemodel 1% 30% 70% 0.1% | Brutal | | 3.9 s | 20.1 MB | 1.7 MB |
+| gemodel 1% 30% 70% 0.1% | BBR | | 2.7 s | 28.5 MB | 2.3 MB |
+| reorder as above + 5% loss | Brutal | 37 s | 10.3 s | 30.1 MB | 2.5 MB |
+| reorder as above + 5% loss | BBR | 41 s | 28.5 s | 25.7 MB | 1.6 MB |
+
+Upstream hysteria on the reorder path: BBR 101.6 s for the short requests and 212 s for 4 x 5 MB; Brutal 53 s for 4 x 5 MB.
+
+Before the fix, jitter alone made a 5 MB download take 7.6 s with 44k of 48k losses spurious; it now takes 1.4 s with none. Loss detection now raises its packet and time thresholds when a packet declared lost is acknowledged (RFC 9002 6.1.1, 6.1.2), and the time threshold also covers the slowest spuriously lost packet, because packets that overtake bias the RTT samples low. Brutal sizes its window from that slower RTT, and BBR uses three quarters of it as a floor for min_rtt.
+
+BBR under 25% reordering is still slow. Its bandwidth samples are low when a quarter of packets arrive late. Some losses remain because the client's ACK frames carry at most 32 ranges, so late packets below them are never acknowledged.
 
 ## Bandwidth cap and derived memory
 
