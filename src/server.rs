@@ -71,6 +71,9 @@ pub struct Shared {
     pub acme_lock: Mutex<()>,
     pub udp_started: AtomicBool,
     pub udp_addr: SocketAddr,
+    /// Copies for `nexus stats` (certificate expiry, last ACME attempt).
+    cert_not_after: Arc<std::sync::Mutex<Option<u64>>>,
+    acme_last: Arc<std::sync::Mutex<Option<stats::AcmeAttempt>>>,
     /// Per-user byte counters, live connection counts, hourly history.
     pub stats: Arc<Stats>,
     plan_line: String,
@@ -185,6 +188,15 @@ fn spawn_stats_tasks(shared: &Arc<Shared>) {
             }
         }
     });
+    // Real-time rate for `nexus stats`: one sample per second.
+    let st = Arc::clone(&shared.stats);
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(stats::RATE_STEP);
+        loop {
+            t.tick().await;
+            st.sample_rate(std::time::Instant::now());
+        }
+    });
     let sock = stats::socket_path(&shared.db_path);
     tokio::spawn(stats::serve_control(
         Arc::clone(&shared.stats),
@@ -234,10 +246,22 @@ impl Shared {
         };
         let names: Vec<String> = cfg.users.iter().map(|u| u.name.clone()).collect();
         let stats = Arc::new(Stats::load(stats::traffic_path(&opts.db), &names));
+        let cert_not_after = Arc::new(std::sync::Mutex::new(cfg.cert_not_after));
+        let acme_last = Arc::new(std::sync::Mutex::new(None));
+        stats.set_sources(stats::ResourceSources {
+            pool: Arc::clone(&vless_pool),
+            ceiling: plan.ceiling,
+            bw_up: plan.bw_up,
+            bw_down: plan.bw_down,
+            cert_not_after: Arc::clone(&cert_not_after),
+            acme: Arc::clone(&acme_last),
+        });
         Ok(Shared {
             db_path: opts.db,
             listen: opts.listen,
             udp_addr: opts.listen,
+            cert_not_after,
+            acme_last,
             domain: cfg.domain,
             reality_sk,
             short_id,
@@ -366,7 +390,13 @@ async fn acme_loop(shared: Arc<Shared>, udp_addr: SocketAddr) {
         };
         if due {
             let _guard = shared.acme_lock.lock().await;
-            match run_issue(&shared).await {
+            let result = run_issue(&shared).await;
+            *shared.acme_last.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(stats::AcmeAttempt {
+                    at: util::now_unix(),
+                    ok: result.is_ok(),
+                });
+            match result {
                 Ok(()) => {
                     failures = 0;
                     spawn_udp(Arc::clone(&shared), udp_addr).await;
@@ -423,6 +453,10 @@ async fn run_issue(shared: &Shared) -> Result<()> {
     let snap = Arc::new(CertSnap::new(issued.cert_key_pkcs8, issued.chain));
     *shared.cert.write().await = Some(snap);
     *shared.cert_times.write().await = (Some(issued.not_before), Some(issued.not_after));
+    *shared
+        .cert_not_after
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(issued.not_after);
     ::log::info!("certificate committed, not_after {}", issued.not_after);
     Ok(())
 }

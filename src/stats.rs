@@ -203,6 +203,9 @@ pub struct UserMeter {
     vless: AtomicU32,
     hy2: AtomicU32,
     ips: Mutex<HashMap<IpAddr, u32>>,
+    /// Monotonic payload totals (never rolled), for the real-time rate.
+    total_up: AtomicU64,
+    total_down: AtomicU64,
 }
 
 impl UserMeter {
@@ -214,6 +217,8 @@ impl UserMeter {
             vless: AtomicU32::new(0),
             hy2: AtomicU32::new(0),
             ips: Mutex::new(HashMap::new()),
+            total_up: AtomicU64::new(0),
+            total_down: AtomicU64::new(0),
         })
     }
 
@@ -322,12 +327,14 @@ impl Conn {
     pub fn add_up(&self, n: usize) {
         self.up.fetch_add(n as u64, Ordering::Relaxed);
         self.meter.up.fetch_add(n as u64, Ordering::Relaxed);
+        self.meter.total_up.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     /// Server → client payload bytes.
     pub fn add_down(&self, n: usize) {
         self.down.fetch_add(n as u64, Ordering::Relaxed);
         self.meter.down.fetch_add(n as u64, Ordering::Relaxed);
+        self.meter.total_down.fetch_add(n as u64, Ordering::Relaxed);
     }
 }
 
@@ -413,6 +420,57 @@ pub struct Stats {
     hist: Mutex<History>,
     path: PathBuf,
     dirty: AtomicBool,
+    /// Monotonic payload totals over all users, for the real-time rate.
+    rate: Mutex<RateWindow>,
+    sources: Mutex<Option<ResourceSources>>,
+}
+
+/// Where the daemon's resource summary comes from.
+#[derive(Clone)]
+pub struct ResourceSources {
+    pub pool: Arc<crate::pool::Pool>,
+    pub ceiling: u64,
+    /// Configured bandwidth, bytes per second.
+    pub bw_up: u64,
+    pub bw_down: u64,
+    /// Certificate expiry (unix seconds), shared with the ACME loop.
+    pub cert_not_after: Arc<Mutex<Option<u64>>>,
+    /// Last ACME attempt since start, shared with the ACME loop.
+    pub acme: Arc<Mutex<Option<AcmeAttempt>>>,
+}
+
+/// Samples of the monotonic totals, one every [`RATE_STEP`], covering
+/// [`RATE_WINDOW`].
+#[derive(Default)]
+struct RateWindow {
+    samples: std::collections::VecDeque<(Instant, u64, u64)>,
+}
+
+pub const RATE_STEP: Duration = Duration::from_secs(1);
+pub const RATE_WINDOW: Duration = Duration::from_secs(10);
+
+impl RateWindow {
+    fn push(&mut self, now: Instant, up: u64, down: u64) {
+        self.samples.push_back((now, up, down));
+        // Keep one sample at or before now - RATE_WINDOW.
+        while self.samples.len() > 2 && now.duration_since(self.samples[1].0) >= RATE_WINDOW {
+            self.samples.pop_front();
+        }
+    }
+
+    fn rate(&self) -> (u64, u64) {
+        let (Some(first), Some(last)) = (self.samples.front(), self.samples.back()) else {
+            return (0, 0);
+        };
+        let dt = last.0.duration_since(first.0).as_secs_f64();
+        if dt < 0.5 {
+            return (0, 0);
+        }
+        (
+            (last.1.saturating_sub(first.1) as f64 / dt).round() as u64,
+            (last.2.saturating_sub(first.2) as f64 / dt).round() as u64,
+        )
+    }
 }
 
 impl Stats {
@@ -422,7 +480,61 @@ impl Stats {
             hist: Mutex::new(hist),
             path,
             dirty: AtomicBool::new(false),
+            rate: Mutex::new(RateWindow::default()),
+            sources: Mutex::new(None),
         }
+    }
+
+    pub fn set_sources(&self, src: ResourceSources) {
+        *self.sources.lock().unwrap_or_else(|p| p.into_inner()) = Some(src);
+    }
+
+    /// The resource summary for the control socket reply.
+    pub fn resources(&self) -> Resources {
+        let src = self
+            .sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (rate_up, rate_down) = self.rate();
+        let rss = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|t| crate::limit::parse_vmrss(&t));
+        let mut r = Resources {
+            rss,
+            rate_up,
+            rate_down,
+            ..Resources::default()
+        };
+        if let Some(src) = src {
+            r.ceiling = src.ceiling;
+            r.pool_used = src.pool.total_used() as u64;
+            r.pool_budget = src.pool.total_limit() as u64;
+            r.bw_up = src.bw_up;
+            r.bw_down = src.bw_down;
+            r.cert_not_after = *src.cert_not_after.lock().unwrap_or_else(|p| p.into_inner());
+            r.acme = *src.acme.lock().unwrap_or_else(|p| p.into_inner());
+        }
+        r
+    }
+
+    /// Record a rate sample (called every [`RATE_STEP`]).
+    pub fn sample_rate(&self, now: Instant) {
+        let (mut up, mut down) = (0u64, 0u64);
+        for m in &self.meters {
+            up += m.total_up.load(Ordering::Relaxed);
+            down += m.total_down.load(Ordering::Relaxed);
+        }
+        self.rate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(now, up, down);
+    }
+
+    /// Payload bytes per second (up, down) averaged over up to
+    /// [`RATE_WINDOW`] before the latest sample.
+    pub fn rate(&self) -> (u64, u64) {
+        self.rate.lock().unwrap_or_else(|p| p.into_inner()).rate()
     }
 
     /// Load `path`. A missing file is an empty history; a damaged one is set
@@ -554,8 +666,27 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
 // Control socket protocol. Request: `stats\n`. Reply: a header line, then
 // one tab-separated line per user. Nothing secret crosses it.
 
-pub fn encode_reply(rows: &[UserRow]) -> String {
+pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
     let mut s = String::from("NEXUS-STATS 1\n");
+    let opt = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+    let (acme_at, acme_ok) = match res.acme {
+        Some(a) => (a.at.to_string(), (a.ok as u8).to_string()),
+        None => ("-".to_string(), "-".to_string()),
+    };
+    s.push_str(&format!(
+        "R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        opt(res.rss),
+        res.ceiling,
+        res.pool_used,
+        res.pool_budget,
+        res.rate_up,
+        res.rate_down,
+        res.bw_up,
+        res.bw_down,
+        opt(res.cert_not_after),
+        acme_at,
+        acme_ok
+    ));
     for r in rows {
         let ips = if r.ips.is_empty() {
             "-".to_string()
@@ -574,14 +705,43 @@ pub fn encode_reply(rows: &[UserRow]) -> String {
     s
 }
 
-pub fn parse_reply(text: &str) -> Result<Vec<UserRow>> {
+pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
     let mut lines = text.lines();
     if lines.next() != Some("NEXUS-STATS 1") {
         return Err(err!("unexpected reply from the control socket"));
     }
     let mut rows = Vec::new();
+    let mut res = None;
     for line in lines {
         let f: Vec<&str> = line.split('\t').collect();
+        let num = |s: &str| s.parse::<u64>().map_err(|_| err!("bad number in stats"));
+        let opt = |s: &str| -> Result<Option<u64>> {
+            if s == "-" {
+                Ok(None)
+            } else {
+                num(s).map(Some)
+            }
+        };
+        if f.len() == 12 && f[0] == "R" {
+            let acme = match (opt(f[10])?, f[11]) {
+                (Some(at), ok @ ("0" | "1")) => Some(AcmeAttempt { at, ok: ok == "1" }),
+                (None, "-") => None,
+                _ => return Err(err!("bad acme entry in stats")),
+            };
+            res = Some(Resources {
+                rss: opt(f[1])?,
+                ceiling: num(f[2])?,
+                pool_used: num(f[3])?,
+                pool_budget: num(f[4])?,
+                rate_up: num(f[5])?,
+                rate_down: num(f[6])?,
+                bw_up: num(f[7])?,
+                bw_down: num(f[8])?,
+                cert_not_after: opt(f[9])?,
+                acme,
+            });
+            continue;
+        }
         if f.len() != 10 || f[0] != "U" {
             return Err(err!("bad stats line"));
         }
@@ -606,7 +766,7 @@ pub fn parse_reply(text: &str) -> Result<Vec<UserRow>> {
             d30: (num(f[8])?, num(f[9])?),
         });
     }
-    Ok(rows)
+    Ok((rows, res))
 }
 
 /// Daemon side. Binds `path` (replacing a stale socket), mode 0600, and
@@ -644,7 +804,7 @@ pub async fn serve_control(stats: Arc<Stats>, path: PathBuf) {
                 return;
             }
             let reply = if line.trim() == "stats" {
-                encode_reply(&stats.snapshot(crate::util::now_unix()))
+                encode_reply(&stats.snapshot(crate::util::now_unix()), &stats.resources())
             } else {
                 "ERR unknown command\n".to_string()
             };
@@ -655,7 +815,7 @@ pub async fn serve_control(stats: Arc<Stats>, path: PathBuf) {
 }
 
 /// CLI side. `Ok(None)` when no daemon is listening.
-pub fn query_daemon(db: &Path) -> Result<Option<Vec<UserRow>>> {
+pub fn query_daemon(db: &Path) -> Result<Option<(Vec<UserRow>, Option<Resources>)>> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     let path = socket_path(db);
@@ -708,11 +868,16 @@ fn total(p: Pair) -> u64 {
 
 pub fn cmd_stats(db: &Path) -> Result<()> {
     let live = query_daemon(db)?;
-    let rows = match &live {
-        Some(r) => r.clone(),
-        None => offline_rows(db)?,
-    };
-    print!("{}", render(&rows, live.is_some()));
+    match live {
+        Some((rows, res)) => print!("{}", render(&rows, true, res.as_ref(), None)),
+        None => {
+            let rows = offline_rows(db)?;
+            let cert = crate::config::Config::load(db)
+                .ok()
+                .and_then(|c| c.cert_not_after);
+            print!("{}", render(&rows, false, None, cert));
+        }
+    }
     Ok(())
 }
 
@@ -745,62 +910,406 @@ fn offline_rows(db: &Path) -> Result<Vec<UserRow>> {
         .collect())
 }
 
-fn right(s: &str, w: usize) -> String {
-    format!(
-        "{}{s}",
-        " ".repeat(w.saturating_sub(crate::config::width(s)))
-    )
+// ---------------------------------------------------------------------------
+// Box-drawing tables.
+
+const TERM_COLS: usize = 80;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Left,
+    Right,
+    Center,
 }
 
-fn left(s: &str, w: usize) -> String {
-    crate::config::pad(s, w)
+fn dw(s: &str) -> usize {
+    crate::config::width(s)
 }
 
-pub fn render(rows: &[UserRow], daemon: bool) -> String {
-    let mut out = String::new();
-    out.push_str("守护进程\n");
-    if daemon {
-        let online = rows.iter().filter(|r| r.online()).count();
-        out.push_str(&format!(
-            "  状态  运行中；在线用户 {online} / {}（在线 = 至少有一个活动的代理连接）\n",
-            rows.iter().filter(|r| r.current).count()
-        ));
-    } else {
-        out.push_str("  状态  未运行：无法查询在线与连接数，下面只有已落盘的历史流量\n");
+fn align(s: &str, w: usize, a: Align) -> String {
+    let p = w.saturating_sub(dw(s));
+    match a {
+        Align::Left => format!("{s}{}", " ".repeat(p)),
+        Align::Right => format!("{}{s}", " ".repeat(p)),
+        Align::Center => format!("{}{s}{}", " ".repeat(p / 2), " ".repeat(p - p / 2)),
     }
+}
 
-    let nw = rows
-        .iter()
-        .map(|r| crate::config::width(&display_name(r)))
-        .max()
-        .unwrap_or(4)
-        .max(4);
+/// Junction of a horizontal border: which of the four directions have lines.
+fn junction(left: bool, right: bool, up: bool, down: bool) -> char {
+    match (left, right, up, down) {
+        (false, true, false, true) => '┌',
+        (true, false, false, true) => '┐',
+        (false, true, true, false) => '└',
+        (true, false, true, false) => '┘',
+        (true, true, false, true) => '┬',
+        (true, true, true, false) => '┴',
+        (false, true, true, true) => '├',
+        (true, false, true, true) => '┤',
+        (true, true, true, true) => '┼',
+        (false, false, true, true) => '│',
+        _ => '─',
+    }
+}
 
-    if daemon {
-        out.push_str("\n在线与连接（当前；Hy2 含 UDP 会话）\n");
-        out.push_str(&format!(
-            "  {}  {}  {}  {}  {}\n",
-            left("名字", nw),
-            left("在线", 4),
-            right("VLESS", 5),
-            right("Hy2", 5),
-            "来源 IP（连接数）"
-        ));
-        for r in rows {
-            let line = format!(
-                "  {}  {}  {}  {}  {}",
-                left(&display_name(r), nw),
-                left(if r.online() { "是" } else { "否" }, 4),
-                right(&r.vless.to_string(), 5),
-                right(&r.hy2.to_string(), 5),
-                ip_list(r)
-            );
-            out.push_str(line.trim_end());
-            out.push('\n');
+/// A table of `n` leaf columns. Each cell holds one line of text per visual
+/// line; a row with a wrapped cell spans several visual lines.
+struct Table {
+    /// Content width of each leaf column (without the padding space on each side).
+    w: Vec<usize>,
+    /// Horizontal borders: for each border, which junctions carry a vertical
+    /// line above / below it. Length n + 1 each.
+    /// (vertical above, vertical below, per-segment horizontal line).
+    borders: Vec<(Vec<bool>, Vec<bool>, Vec<bool>)>,
+    /// Rows between the borders (len = borders - 1). A row is a list of cells;
+    /// each cell spans `span` leaf columns.
+    rows: Vec<Vec<Vec<Cell>>>,
+}
+
+struct Cell {
+    span: usize,
+    lines: Vec<String>,
+    align: Align,
+}
+
+impl Cell {
+    fn new(text: &str, align: Align) -> Cell {
+        Cell {
+            span: 1,
+            lines: vec![text.to_string()],
+            align,
         }
     }
+    fn span(mut self, n: usize) -> Cell {
+        self.span = n;
+        self
+    }
+}
 
-    out.push_str("\n流量（按整点小时累计：24 小时 = 最近 24 个整点桶，30 天 = 最近 720 个；上行 = 客户端 → 服务器）\n");
+impl Table {
+    fn border(&self, b: usize) -> String {
+        let (up, down, seg) = &self.borders[b];
+        let n = self.w.len();
+        // A junction exists where a vertical meets, or where the horizontal
+        // line starts or ends.
+        let h = |j: usize| -> (bool, bool) { (j > 0 && seg[j - 1], j < n && seg[j]) };
+        let mut s = String::new();
+        for j in 0..=n {
+            let (left, right) = h(j);
+            if left || right || up[j] || down[j] {
+                s.push(junction(left, right, up[j], down[j]));
+            } else {
+                s.push(' ');
+            }
+            if j < n {
+                let fill = if seg[j] { '─' } else { ' ' };
+                s.push_str(&fill.to_string().repeat(self.w[j] + 2));
+            }
+        }
+        s
+    }
+
+    fn row(&self, cells: &[Cell]) -> Vec<String> {
+        let height = cells
+            .iter()
+            .map(|c| c.lines.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut out = vec![String::new(); height];
+        let mut leaf = 0;
+        for c in cells {
+            // Inner width between the cell's two vertical bars.
+            let inner: usize =
+                self.w[leaf..leaf + c.span].iter().sum::<usize>() + 2 * c.span + (c.span - 1);
+            for (k, line) in out.iter_mut().enumerate() {
+                line.push('│');
+                let text = c.lines.get(k).map(String::as_str).unwrap_or("");
+                let content = inner - 2;
+                line.push(' ');
+                line.push_str(&align(text, content, c.align));
+                line.push(' ');
+            }
+            leaf += c.span;
+        }
+        for line in &mut out {
+            line.push('│');
+        }
+        out
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::new();
+        for (b, rows) in self.rows.iter().enumerate() {
+            out.push_str(&self.border(b));
+            out.push('\n');
+            for cells in rows {
+                for line in self.row(cells) {
+                    out.push_str(line.trim_end());
+                    out.push('\n');
+                }
+            }
+        }
+        out.push_str(&self.border(self.borders.len() - 1));
+        out.push('\n');
+        out
+    }
+}
+
+fn all(n: usize, v: bool) -> Vec<bool> {
+    vec![v; n + 1]
+}
+
+/// Verticals only at the outer edges and at the given leaf boundaries.
+fn outer_and(n: usize, cuts: &[usize]) -> Vec<bool> {
+    let mut v = vec![false; n + 1];
+    v[0] = true;
+    v[n] = true;
+    for &c in cuts {
+        v[c] = true;
+    }
+    v
+}
+fn col_width(head: &[&str], cells: &[String]) -> usize {
+    head.iter()
+        .map(|h| dw(h))
+        .chain(cells.iter().map(|c| dw(c)))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Table width in columns for the given leaf widths.
+fn table_width(w: &[usize]) -> usize {
+    w.iter().sum::<usize>() + 3 * w.len() + 1
+}
+
+fn simple_borders(n: usize, rules: usize) -> Vec<(Vec<bool>, Vec<bool>, Vec<bool>)> {
+    // rules = number of horizontal borders including top and bottom.
+    let mut b = Vec::new();
+    for i in 0..rules {
+        b.push((all(n, i > 0), all(n, i + 1 < rules), vec![true; n]));
+    }
+    b
+}
+
+/// Resource summary from the daemon (control socket `R` line).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resources {
+    /// Process RSS in bytes, from /proc/self/status.
+    pub rss: Option<u64>,
+    /// Memory ceiling (`limit ceiling`, default 200 MiB).
+    pub ceiling: u64,
+    /// Buffer pool ledger: used and budget, both sides together.
+    pub pool_used: u64,
+    pub pool_budget: u64,
+    /// Payload bytes per second over the last few seconds.
+    pub rate_up: u64,
+    pub rate_down: u64,
+    /// Configured bandwidth, bytes per second.
+    pub bw_up: u64,
+    pub bw_down: u64,
+    pub cert_not_after: Option<u64>,
+    /// Last ACME issuance attempt since the daemon started.
+    pub acme: Option<AcmeAttempt>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcmeAttempt {
+    pub at: u64,
+    pub ok: bool,
+}
+
+/// The first section: daemon state and the resource summary.
+/// `live` is the daemon's resource line; `None` means the daemon is stopped.
+fn status_table(
+    rows: &[UserRow],
+    daemon: bool,
+    live: Option<&Resources>,
+    cert_db: Option<u64>,
+) -> String {
+    let now = crate::util::now_unix();
+    let na = "不可用";
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    let state = if daemon {
+        let online = rows.iter().filter(|r| r.online()).count();
+        let total = rows.iter().filter(|r| r.current).count();
+        format!("运行中    在线 {online}/{total}")
+    } else {
+        "未运行".to_string()
+    };
+    pairs.push(("守护进程", state));
+
+    pairs.push((
+        "内存",
+        match live {
+            Some(r) => {
+                let rss = r.rss.map(human).unwrap_or_else(|| "未知".to_string());
+                format!(
+                    "RSS {rss} / 上限 {}    缓冲池 {} / {}",
+                    human(r.ceiling),
+                    human(r.pool_used),
+                    human(r.pool_budget)
+                )
+            }
+            None => na.to_string(),
+        },
+    ));
+    pairs.push((
+        "带宽",
+        match live {
+            Some(r) => format!(
+                "上行 {} / {}    下行 {} / {}",
+                mbit(r.rate_up),
+                mbit(r.bw_up),
+                mbit(r.rate_down),
+                mbit(r.bw_down)
+            ),
+            None => na.to_string(),
+        },
+    ));
+    let (not_after, acme) = match live {
+        Some(r) => (
+            r.cert_not_after,
+            match &r.acme {
+                Some(a) => format!(
+                    "上次续期 {} {}",
+                    if a.ok { "成功" } else { "失败" },
+                    crate::config::utc_minute(a.at)
+                ),
+                None => "本次启动后未续期".to_string(),
+            },
+        ),
+        None => (cert_db, format!("上次续期 {na}")),
+    };
+    let expiry = match not_after {
+        Some(a) if a > now => format!("剩 {} 天", (a - now) / 86400),
+        Some(_) => "已过期".to_string(),
+        None => "未申请".to_string(),
+    };
+    pairs.push(("证书", format!("{expiry}    {acme}")));
+
+    let lw = pairs.iter().map(|(k, _)| dw(k)).max().unwrap_or(0);
+    let vw = pairs.iter().map(|(_, v)| dw(v)).max().unwrap_or(0);
+    let body = pairs
+        .iter()
+        .map(|(k, v)| vec![Cell::new(k, Align::Left), Cell::new(v, Align::Left)])
+        .collect();
+    Table {
+        borders: simple_borders(2, 2),
+        w: vec![lw, vw],
+        rows: vec![body],
+    }
+    .render()
+}
+
+/// Decimal megabits per second, as `nexus config show` prints bandwidth.
+fn mbit(bytes_per_sec: u64) -> String {
+    let m = bytes_per_sec as f64 * 8.0 / 1_000_000.0;
+    if m > 0.0 && m < 0.1 {
+        "<0.1 Mbit/s".to_string()
+    } else if (m - m.round()).abs() < 0.05 {
+        format!("{m:.0} Mbit/s")
+    } else {
+        format!("{m:.1} Mbit/s")
+    }
+}
+
+/// Greedy wrap of `tokens` into lines no wider than `limit` (display width),
+/// joined by two spaces.
+fn wrap_tokens(tokens: &[String], limit: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for t in tokens {
+        match lines.last_mut() {
+            Some(l) if dw(l) + 2 + dw(t) <= limit => {
+                l.push_str("  ");
+                l.push_str(t);
+            }
+            _ => lines.push(t.clone()),
+        }
+    }
+    lines
+}
+
+fn conn_table(rows: &[UserRow]) -> String {
+    let names: Vec<String> = rows.iter().map(display_name).collect();
+    let vless: Vec<String> = rows.iter().map(|r| r.vless.to_string()).collect();
+    let hy2: Vec<String> = rows.iter().map(|r| r.hy2.to_string()).collect();
+    let ips: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| r.ips.iter().map(|(a, n)| format!("{a}×{n}")).collect())
+        .collect();
+    let nw = col_width(&["用户"], &names);
+    let ow = dw("在线");
+    let vw = col_width(&["VLESS"], &vless);
+    let hw = col_width(&["Hy2"], &hy2);
+    let flat: Vec<String> = ips.iter().flatten().cloned().collect();
+    // Widest IP list if every user's IPs were on one line.
+    let one_line = ips
+        .iter()
+        .map(|l| dw(&l.join("  ")))
+        .max()
+        .unwrap_or(0)
+        .max(dw("来源 IP"));
+    let longest = flat
+        .iter()
+        .map(|t| dw(t))
+        .max()
+        .unwrap_or(0)
+        .max(dw("来源 IP"));
+    // Fit 80 columns if wrapping the IP list can do it; otherwise grow.
+    // Width of the table without the IP column, plus the IP column's own
+    // padding and right border.
+    let fixed = table_width(&[nw, ow, vw, hw]) + 3;
+    let budget = TERM_COLS.saturating_sub(fixed);
+    let iw = if one_line <= budget {
+        one_line
+    } else {
+        longest.max(budget)
+    };
+    // Do not keep unused room: shrink to the widest wrapped line.
+    let used = ips
+        .iter()
+        .flat_map(|l| wrap_tokens(l, iw))
+        .map(|l| dw(&l))
+        .max()
+        .unwrap_or(0);
+    let iw = used.max(dw("来源 IP"));
+    let w = vec![nw, ow, vw, hw, iw];
+    let n = w.len();
+    let mut body = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        body.push(vec![
+            Cell::new(&names[i], Align::Left),
+            Cell::new(if r.online() { "是" } else { "否" }, Align::Center),
+            Cell::new(&vless[i], Align::Right),
+            Cell::new(&hy2[i], Align::Right),
+            Cell {
+                span: 1,
+                lines: wrap_tokens(&ips[i], iw),
+                align: Align::Left,
+            },
+        ]);
+    }
+    if rows.is_empty() {
+        body.push(vec![Cell::new("还没有用户", Align::Left).span(n)]);
+    }
+    let header = vec![
+        Cell::new("用户", Align::Left),
+        Cell::new("在线", Align::Center),
+        Cell::new("VLESS", Align::Right),
+        Cell::new("Hy2", Align::Right),
+        Cell::new("来源 IP", Align::Left),
+    ];
+    Table {
+        w,
+        borders: simple_borders(n, 3),
+        rows: vec![vec![header], body],
+    }
+    .render()
+}
+
+fn traffic_table(rows: &[UserRow]) -> String {
+    let names: Vec<String> = rows.iter().map(display_name).collect();
     let cells: Vec<[String; 6]> = rows
         .iter()
         .map(|r| {
@@ -814,45 +1323,80 @@ pub fn render(rows: &[UserRow], daemon: bool) -> String {
             ]
         })
         .collect();
-    let heads = ["上行", "下行", "合计", "上行", "下行", "合计"];
-    let mut w = [0usize; 6];
+    let mut w = vec![col_width(&["用户"], &names)];
     for i in 0..6 {
-        w[i] = cells
-            .iter()
-            .map(|c| c[i].len())
-            .max()
-            .unwrap_or(0)
-            .max(crate::config::width(heads[i]));
+        let col: Vec<String> = cells.iter().map(|c| c[i].clone()).collect();
+        w.push(col_width(&["上行", "下行", "合计"][i % 3..i % 3 + 1], &col).max(6));
     }
-    let mut head = format!("  {}", left("名字", nw));
-    let mut group = format!("  {}", left("", nw));
-    for i in 0..6 {
-        head.push_str(&format!("  {}", right(heads[i], w[i])));
-        if i == 0 {
-            group.push_str(&format!(
-                "  {}",
-                left("最近 24 小时", w[0] + w[1] + w[2] + 4)
-            ));
-        }
-        if i == 3 {
-            group.push_str(&format!("  {}", left("最近 30 天", w[3] + w[4] + w[5] + 4)));
+    // Each group header spans three columns; its text area is the sum of
+    // the three content widths plus the two inner bars and their padding (6).
+    for g in 0..2 {
+        let mut i = 0;
+        while w[1 + 3 * g..4 + 3 * g].iter().sum::<usize>() + 6 < dw("过去 24 小时") {
+            w[1 + 3 * g + i] += 1;
+            i = (i + 1) % 3;
         }
     }
-    out.push_str(group.trim_end());
-    out.push('\n');
-    out.push_str(head.trim_end());
-    out.push('\n');
-    for (r, c) in rows.iter().zip(&cells) {
-        let mut line = format!("  {}", left(&display_name(r), nw));
-        for i in 0..6 {
-            line.push_str(&format!("  {}", right(&c[i], w[i])));
+    let n = 7;
+    let group = vec![
+        Cell::new("用户", Align::Left),
+        Cell::new("过去 24 小时", Align::Center).span(3),
+        Cell::new("过去 30 天", Align::Center).span(3),
+    ];
+    let mut sub = vec![Cell::new("", Align::Left)];
+    for h in ["上行", "下行", "合计", "上行", "下行", "合计"] {
+        sub.push(Cell::new(h, Align::Right));
+    }
+    let mut body = Vec::new();
+    for (i, _) in rows.iter().enumerate() {
+        let mut r = vec![Cell::new(&names[i], Align::Left)];
+        for c in &cells[i] {
+            r.push(Cell::new(c, Align::Right));
         }
-        out.push_str(&line);
-        out.push('\n');
+        body.push(r);
     }
     if rows.is_empty() {
-        out.push_str("  还没有用户（nexus config add user <名字>）\n");
+        body.push(vec![Cell::new("还没有用户", Align::Left).span(n)]);
     }
+    // Rows: [group header], [sub header], [body].
+    // Top border: verticals below at the outer edges and between the groups.
+    // Middle border: no line across the 用户 column (it spans both header
+    // rows), verticals below at every column, verticals above only at the
+    // outer edges and between the groups.
+    // Header/body rule and bottom: all verticals.
+    let mut mid_seg = vec![true; n];
+    mid_seg[0] = false;
+    let mut top_down = outer_and(n, &[4]);
+    top_down[1] = true;
+    let mid_up = outer_and(n, &[1, 4]);
+    let borders = vec![
+        (all(n, false), top_down, vec![true; n]),
+        (mid_up, all(n, true), mid_seg),
+        (all(n, true), all(n, true), vec![true; n]),
+        (all(n, true), all(n, false), vec![true; n]),
+    ];
+    Table {
+        w,
+        borders,
+        rows: vec![vec![group], vec![sub], body],
+    }
+    .render()
+}
+
+pub fn render(
+    rows: &[UserRow],
+    daemon: bool,
+    live: Option<&Resources>,
+    cert_db: Option<u64>,
+) -> String {
+    let mut out = status_table(rows, daemon, live, cert_db);
+    if daemon {
+        out.push_str("\n连接\n");
+        out.push_str(&conn_table(rows));
+    }
+    out.push_str("\n流量\n");
+    out.push_str(&traffic_table(rows));
+    out.push_str("  上行 = 客户端 → 服务器，下行 = 服务器 → 客户端\n");
     out
 }
 
@@ -862,14 +1406,6 @@ fn display_name(r: &UserRow) -> String {
     } else {
         format!("{}（已删除）", r.name)
     }
-}
-
-fn ip_list(r: &UserRow) -> String {
-    r.ips
-        .iter()
-        .map(|(a, n)| format!("{a}×{n}"))
-        .collect::<Vec<_>>()
-        .join("  ")
 }
 
 #[cfg(test)]
@@ -1075,10 +1611,37 @@ mod tests {
                 current: false,
             },
         ];
-        assert_eq!(parse_reply(&encode_reply(&rows)).unwrap(), rows);
+        assert_eq!(
+            parse_reply(&encode_reply(&rows, &Resources::default())).unwrap(),
+            (rows, Some(Resources::default()))
+        );
         assert!(parse_reply("nope\n").is_err());
         assert!(parse_reply("NEXUS-STATS 1\nU\tonly\n").is_err());
-        assert_eq!(parse_reply("NEXUS-STATS 1\n").unwrap(), vec![]);
+        assert_eq!(parse_reply("NEXUS-STATS 1\n").unwrap(), (vec![], None));
+    }
+
+    fn user_example() -> Vec<UserRow> {
+        let tenth_mib = 1024u64 * 1024 / 10;
+        vec![
+            UserRow {
+                name: "alice".into(),
+                vless: 0,
+                hy2: 12,
+                ips: vec![("198.51.100.10".parse().unwrap(), 12)],
+                h24: (188 * tenth_mib, 235 * tenth_mib),
+                d30: (188 * tenth_mib, 235 * tenth_mib),
+                current: true,
+            },
+            UserRow {
+                name: "bob".into(),
+                vless: 0,
+                hy2: 0,
+                ips: vec![],
+                h24: (26 * 1024 / 10, 153 * 1024 / 10),
+                d30: (26 * 1024 / 10, 153 * 1024 / 10),
+                current: true,
+            },
+        ]
     }
 
     fn sample() -> Vec<UserRow> {
@@ -1104,48 +1667,211 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn render_online_view() {
-        let t = render(&sample(), true);
-        assert!(t.contains("运行中；在线用户 1 / 2"), "{t}");
-        assert!(t.contains("alice") && t.contains("203.0.113.5×4"));
-        assert!(t.contains("300.0 MiB") && t.contains("40.0 GiB") && t.contains("42.0 GiB"));
-        assert!(t.contains("最近 24 小时") && t.contains("最近 30 天"));
-        let alice = t.lines().find(|l| l.contains("203.0.113.5")).unwrap();
-        assert!(alice.contains("是"), "{alice}");
-        let bob = t
-            .lines()
-            .find(|l| l.trim_start().starts_with("bob") && l.contains("否"))
-            .unwrap();
-        assert!(bob.trim_end().ends_with('0'), "{bob}");
-        for secret in ["vless://", "hy2://", "password", "uuid"] {
-            assert!(!t.to_lowercase().contains(secret));
+    /// Every line of every box has the same display width as the box's top.
+    fn assert_boxes_rectangular(t: &str) {
+        let mut top: Option<usize> = None;
+        for l in t.lines() {
+            let boxed = l.starts_with(['┌', '│', '├', '└']);
+            if l.starts_with('┌') {
+                top = Some(crate::config::width(l));
+            }
+            if boxed {
+                assert_eq!(Some(crate::config::width(l)), top, "{t}");
+            }
+            if l.starts_with('└') {
+                top = None;
+            }
+        }
+    }
+
+    /// Fixed resource values for the snapshot tests (times relative to now).
+    fn example_resources() -> Resources {
+        Resources {
+            rss: Some(14 * 1024 * 1024 + 3 * 1024 * 1024 / 10),
+            ceiling: 200 * 1024 * 1024,
+            pool_used: 0,
+            pool_budget: 96 * 1024 * 1024,
+            rate_up: 150_000,
+            rate_down: 2_325_000,
+            bw_up: 12_500_000,
+            bw_down: 12_500_000,
+            cert_not_after: Some(crate::util::now_unix() + 61 * 86400 + 3600),
+            acme: Some(AcmeAttempt {
+                at: 1_764_558_720, // 2025-12-01 03:12 UTC
+                ok: true,
+            }),
         }
     }
 
     #[test]
+    fn render_user_example_running_and_stopped() {
+        let running = "\
+┌──────────┬───────────────────────────────────────────────────────────────┐
+│ 守护进程 │ 运行中    在线 1/2                                            │
+│ 内存     │ RSS 14.3 MiB / 上限 200.0 MiB    缓冲池 0 B / 96.0 MiB        │
+│ 带宽     │ 上行 1.2 Mbit/s / 100 Mbit/s    下行 18.6 Mbit/s / 100 Mbit/s │
+│ 证书     │ 剩 61 天    上次续期 成功 2025-12-01 03:12 UTC                │
+└──────────┴───────────────────────────────────────────────────────────────┘
+
+连接
+┌─────────┬──────┬───────┬─────┬──────────────────┐
+│ 用户    │ 在线 │ VLESS │ Hy2 │ 来源 IP          │
+├─────────┼──────┼───────┼─────┼──────────────────┤
+│ alice │  是  │     0 │  12 │ 198.51.100.10×12 │
+│ bob   │  否  │     0 │   0 │                  │
+└─────────┴──────┴───────┴─────┴──────────────────┘
+
+流量
+┌─────────┬────────────────────────────────┬────────────────────────────────┐
+│ 用户    │          过去 24 小时          │           过去 30 天           │
+│         ├──────────┬──────────┬──────────┼──────────┬──────────┬──────────┤
+│         │     上行 │     下行 │     合计 │     上行 │     下行 │     合计 │
+├─────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+│ alice │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │
+│ bob   │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │
+└─────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘
+  上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
+";
+        assert_eq!(
+            render(&user_example(), true, Some(&example_resources()), None),
+            running
+        );
+        let stopped = "\
+┌──────────┬─────────────────────────────┐
+│ 守护进程 │ 未运行                      │
+│ 内存     │ 不可用                      │
+│ 带宽     │ 不可用                      │
+│ 证书     │ 剩 61 天    上次续期 不可用 │
+└──────────┴─────────────────────────────┘
+"
+        .to_string()
+            + &running[running.find("\n流量\n").unwrap()..];
+        let na = example_resources().cert_not_after;
+        assert_eq!(render(&user_example(), false, None, na), stopped);
+    }
+
+    #[test]
+    fn render_online_view() {
+        let t = render(&sample(), true, None, None);
+        assert!(t.contains("│ 运行中    在线 1/2"), "{t}");
+        assert!(t.contains("alice") && t.contains("203.0.113.5×4"));
+        assert!(t.contains("300.0 MiB") && t.contains("40.0 GiB") && t.contains("42.0 GiB"));
+        assert!(t.contains("过去 24 小时") && t.contains("过去 30 天"));
+        assert!(!t.contains("整点"), "{t}");
+        let alice = t.lines().find(|l| l.contains("203.0.113.5")).unwrap();
+        assert!(alice.contains("是"), "{alice}");
+        let bob = t
+            .lines()
+            .find(|l| l.starts_with("│ bob ") && l.contains("否"))
+            .unwrap();
+        assert!(bob.trim_end().ends_with("0 │               │"), "{bob}");
+        for secret in ["vless://", "hy2://", "password", "uuid"] {
+            assert!(!t.to_lowercase().contains(secret));
+        }
+        assert_boxes_rectangular(&t);
+    }
+
+    #[test]
     fn render_without_daemon_says_so_and_has_no_live_columns() {
-        let t = render(&sample(), false);
-        assert!(t.contains("未运行"), "{t}");
-        assert!(!t.contains("来源 IP"));
+        let t = render(&sample(), false, None, None);
+        assert!(t.contains("│ 守护进程 │ 未运行"), "{t}");
+        assert!(!t.contains("来源 IP") && !t.contains("连接\n"));
         assert!(t.contains("40.0 GiB"));
-        let none = render(&[], true);
-        assert!(none.contains("还没有用户"));
+        let none = render(&[], true, None, None);
+        assert_eq!(none.matches("│ 还没有用户").count(), 2, "{none}");
+        assert_boxes_rectangular(&none);
+    }
+
+    #[test]
+    fn render_wraps_many_source_ips_and_fits_80_columns() {
+        let mut rows = user_example();
+        rows[0].ips = vec![
+            ("198.51.100.10".parse().unwrap(), 3),
+            (
+                "2001:db8:1234:5678:abcd:ef01:2345:6789".parse().unwrap(),
+                2,
+            ),
+            ("2001:db8:8a00:1234:5678::1".parse().unwrap(), 4),
+            ("1.2.3.4".parse().unwrap(), 1),
+            ("198.51.100.6".parse().unwrap(), 2),
+        ];
+        let t = render(&rows, true, None, None);
+        let conn: Vec<&str> = t
+            .lines()
+            .skip_while(|l| *l != "连接")
+            .take_while(|l| !l.starts_with('└'))
+            .collect();
+        // The IPv6 address is 39 columns, so the list wraps onto several lines
+        // of the same row, and the whole table stays within 80 columns.
+        assert!(conn.iter().filter(|l| l.contains('×')).count() >= 3, "{t}");
+        for l in t.lines() {
+            assert!(crate::config::width(l) <= 80, "{l}");
+        }
+        assert_boxes_rectangular(&t);
+
+        // A deleted user with a 32-character name makes the name column wide;
+        // the table may then exceed 80 columns rather than cut anything.
+        rows[1].current = false;
+        rows[1].name = "a-very-long-user-name-32-chars-x".into();
+        let t = render(&rows, true, None, None);
+        assert!(
+            t.contains("a-very-long-user-name-32-chars-x（已删除）"),
+            "{t}"
+        );
+        assert!(
+            t.contains("2001:db8:1234:5678:abcd:ef01:2345:6789×2"),
+            "{t}"
+        );
+        assert_boxes_rectangular(&t);
     }
 
     #[test]
     fn render_aligns_columns_with_cjk_names() {
         let mut rows = sample();
         rows[1].current = false; // "bob（已删除）"
-        let t = render(&rows, true);
-        let traffic: Vec<&str> = t
-            .lines()
-            .skip_while(|l| !l.starts_with("流量"))
-            .skip(3)
-            .collect();
-        assert_eq!(traffic.len(), 2);
-        let w: Vec<usize> = traffic.iter().map(|l| crate::config::width(l)).collect();
-        assert_eq!(w[0], w[1], "{traffic:?}");
+        let t = render(&rows, true, None, None);
+        assert!(t.contains("│ bob（已删除）"), "{t}");
+        assert_boxes_rectangular(&t);
+    }
+
+    #[test]
+    fn rate_window_averages_recent_samples() {
+        let t0 = Instant::now();
+        let mut w = RateWindow::default();
+        assert_eq!(w.rate(), (0, 0));
+        // 1 MiB/s up, 2 MiB/s down for 30 s, sampled every second.
+        for i in 0..=30u64 {
+            w.push(t0 + Duration::from_secs(i), i << 20, 2 * (i << 20));
+        }
+        assert_eq!(w.rate(), (1 << 20, 2 << 20));
+        assert!(w.samples.len() <= 11, "{}", w.samples.len());
+        // Idle afterwards: the rate falls to zero within the window.
+        for i in 31..=45u64 {
+            w.push(t0 + Duration::from_secs(i), 30 << 20, 60 << 20);
+        }
+        assert_eq!(w.rate(), (0, 0));
+    }
+
+    #[test]
+    fn resources_line_roundtrip() {
+        let r = example_resources();
+        let text = encode_reply(&sample(), &r);
+        assert_eq!(parse_reply(&text).unwrap(), (sample(), Some(r)));
+        let mut failed = example_resources();
+        failed.acme = Some(AcmeAttempt { at: 5, ok: false });
+        failed.rss = None;
+        failed.cert_not_after = None;
+        let text = encode_reply(&[], &failed);
+        assert_eq!(parse_reply(&text).unwrap().1, Some(failed));
+        assert!(parse_reply("NEXUS-STATS 1\nR\t1\t2\n").is_err());
+    }
+
+    #[test]
+    fn mbit_units() {
+        assert_eq!(mbit(0), "0 Mbit/s");
+        assert_eq!(mbit(1000), "<0.1 Mbit/s");
+        assert_eq!(mbit(150_000), "1.2 Mbit/s");
+        assert_eq!(mbit(12_500_000), "100 Mbit/s");
     }
 
     #[test]
@@ -1190,10 +1916,12 @@ mod tests {
             .await
             .unwrap()
             {
-                Ok(Some(r)) => break r,
+                Ok(Some((r, res))) => break (r, res),
                 _ => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         };
+        let (rows, res) = rows;
+        assert!(res.is_some(), "resource line");
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].vless, rows[0].hy2), (1, 0));
         assert_eq!(rows[0].h24, (10, 20));

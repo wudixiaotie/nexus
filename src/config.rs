@@ -866,7 +866,7 @@ fn mbit(bytes_per_sec: u64) -> String {
 }
 
 /// `YYYY-MM-DD HH:MM UTC` from unix seconds (Howard Hinnant civil date).
-fn utc_minute(secs: u64) -> String {
+pub(crate) fn utc_minute(secs: u64) -> String {
     let days = (secs / 86400) as i64;
     let tod = secs % 86400;
     let z = days + 719468;
