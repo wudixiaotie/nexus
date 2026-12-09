@@ -1,13 +1,13 @@
 #!/bin/sh
 # Alpine / OpenRC 部署。只安装本仓库的 nexus（VLESS Reality + Hysteria2 + ACME）。
-# 不再安装 sing-box、Caddy，也不再安装旧的 nexus 聊天服务。
+# 只面向刚用 reinstall.sh 重装好的 Alpine：不做旧安装的迁移或修复。
+# 可以单独下载运行，此时 nexus.openrc 从最新 release 的 tag 下载。
 #
-# 用法: ./deploy.sh <名字> <上行带宽> <下行带宽> [--force]
+# 用法: sh deploy.sh <名字> <上行带宽> <下行带宽>
 # 例如: ./deploy.sh node1 100mbit 100mbit
 # 主机名 vps-<名字>，域名 <域名>。
 # 带宽是整台机器的上限：上行是客户端到 nexus，下行是 nexus 到客户端。
 # 整数单位是字节/秒；kbit / mbit / gbit（以及 kbps / mbps / gbps）是十进制比特/秒。
-# 已有的 Reality 密钥和用户不会重新生成，除非加上 --force。
 # SSH 端口由 reinstall.sh 配好，本脚本自动检测。
 set -e
 unset CDPATH
@@ -36,13 +36,11 @@ require_listen() {
     echo "   [通过] ${proto}/${port} 正在监听"
 }
 
-FORCE=0
 VPS_NAME=""
 BW_UP=""
 BW_DOWN=""
 for arg in "$@"; do
     case "$arg" in
-        --force) FORCE=1 ;;
         -*) die "未知参数 ${arg}" ;;
         *)
             if [ -z "$VPS_NAME" ]; then
@@ -59,7 +57,7 @@ for arg in "$@"; do
 done
 
 if [ -z "$VPS_NAME" ]; then
-    die "用法: $0 <名字> <上行带宽> <下行带宽> [--force]"
+    die "用法: sh $0 <名字> <上行带宽> <下行带宽>"
 fi
 echo "$VPS_NAME" | grep -qE '^[a-z0-9]([a-z0-9-]{0,20}[a-z0-9])?$' || die "名字只能是小写字母、数字和连字符"
 
@@ -77,7 +75,7 @@ fi
 
 SSH_PORT=$(grep -E '^Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config.d/01-port.conf 2>/dev/null | awk '{print $2}')
 if [ -z "$SSH_PORT" ]; then
-    SSH_PORT=$(sshd -T 2>/dev/null | awk '/^port / {print $2}')
+    SSH_PORT=$(sshd -T 2>/dev/null | awk 'tolower($1) == "port" {print $2}')
 fi
 if [ -z "$SSH_PORT" ] || ! echo "$SSH_PORT" | grep -qE '^[0-9]+$'; then
     echo "错误: 无法检测到有效的 SSH 端口！请确认已使用 reinstall.sh --ssh-port 完成系统安装。"
@@ -124,8 +122,9 @@ echo "-> [0/11] 设置新的登录欢迎界面..."
 : > /etc/motd
 cat << 'EOF' > /etc/profile.d/motd.sh
 #!/bin/sh
-IP=$(ip -4 addr show eth0 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1)
-[ -z "$IP" ] && IP=$(hostname -i 2>/dev/null | awk '{print $1}')
+# 默认路由所在网卡的 IPv4（网卡不一定叫 eth0）。
+IF=$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+IP=$(ip -4 addr show dev "$IF" 2>/dev/null | awk '/inet / {print $2; exit}' | cut -d/ -f1)
 UPTIME=$(uptime | awk -F'( |,|:)+' '{print $6"h "$7"m"}')
 MEM=$(free -m | awk '/Mem:/ {printf "%s/%sMB", $3, $2}')
 DISK=$(df -h / | awk 'NR==2 {printf "%s/%s (%s)", $3, $2, $5}')
@@ -209,9 +208,11 @@ echo "   [通过] nftables 已加载，放行 ${SSH_PORT}/tcp 与 443/tcp、443/
 # 4. 补充 SSH 安全配置
 echo "-> [4/11] 补充 SSH 安全配置..."
 mkdir -p /etc/ssh/sshd_config.d
-cat > /etc/ssh/sshd_config.d/99-extra-hardening.conf << EOF
+# sshd 取先读到的值，Include 在主配置开头，所以文件名用 00- 排在 reinstall 的 01-*.conf 前面。
+cat > /etc/ssh/sshd_config.d/00-nexus-hardening.conf << EOF
 PermitRootLogin prohibit-password
-ChallengeResponseAuthentication no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
 EOF
 
 grep -q "^Include /etc/ssh/sshd_config.d/\*.conf" /etc/ssh/sshd_config || echo "Include /etc/ssh/sshd_config.d/*.conf" >> /etc/ssh/sshd_config
@@ -220,17 +221,14 @@ if sshd -t; then
     if ! rc-service sshd restart >/dev/null 2>&1; then
         die "sshd 重启失败，请不要关闭当前会话"
     fi
-    echo "   已添加 PermitRootLogin prohibit-password 和 ChallengeResponseAuthentication no"
+    echo "   已设置 PermitRootLogin prohibit-password、PasswordAuthentication no、KbdInteractiveAuthentication no"
     echo "   SSH 保持端口 ${SSH_PORT}，仅允许密钥登录。"
     sshd_t=$(sshd -T 2>/dev/null || true)
-    echo "$sshd_t" | grep -q "^port ${SSH_PORT}$" || die "sshd 实际端口不是 ${SSH_PORT}"
-    echo "$sshd_t" | grep -q "^permitrootlogin prohibit-password$" || die "PermitRootLogin 未生效"
-    echo "$sshd_t" | grep -q "^passwordauthentication no$" || die "PasswordAuthentication 不是 no"
-    if echo "$sshd_t" | grep -q "^challengeresponseauthentication "; then
-        echo "$sshd_t" | grep -q "^challengeresponseauthentication no$" || die "ChallengeResponseAuthentication 未生效"
-    fi
-    if echo "$sshd_t" | grep -q "^kbdinteractiveauthentication "; then
-        echo "$sshd_t" | grep -q "^kbdinteractiveauthentication no$" || die "KbdInteractiveAuthentication 未生效"
+    echo "$sshd_t" | grep -qi "^port ${SSH_PORT}$" || die "sshd 实际端口不是 ${SSH_PORT}"
+    echo "$sshd_t" | grep -qi "^permitrootlogin prohibit-password$" || die "PermitRootLogin 未生效"
+    echo "$sshd_t" | grep -qi "^passwordauthentication no$" || die "PasswordAuthentication 不是 no"
+    if echo "$sshd_t" | grep -qi "^kbdinteractiveauthentication "; then
+        echo "$sshd_t" | grep -qi "^kbdinteractiveauthentication no$" || die "KbdInteractiveAuthentication 未生效"
     fi
     require_listen tcp "${SSH_PORT}"
 else
@@ -295,9 +293,6 @@ cat << 'ALIASES' > /etc/profile.d/aliases.sh
 alias ll='ls -al'
 ALIASES
 chmod 644 /etc/profile.d/aliases.sh
-# 日志：旧脚本每天截断 caddy、sing-box 和旧 nexus 的日志。
-# 现在只有 /var/log/nexus.log，进程自己在 32 MiB 时轮转为 nexus.log.1。
-# 再装一条每天清空的 cron 会把这份日志丢掉，所以不安装。
 
 # 8. 下载官方静态二进制并安装 OpenRC
 echo "-> [8/11] 下载并校验 nexus ${ARCH}..."
@@ -322,16 +317,8 @@ echo "   [通过] Nexus ${NEXUS_TAG} 已安装"
 
 mkdir -p /var/lib/nexus
 # busybox adduser -S 不会建同名组（默认进 nogroup），先建组再把用户放进去。
-if ! grep -q '^nexus:' /etc/group; then
-    addgroup -S nexus
-fi
-if ! grep -q '^nexus:' /etc/passwd; then
-    adduser -S -D -H -s /sbin/nologin -h /var/lib/nexus -G nexus nexus
-elif [ "$(id -gn nexus)" != "nexus" ]; then
-    # 旧版脚本建的用户在 nogroup 里，改成 nexus 组。
-    deluser nexus
-    adduser -S -D -H -s /sbin/nologin -h /var/lib/nexus -G nexus nexus
-fi
+addgroup -S nexus
+adduser -S -D -H -s /sbin/nologin -h /var/lib/nexus -G nexus nexus
 chmod 700 /var/lib/nexus
 chown nexus:nexus /var/lib/nexus
 touch /var/log/nexus.log
@@ -346,15 +333,13 @@ else
 fi
 chmod 755 /etc/init.d/nexus
 grep -q '/usr/local/bin/nexus' /etc/init.d/nexus || die "OpenRC 服务文件不对"
-# Alpine 3.19+ OpenRC 会读 capabilities=。更老的版本没有这个变量，改给二进制 setcap。
-OPENRC_SH=""
-for f in /lib/rc/sh/openrc-run.sh /usr/libexec/rc/sh/openrc-run.sh /usr/share/openrc/support/sh/openrc-run.sh; do
-    if [ -f "$f" ]; then
-        OPENRC_SH="$f"
-        break
-    fi
+# capabilities= 由 supervise-daemon 实现（Alpine 3.20 起的 OpenRC 都支持）。
+# 旧版没有这个选项，改给二进制 setcap。
+SD_SH=""
+for f in /lib/rc/sh/supervise-daemon.sh /usr/libexec/rc/sh/supervise-daemon.sh; do
+    [ -f "$f" ] && SD_SH="$f" && break
 done
-if [ -n "$OPENRC_SH" ] && grep -q 'capabilities' "$OPENRC_SH"; then
+if [ -n "$SD_SH" ] && grep -q -- '--capabilities' "$SD_SH"; then
     echo "   [通过] OpenRC 支持 capabilities，SO_RCVBUFFORCE 由服务环境授予"
 else
     echo "   OpenRC 未声明 capabilities，改用 setcap"
@@ -365,11 +350,15 @@ fi
 
 # 9. 只通过 nexus config 写入配置
 echo "-> [9/11] 写入域名、带宽、ACME 与用户..."
+# nexus config 以 root 运行，会新建 root 所有的 <db>.lock。nexus 用户打不开它，
+# 服务启动就会 Permission denied，所以锁文件也要交给 nexus。
 own_db() {
-    if [ -f "$DB" ]; then
-        chown nexus:nexus "$DB"
-        chmod 600 "$DB"
-    fi
+    for f in "$DB" "${DB}.lock"; do
+        if [ -f "$f" ]; then
+            chown nexus:nexus "$f"
+            chmod 600 "$f"
+        fi
+    done
 }
 cfg() {
     "$NEXUS" --db "$DB" config "$@"
@@ -379,20 +368,9 @@ cfg set domain "$DOMAIN"
 cfg set bandwidth "$BW_UP" "$BW_DOWN"
 cfg set acme-email "$ACME_EMAIL"
 cfg set acme-directory "$ACME_DIRECTORY"
-if [ "$FORCE" -eq 1 ]; then
-    cfg gen reality --force
-else
-    cfg gen reality
-fi
-for user in alice bob; do
-    if [ "$FORCE" -eq 1 ]; then
-        cfg gen user "$user" --force
-    elif cfg show | grep -q "^user ${user} "; then
-        echo "   用户 ${user} 已存在，跳过（需要新密钥请加 --force）"
-    else
-        cfg add user "$user"
-    fi
-done
+cfg gen reality
+cfg add user alice
+cfg add user bob
 cfg check >/dev/null || die "配置不完整"
 echo "   [通过] 配置已写入 ${DB}"
 
@@ -441,7 +419,7 @@ echo "4. 防火墙状态:            nftables 已启用 (仅放行 ${SSH_PORT}/t
 echo "5. 内核:                  bbr / fq，swappiness=20（未禁用 IPv6）"
 echo "6. Nexus:                 ${NEXUS_TAG}  用户 nexus  ${DB}"
 echo "7. 带宽:                  上行 ${BW_UP}  下行 ${BW_DOWN}"
-echo "8. 混淆:                  不支持 Hysteria2 salamander。旧脚本的 obfs 密码不再使用，链接里不要加 obfs。"
+echo "8. 混淆:                  不支持 Hysteria2 salamander。链接里不要加 obfs。"
 echo ""
 echo "========== 客户端配置（含密钥） =========="
 cfg show --reveal

@@ -99,7 +99,7 @@ On a fresh Alpine host that already has an SSH key in `/root/.ssh/authorized_key
 ./deploy/deploy.sh node1 100mbit 100mbit
 ```
 
-The name becomes hostname `vps-node1` and domain `proxy.example.com`. The two bandwidth arguments are required (or the script prompts on a terminal). Up is client to nexus, down is nexus to client. The script installs the latest GitHub release (`nexus-linux-amd64` or `nexus-linux-arm64`, checked against `SHA256SUMS`), creates the `nexus` user and `/var/lib/nexus` (mode 0700), installs `deploy/nexus.openrc`, and writes the domain, ACME email and directory, bandwidth, Reality key, and the users `alice` and `bob` only through `nexus config`. Running it again does not rotate those secrets unless `--force` is passed. It then waits for the TLS-ALPN-01 certificate and checks that `https://<domain>/` serves the fallback page.
+The name becomes hostname `vps-node1` and domain `proxy.example.com`. The two bandwidth arguments are required (or the script prompts on a terminal). Up is client to nexus, down is nexus to client. The script installs the latest GitHub release (`nexus-linux-amd64` or `nexus-linux-arm64`, checked against `SHA256SUMS`), creates the `nexus` user and `/var/lib/nexus` (mode 0700), installs `deploy/nexus.openrc`, and writes the domain, ACME email and directory, bandwidth, Reality key, and the users `alice` and `bob` only through `nexus config`. It is meant for a freshly reinstalled system and has no `--force` option. It then waits for the TLS-ALPN-01 certificate and checks that `https://<domain>/` serves the fallback page.
 
 Hysteria2 salamander obfuscation from the previous sing-box setup is not supported. Client links have no `obfs` parameter.
 
