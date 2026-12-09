@@ -1,12 +1,17 @@
-//! TLS 1.3 server handshake for TLS_AES_128_GCM_SHA256 and X25519.
+//! TLS 1.3 server handshake for TLS_AES_128_GCM_SHA256, with the hybrid
+//! post-quantum group X25519MLKEM768 or plain X25519.
 //!
 //! The same messages are handed to the TCP record layer and to QUIC CRYPTO
-//! frames. No HelloRetryRequest: a ClientHello without an X25519 share fails.
+//! frames. Group choice: X25519MLKEM768 when the client sent a share for it
+//! (Chrome, uTLS chrome, Go 1.24+ crypto/tls), else X25519. No
+//! HelloRetryRequest: a client that lists a group without sending a share
+//! for it is answered with whichever of the two it did send a share for, and
+//! a ClientHello with neither share fails.
 
 use sha2::{Digest, Sha256};
 
 use crate::crypto::{self, TrafficKeys};
-use crate::tls::clienthello::ClientHello;
+use crate::tls::clienthello::{ClientHello, X25519, X25519MLKEM768};
 use crate::tls::der::{self, Alg, CertSpec, Spki};
 use crate::util;
 use crate::Result;
@@ -36,6 +41,54 @@ pub struct ServerFlight {
     /// Transcript hash covering ClientHello through server Finished.
     /// Client Finished is verified against this hash.
     pub transcript_hash: [u8; 32],
+    /// Negotiated key exchange group (X25519 or X25519MLKEM768).
+    pub group: u16,
+}
+
+/// Name of a key exchange group for logs.
+pub fn group_name(group: u16) -> &'static str {
+    match group {
+        X25519MLKEM768 => "x25519mlkem768",
+        X25519 => "x25519",
+        _ => "unknown",
+    }
+}
+
+/// The group [`key_exchange`] will use for this ClientHello, if any.
+pub fn chosen_group(hello: &ClientHello) -> Option<u16> {
+    if hello.shares.iter().any(|s| s.group == X25519MLKEM768) {
+        Some(X25519MLKEM768)
+    } else if hello
+        .shares
+        .iter()
+        .any(|s| s.group == X25519 && s.data.len() == 32)
+    {
+        Some(X25519)
+    } else {
+        None
+    }
+}
+
+/// Pick the group and run the server side of the key exchange. Returns
+/// (group, server key share, shared secret).
+pub fn key_exchange(hello: &ClientHello) -> Result<(u16, Vec<u8>, Vec<u8>)> {
+    // A client sends at most one share per group (RFC 8446 4.2.8); take the
+    // first. The hybrid's X25519 half is its own key: uTLS chrome uses a
+    // different X25519 key there than in the standalone X25519 share.
+    if let Some(s) = hello.shares.iter().find(|s| s.group == X25519MLKEM768) {
+        let (share, secret) = crypto::x25519mlkem768_server(&s.data)?;
+        return Ok((X25519MLKEM768, share, secret));
+    }
+    let s = hello
+        .shares
+        .iter()
+        .find(|s| s.group == X25519 && s.data.len() == 32)
+        .ok_or_else(|| err!("no X25519 or X25519MLKEM768 key share"))?;
+    let mut peer = [0u8; 32];
+    peer.copy_from_slice(&s.data);
+    let (esk, epk) = crypto::x25519_generate();
+    let shared = crypto::x25519_agree(&esk, &peer)?;
+    Ok((X25519, epk.to_vec(), shared.to_vec()))
 }
 
 pub fn accept(
@@ -44,9 +97,6 @@ pub fn accept(
     alpn: Option<&[u8]>,
     quic_params: Option<&[u8]>,
 ) -> Result<ServerFlight> {
-    let peer = hello
-        .x25519_share()
-        .ok_or_else(|| err!("no X25519 share"))?;
     match identity {
         // Reality's temporary certificate is always Ed25519. uTLS fingerprints
         // such as chrome omit that scheme; the client checks the HMAC instead.
@@ -57,9 +107,9 @@ pub fn accept(
             }
         }
     }
-    let (esk, epk) = crypto::x25519_generate();
-    let shared = crypto::x25519_shared(&esk, &peer);
-    let server_hello = server_hello_msg(&hello.session_id, &util::random(), &epk);
+    let (group, share, shared) = key_exchange(hello)?;
+    ::log::debug!("tls key exchange {}", group_name(group));
+    let server_hello = server_hello_msg(&hello.session_id, &util::random(), group, &share);
     let mut th = Sha256::new();
     th.update(&hello.raw);
     th.update(&server_hello);
@@ -113,6 +163,7 @@ pub fn accept(
         client_ap,
         server_ap,
         transcript_hash,
+        group,
     })
 }
 
@@ -160,9 +211,9 @@ fn hash_of(th: &Sha256) -> [u8; 32] {
     th.clone().finalize().into()
 }
 
-pub fn server_hello_msg(session_id: &[u8], random: &[u8; 32], pubkey: &[u8; 32]) -> Vec<u8> {
+pub fn server_hello_msg(session_id: &[u8], random: &[u8; 32], group: u16, share: &[u8]) -> Vec<u8> {
     // Identical layout for Reality, fallback, ACME, and QUIC.
-    let mut body = Vec::with_capacity(128);
+    let mut body = Vec::with_capacity(128 + share.len());
     body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(random);
     body.push(session_id.len() as u8);
@@ -172,8 +223,11 @@ pub fn server_hello_msg(session_id: &[u8], random: &[u8; 32], pubkey: &[u8; 32])
     let mut ext = Vec::new();
     // supported_versions, then key_share. Order is part of the fingerprint.
     ext.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
-    ext.extend_from_slice(&[0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
-    ext.extend_from_slice(pubkey);
+    ext.extend_from_slice(&[0x00, 0x33]);
+    ext.extend_from_slice(&((4 + share.len()) as u16).to_be_bytes());
+    ext.extend_from_slice(&group.to_be_bytes());
+    ext.extend_from_slice(&(share.len() as u16).to_be_bytes());
+    ext.extend_from_slice(share);
     body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
     body.extend_from_slice(&ext);
     handshake(0x02, &body)
@@ -277,7 +331,7 @@ fn early_secret() -> [u8; 32] {
     crypto::hkdf_extract_sha256(&[0u8; 32], &[0u8; 32])
 }
 
-fn handshake_secrets(shared: &[u8; 32], ch_sh: &[u8; 32]) -> Result<([u8; 32], [u8; 32])> {
+fn handshake_secrets(shared: &[u8], ch_sh: &[u8; 32]) -> Result<([u8; 32], [u8; 32])> {
     let early = early_secret();
     let derived = crypto::derive_secret(&early, "derived", &empty_hash())?;
     let hs = crypto::hkdf_extract_sha256(&derived, shared);
@@ -287,7 +341,7 @@ fn handshake_secrets(shared: &[u8; 32], ch_sh: &[u8; 32]) -> Result<([u8; 32], [
 }
 
 fn application_secrets(
-    shared: &[u8; 32],
+    shared: &[u8],
     ch_sh: &[u8; 32],
     full: &[u8; 32],
 ) -> Result<([u8; 32], [u8; 32])> {
@@ -408,6 +462,136 @@ mod tests {
             assert!(f.handshake_flight.len() <= max);
             assert!(f.handshake_flight.len() + 3 >= max);
         }
+    }
+
+    fn p384_id() -> ServerIdentity {
+        let (key, cert, _, _) = self_signed_p384("example.com", None, 3600).unwrap();
+        ServerIdentity::P384 {
+            key,
+            chain: vec![cert],
+        }
+    }
+
+    /// (group, share) from a ServerHello.
+    fn server_share(sh: &[u8]) -> (u16, Vec<u8>) {
+        let off = find_ext_start(sh) + 6;
+        assert_eq!(&sh[off..off + 2], &[0x00, 0x33]);
+        let len = u16::from_be_bytes([sh[off + 2], sh[off + 3]]) as usize;
+        let group = u16::from_be_bytes([sh[off + 4], sh[off + 5]]);
+        let n = u16::from_be_bytes([sh[off + 6], sh[off + 7]]) as usize;
+        assert_eq!(len, 4 + n);
+        assert_eq!(off + 4 + len, sh.len(), "key_share is the last extension");
+        (group, sh[off + 8..off + 8 + n].to_vec())
+    }
+
+    #[test]
+    fn hybrid_share_is_chosen_and_client_derives_the_same_keys() {
+        use ml_kem::kem::Decapsulate;
+        // Like uTLS chrome: GREASE, X25519MLKEM768, then X25519 with a
+        // different X25519 key than the hybrid's.
+        let (hsk, hpk) = crypto::x25519_generate();
+        let (_xsk, xpk) = crypto::x25519_generate();
+        let seed: [u8; 64] = util::random();
+        let (dk, hybrid) = crate::crypto::tests::mlkem_client(&seed, &hpk);
+        let msg = crate::tls::clienthello::build_client_hello_shares(
+            &[1u8; 32],
+            &[2u8; 32],
+            &[
+                (0x0a0a, &[0u8][..]),
+                (X25519MLKEM768, &hybrid),
+                (X25519, &xpk),
+            ],
+            "example.com",
+            &[b"h2"],
+            None,
+        );
+        let hello = ClientHello::parse(&msg).unwrap();
+        assert_eq!(chosen_group(&hello), Some(X25519MLKEM768));
+        let flight = accept(&hello, &p384_id(), Some(b"h2"), None).unwrap();
+        assert_eq!(flight.group, X25519MLKEM768);
+        let (group, share) = server_share(&flight.server_hello);
+        assert_eq!(group, X25519MLKEM768);
+        assert_eq!(share.len(), crypto::MLKEM768_CT_LEN + 32);
+        // Client side: decapsulate, X25519 with the hybrid's own key.
+        let ss = dk
+            .decapsulate_slice(&share[..crypto::MLKEM768_CT_LEN])
+            .unwrap();
+        let mut spk = [0u8; 32];
+        spk.copy_from_slice(&share[crypto::MLKEM768_CT_LEN..]);
+        let mut secret = ss.as_slice().to_vec();
+        secret.extend_from_slice(&crypto::x25519_shared(&hsk, &spk));
+        let mut th = Sha256::new();
+        th.update(&hello.raw);
+        th.update(&flight.server_hello);
+        let (c, s) = handshake_secrets(&secret, &hash_of(&th)).unwrap();
+        assert_eq!(c, flight.client_hs.secret);
+        assert_eq!(s, flight.server_hs.secret);
+    }
+
+    #[test]
+    fn x25519_only_client_still_gets_x25519() {
+        let (csk, cpk) = crypto::x25519_generate();
+        let msg = build_client_hello(&[1u8; 32], &[2u8; 32], &cpk, "example.com", &[], None);
+        let hello = ClientHello::parse(&msg).unwrap();
+        assert_eq!(chosen_group(&hello), Some(X25519));
+        let flight = accept(&hello, &p384_id(), None, None).unwrap();
+        assert_eq!(flight.group, X25519);
+        let (group, share) = server_share(&flight.server_hello);
+        assert_eq!((group, share.len()), (X25519, 32));
+        let mut spk = [0u8; 32];
+        spk.copy_from_slice(&share);
+        let mut th = Sha256::new();
+        th.update(&hello.raw);
+        th.update(&flight.server_hello);
+        let (c, _) = handshake_secrets(&crypto::x25519_shared(&csk, &spk), &hash_of(&th)).unwrap();
+        assert_eq!(c, flight.client_hs.secret);
+    }
+
+    #[test]
+    fn hybrid_only_and_bad_hybrid() {
+        let (_, hpk) = crypto::x25519_generate();
+        let (_, hybrid) = crate::crypto::tests::mlkem_client(&[7u8; 64], &hpk);
+        // Go 1.26.12+ default: X25519MLKEM768 plus a P-384 share, no X25519.
+        let p384 = [4u8; 97];
+        let msg = crate::tls::clienthello::build_client_hello_shares(
+            &[1u8; 32],
+            &[2u8; 32],
+            &[(X25519MLKEM768, &hybrid), (0x0018, &p384)],
+            "example.com",
+            &[],
+            None,
+        );
+        let hello = ClientHello::parse(&msg).unwrap();
+        assert_eq!(
+            accept(&hello, &p384_id(), None, None).unwrap().group,
+            X25519MLKEM768
+        );
+        // A malformed hybrid share aborts even with an X25519 share present
+        // (draft-ietf-tls-ecdhe-mlkem: the server must abort).
+        let (_, xpk) = crypto::x25519_generate();
+        let short = &hybrid[..100];
+        let msg = crate::tls::clienthello::build_client_hello_shares(
+            &[1u8; 32],
+            &[2u8; 32],
+            &[(X25519MLKEM768, short), (X25519, &xpk)],
+            "example.com",
+            &[],
+            None,
+        );
+        let hello = ClientHello::parse(&msg).unwrap();
+        assert!(accept(&hello, &p384_id(), None, None).is_err());
+        // Only a P-384 share: no HelloRetryRequest, so it fails.
+        let msg = crate::tls::clienthello::build_client_hello_shares(
+            &[1u8; 32],
+            &[2u8; 32],
+            &[(0x0018, &p384)],
+            "example.com",
+            &[],
+            None,
+        );
+        let hello = ClientHello::parse(&msg).unwrap();
+        assert_eq!(chosen_group(&hello), None);
+        assert!(accept(&hello, &p384_id(), None, None).is_err());
     }
 
     #[test]

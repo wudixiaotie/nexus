@@ -224,6 +224,8 @@ pub(crate) enum Hs {
     WaitFin {
         hash: [u8; 32],
         client_secret: [u8; 32],
+        /// Negotiated key exchange group, for the handshake log line.
+        group: u16,
     },
     Done,
 }
@@ -827,6 +829,7 @@ impl Conn {
         self.hs = Hs::WaitFin {
             hash: flight.transcript_hash,
             client_secret: flight.client_hs.secret,
+            group: flight.group,
         };
         Ok(())
     }
@@ -918,6 +921,7 @@ impl Conn {
         let Hs::WaitFin {
             hash,
             client_secret,
+            group,
         } = self.hs
         else {
             return Ok(());
@@ -927,7 +931,10 @@ impl Conn {
             return Ok(());
         }
         if handshake::verify_client_finished(&client_secret, &hash, &buf[..36]).is_ok() {
-            ::log::info!("quic handshake complete");
+            ::log::info!(
+                "quic handshake complete kex={}",
+                handshake::group_name(group)
+            );
             // Reading already uses the client app keys in spaces[2];
             // sending uses server_ap_keys.
             self.hs = Hs::Done;

@@ -78,6 +78,14 @@ Payload bytes (up = client to server, down = server to client) are counted per u
 
 Outbound connections are refused when the address is local, special-purpose, or one of the addresses the configured domain currently resolves to. That set is refreshed every 10 seconds, the same cap as the DNS cache. A NAT guest cannot see its public ingress address, so the domain's answers are what get blocked.
 
+## Key exchange
+
+Both TLS 1.3 servers (VLESS Reality over TCP and the Hysteria2 QUIC handshake) accept the hybrid post-quantum group `X25519MLKEM768` (0x11EC, draft-ietf-tls-ecdhe-mlkem) as well as plain `X25519`. If the ClientHello carries an `X25519MLKEM768` key share it is used; otherwise the `X25519` share is used. There is no HelloRetryRequest, so a client that offers neither share (for example P-384 only) is refused. A malformed hybrid share (wrong length, invalid ML-KEM encapsulation key, all-zero X25519 result) aborts the handshake even if an `X25519` share is also present. The certificate signature stays ECDSA P-384 (fallback) or Ed25519 (Reality); only the key exchange is post-quantum.
+
+Reality authentication follows Xray: the auth key comes from the standalone `X25519` share if there is one, otherwise from the last 32 bytes of the hybrid share. sing-box's uTLS Chrome, Firefox and Safari fingerprints send both shares and negotiate the hybrid; the `ios` and `edge` fingerprints send only `X25519`.
+
+The negotiated group is logged: `conn open proto=vless ... kex=x25519mlkem768|x25519` for VLESS, and `quic handshake complete kex=...` for Hysteria2.
+
 ## Build
 
 Release profile is `opt-level = 3`, LTO, `codegen-units = 1`, `panic = abort`, strip. `opt-level = 3` is the throughput choice: the hot path is AES-GCM and copying, and LTO plus strip keep the binary small enough for a 700 MB Alpine host.
@@ -123,6 +131,7 @@ git tag v0.1.0 && git push origin v0.1.0
 | `tokio` (`rt`, `net`, `time`, `macros`, `io-util`, `sync`) | Current-thread runtime, TCP/UDP, timers, semaphores. Built with `Builder::new_current_thread()` and `max_blocking_threads(2)`. |
 | `aes-gcm`, `aes` | TLS 1.3 and QUIC payload AEAD, Reality session-id AEAD, and the single-block AES used for QUIC header protection. |
 | `x25519-dalek` (`static_secrets`) | Reality's long-term X25519 key is loaded from the database. ring cannot construct an X25519 private key from raw bytes. |
+| `ml-kem` (`default-features = false`) | Server side of `X25519MLKEM768`: checks the client's ML-KEM-768 encapsulation key (FIPS 203 modulus check) and encapsulates. Pure Rust, about 48 KB of binary. |
 | `p384`, `ecdsa` | Let's Encrypt certificate, ACME account (ES384), and `CertificateVerify`. |
 | `ed25519-dalek` | Reality temporary certificate key. The certificate signature field is `HMAC-SHA512`, not an Ed25519 signature; `CertificateVerify` is a real Ed25519 signature. |
 | `sha2`, `hkdf`, `hmac` | TLS 1.3 / QUIC key schedule, Reality `auth_key`, and the database checksum. |

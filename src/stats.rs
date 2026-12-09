@@ -220,6 +220,18 @@ impl UserMeter {
     /// Count a proxied connection or stream and write the access log line.
     /// The returned guard keeps the counts until it is dropped.
     pub fn open(self: &Arc<Self>, proto: Proto, peer: SocketAddr, target: &str) -> Conn {
+        self.open_kex(proto, peer, target, "")
+    }
+
+    /// [`UserMeter::open`] with the TLS key exchange group in the log line
+    /// (VLESS: one TLS connection per proxied connection).
+    pub fn open_kex(
+        self: &Arc<Self>,
+        proto: Proto,
+        peer: SocketAddr,
+        target: &str,
+        kex: &str,
+    ) -> Conn {
         let counter = if proto == Proto::Vless {
             &self.vless
         } else {
@@ -242,13 +254,23 @@ impl UserMeter {
             up: AtomicU64::new(0),
             down: AtomicU64::new(0),
         };
-        ::log::info!(
-            "conn open proto={} user={} src={} dst={}",
-            proto.as_str(),
-            self.name,
-            peer,
-            conn.target
-        );
+        if kex.is_empty() {
+            ::log::info!(
+                "conn open proto={} user={} src={} dst={}",
+                proto.as_str(),
+                self.name,
+                peer,
+                conn.target
+            );
+        } else {
+            ::log::info!(
+                "conn open proto={} user={} src={} dst={} kex={kex}",
+                proto.as_str(),
+                self.name,
+                peer,
+                conn.target
+            );
+        }
         conn
     }
 

@@ -271,6 +271,7 @@ async fn conn_session(mut data: &[u8]) -> bool {
                         Hs::WaitFin {
                             hash,
                             client_secret,
+                            ..
                         } => {
                             let v = crate::tls::handshake::finished_verify(&client_secret, &hash)
                                 .unwrap();

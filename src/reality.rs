@@ -204,6 +204,60 @@ mod tests {
         assert_eq!(&cert[cert.len() - 64..], &mac);
     }
 
+    /// sing-box/uTLS chrome: X25519MLKEM768 (its own X25519 key) and a
+    /// standalone X25519 share; the Reality auth key comes from the
+    /// standalone one (uTLS `KeyShareKeys.Ecdhe`). The TLS key exchange then
+    /// still picks the hybrid group.
+    #[test]
+    fn auth_uses_standalone_x25519_next_to_a_hybrid_share() {
+        use crate::tls::clienthello::{build_client_hello_shares, X25519, X25519MLKEM768};
+        let (server_sk, server_pk) = crypto::x25519_generate();
+        let (hybrid_sk, hybrid_pk) = crypto::x25519_generate();
+        let (client_sk, client_pk) = crypto::x25519_generate();
+        let (_, hybrid) = crate::crypto::tests::mlkem_client(&[9u8; 64], &hybrid_pk);
+        let random = util::random::<32>();
+        let short_id = util::random::<8>();
+        let now = 1_700_000_000u64;
+        let mut plain = [0u8; 16];
+        plain[4..8].copy_from_slice(&(now as u32).to_be_bytes());
+        plain[8..16].copy_from_slice(&short_id);
+        let mut hello_raw = build_client_hello_shares(
+            &random,
+            &[0u8; 32],
+            &[(X25519MLKEM768, &hybrid), (X25519, &client_pk)],
+            "example.com",
+            &[b"h2"],
+            None,
+        );
+        let draft = ClientHello::parse(&hello_raw).unwrap();
+        let shared = crypto::x25519_shared(&client_sk, &server_pk);
+        let prk = crypto::hkdf_extract_sha256(&random[..20], &shared);
+        let mut auth = [0u8; 32];
+        crypto::hkdf_expand_sha256(&prk, b"REALITY", &mut auth).unwrap();
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&random[20..32]);
+        let ct = aes256_seal(&auth, &nonce, &draft.reality_aad(), &plain).unwrap();
+        let off = draft.session_off;
+        hello_raw[off..off + 32].copy_from_slice(&ct);
+        let hello = ClientHello::parse(&hello_raw).unwrap();
+        assert_eq!(authenticate(&server_sk, &short_id, &hello, now), Some(auth));
+        assert_eq!(
+            crate::tls::handshake::chosen_group(&hello),
+            Some(X25519MLKEM768)
+        );
+        // Signed with the hybrid's X25519 key instead: no standalone share
+        // would be needed, but with one present it is the one used, so this
+        // fails (as in Xray's REALITY server).
+        let wrong = crypto::x25519_shared(&hybrid_sk, &server_pk);
+        let prk = crypto::hkdf_extract_sha256(&random[..20], &wrong);
+        let mut auth2 = [0u8; 32];
+        crypto::hkdf_expand_sha256(&prk, b"REALITY", &mut auth2).unwrap();
+        let ct2 = aes256_seal(&auth2, &nonce, &draft.reality_aad(), &plain).unwrap();
+        hello_raw[off..off + 32].copy_from_slice(&ct2);
+        let hello = ClientHello::parse(&hello_raw).unwrap();
+        assert_eq!(authenticate(&server_sk, &short_id, &hello, now), None);
+    }
+
     #[test]
     fn replay_and_clock() {
         let mut r = Replay::new();

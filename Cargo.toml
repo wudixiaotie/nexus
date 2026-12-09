@@ -38,6 +38,9 @@ log = "0.4"
 udpbuf = { path = "udpbuf" }
 # Non-pooled allocations (connection objects, header maps). See README.
 mimalloc = { version = "0.1", default-features = false }
+# X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem), server side only: validate
+# the client's encapsulation key and encapsulate. Pure Rust, no aws-lc.
+ml-kem = { version = "0.3.7", default-features = false }
 
 [lints.rust]
 # cargo fuzz builds with --cfg fuzzing (src/quic/fuzzing.rs).

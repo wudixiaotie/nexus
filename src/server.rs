@@ -605,7 +605,8 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
             )
             .await
             .map_err(|_| err!("reality handshake timeout"))??;
-            let res = vless_session(r, w, Arc::clone(&shared), peer).await;
+            let kex = handshake::chosen_group(&hello).unwrap_or(0);
+            let res = vless_session(r, w, Arc::clone(&shared), peer, kex).await;
             drop(vpermit);
             return res;
         }
@@ -752,6 +753,7 @@ async fn vless_session(
     mut write: TlsWrite,
     shared: Arc<Shared>,
     peer: SocketAddr,
+    kex: u16,
 ) -> Result<()> {
     let mut buf = Vec::new();
     let req = loop {
@@ -797,7 +799,7 @@ async fn vless_session(
             return Err(e);
         }
     };
-    let conn = meter.open(Proto::Vless, peer, &dst);
+    let conn = meter.open_kex(Proto::Vless, peer, &dst, handshake::group_name(kex));
     write.write_all(&vless::response_header()).await?;
     let rest = buf[req.header_len..].to_vec();
     if req.flow.is_empty() {

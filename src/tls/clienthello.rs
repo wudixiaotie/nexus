@@ -141,8 +141,12 @@ impl ClientHello {
         })
     }
 
-    /// Prefer a standalone X25519 share. Otherwise the trailing 32 bytes of
-    /// an X25519MLKEM768 share. `None` means the handshake cannot proceed.
+    /// The X25519 public key Reality authenticates with: the standalone
+    /// X25519 share if there is one (uTLS keeps that key as `Ecdhe`, which
+    /// sing-box and Xray clients use for the auth key), otherwise the X25519
+    /// half (trailing 32 bytes) of the X25519MLKEM768 share, as Xray's
+    /// REALITY server does. The key exchange itself is
+    /// [`crate::tls::handshake::key_exchange`].
     pub fn x25519_share(&self) -> Option<[u8; 32]> {
         for s in &self.shares {
             if s.group == X25519 && s.data.len() == 32 {
@@ -451,6 +455,25 @@ pub fn build_client_hello(
     alpn: &[&[u8]],
     quic_params: Option<&[u8]>,
 ) -> Vec<u8> {
+    build_client_hello_shares(
+        random,
+        session_id,
+        &[(X25519, key_share.as_slice())],
+        sni,
+        alpn,
+        quic_params,
+    )
+}
+
+/// [`build_client_hello`] with any list of (group, key share).
+pub fn build_client_hello_shares(
+    random: &[u8; 32],
+    session_id: &[u8],
+    key_shares: &[(u16, &[u8])],
+    sni: &str,
+    alpn: &[&[u8]],
+    quic_params: Option<&[u8]>,
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(random);
@@ -471,7 +494,11 @@ pub fn build_client_hello(
     sni_body.extend_from_slice(sni.as_bytes());
     push_ext(&mut ext, 0x0000, &sni_body);
     // groups
-    push_ext(&mut ext, 0x000a, &[0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
+    push_ext(
+        &mut ext,
+        0x000a,
+        &[0x00, 0x06, 0x11, 0xec, 0x00, 0x1d, 0x00, 0x17],
+    );
     // sigalgs
     push_ext(
         &mut ext,
@@ -495,11 +522,15 @@ pub fn build_client_hello(
     // versions
     push_ext(&mut ext, 0x002b, &[0x02, 0x03, 0x04]);
     // key share
+    let mut list = Vec::new();
+    for (group, data) in key_shares {
+        list.extend_from_slice(&group.to_be_bytes());
+        list.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        list.extend_from_slice(data);
+    }
     let mut ks = Vec::new();
-    ks.extend_from_slice(&((4 + 32) as u16).to_be_bytes());
-    ks.extend_from_slice(&X25519.to_be_bytes());
-    ks.extend_from_slice(&32u16.to_be_bytes());
-    ks.extend_from_slice(key_share);
+    ks.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    ks.extend_from_slice(&list);
     push_ext(&mut ext, 0x0033, &ks);
     if let Some(q) = quic_params {
         push_ext(&mut ext, 0x0039, q);
