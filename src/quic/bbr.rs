@@ -91,7 +91,8 @@ impl MaxFilter {
     }
 
     fn update(&mut self, v: u64, t: u64) {
-        if self.est[0].0 == 0 || v >= self.est[0].0 || t.saturating_sub(self.est[2].1) > self.window {
+        if self.est[0].0 == 0 || v >= self.est[0].0 || t.saturating_sub(self.est[2].1) > self.window
+        {
             self.reset(v, t);
             return;
         }
@@ -317,7 +318,10 @@ impl Sampler {
         if ack_time <= a0_time {
             return None;
         }
-        let ack_rate = bw_from_delta(self.total_acked - sent.state.total_acked, ack_time - a0_time);
+        let ack_rate = bw_from_delta(
+            self.total_acked - sent.state.total_acked,
+            ack_time - a0_time,
+        );
         let rtt = ack_time.saturating_duration_since(sent.sent_time);
         Some((send_rate.min(ack_rate), rtt, sent.state))
     }
@@ -477,13 +481,21 @@ impl Bbr {
     }
 
     /// `in_flight` is the count before this packet.
-    pub(crate) fn on_sent(&mut self, now: Instant, in_flight: usize, pn: u64, bytes: usize, eliciting: bool) {
+    pub(crate) fn on_sent(
+        &mut self,
+        now: Instant,
+        in_flight: usize,
+        pn: u64,
+        bytes: usize,
+        eliciting: bool,
+    ) {
         self.last_sent = Some(pn);
         self.in_flight = in_flight as u64;
         if in_flight == 0 {
             self.exiting_quiescence = true;
         }
-        self.sampler.on_sent(now, pn, bytes as u64, in_flight as u64, eliciting);
+        self.sampler
+            .on_sent(now, pn, bytes as u64, in_flight as u64, eliciting);
     }
 
     pub(crate) fn cwnd(&self) -> usize {
@@ -555,7 +567,8 @@ impl Bbr {
         if prior < self.target_cwnd(1.0) {
             self.sampler.on_app_limited();
         }
-        let gone: u64 = acked.iter().map(|a| a.1).sum::<u64>() + lost.iter().map(|l| l.1).sum::<u64>();
+        let gone: u64 =
+            acked.iter().map(|a| a.1).sum::<u64>() + lost.iter().map(|l| l.1).sum::<u64>();
         self.in_flight = prior.saturating_sub(gone);
         if let Some(&(last_acked, _)) = acked.last() {
             round_start = self.update_round(last_acked);
@@ -667,7 +680,9 @@ impl Bbr {
             return;
         }
         self.rounds_without_growth += 1;
-        if self.rounds_without_growth >= STARTUP_ROUNDS_WITHOUT_GROWTH || self.exit_startup_on_loss(last) {
+        if self.rounds_without_growth >= STARTUP_ROUNDS_WITHOUT_GROWTH
+            || self.exit_startup_on_loss(last)
+        {
             self.full_bw = true;
         }
     }
@@ -836,7 +851,8 @@ mod tests {
                 link_free = link_free.max(now) + tx;
                 pipe.push_back((pn, MAX_DATAGRAM, link_free + rtt));
                 pn += 1;
-                let gap = Duration::from_nanos(MAX_DATAGRAM as u64 * 1_000_000_000 / b.pacing_rate());
+                let gap =
+                    Duration::from_nanos(MAX_DATAGRAM as u64 * 1_000_000_000 / b.pacing_rate());
                 next_send = next_send.max(now - Duration::from_millis(2)) + gap;
             }
             let mut acked = Vec::new();
@@ -871,7 +887,11 @@ mod tests {
         assert!(bw > rate * 8 / 10 && bw < rate * 12 / 10, "bw {bw}");
         // cwnd ~ 2 x BDP (+ ack height).
         let bdp = rate / 10;
-        assert!(b.cwnd() as u64 >= bdp && (b.cwnd() as u64) < bdp * 4, "cwnd {}", b.cwnd());
+        assert!(
+            b.cwnd() as u64 >= bdp && (b.cwnd() as u64) < bdp * 4,
+            "cwnd {}",
+            b.cwnd()
+        );
     }
 
     #[test]

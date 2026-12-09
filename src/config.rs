@@ -1012,11 +1012,15 @@ mod tests {
             let _l = super::DbLock::acquire(&db2).unwrap();
             tx.send(()).unwrap();
         });
-        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "second writer got in");
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "second writer got in"
+        );
         drop(held);
-        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("lock released");
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("lock released");
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

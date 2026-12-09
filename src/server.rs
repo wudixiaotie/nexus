@@ -434,7 +434,10 @@ const AUTH_BACKOFF_MAX_IPS: usize = 4096;
 
 impl AuthBackoff {
     pub fn blocked(&self, ip: IpAddr, now: std::time::Instant) -> bool {
-        self.map.get(&ip_key(ip)).map(|e| now < e.1).unwrap_or(false)
+        self.map
+            .get(&ip_key(ip))
+            .map(|e| now < e.1)
+            .unwrap_or(false)
     }
 
     pub fn fail(&mut self, ip: IpAddr, now: std::time::Instant) {
@@ -566,9 +569,12 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
         return Ok(());
     };
     let _ip_slot = ip_slot;
-    tokio::time::timeout(FALLBACK_TIMEOUT, serve_fallback(incoming.sock, incoming.prefix, hello, shared))
-        .await
-        .map_err(|_| err!("fallback timeout"))?
+    tokio::time::timeout(
+        FALLBACK_TIMEOUT,
+        serve_fallback(incoming.sock, incoming.prefix, hello, shared),
+    )
+    .await
+    .map_err(|_| err!("fallback timeout"))?
 }
 
 /// Whole-exchange deadline for the decoy page (TLS plus one request).
@@ -940,7 +946,11 @@ async fn pace(pacer: &mut Pacer, bw: &Arc<Bandwidth>, down: bool, n: usize) {
 fn millis() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     // Offset by a day so 0 always reads as "long ago".
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 86_400_000
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 86_400_000
 }
 
 async fn serve_page(alpn: &[u8], mut read: TlsRead, mut write: TlsWrite) -> Result<()> {
@@ -1193,7 +1203,8 @@ impl Hy2Udp {
                     };
                     seen.store(millis(), Ordering::Relaxed);
                     packet_id = packet_id.wrapping_add(1).max(1);
-                    let parts = crate::hy2::fragment_udp(session, packet_id, &addr_owned, &buf[..n]);
+                    let parts =
+                        crate::hy2::fragment_udp(session, packet_id, &addr_owned, &buf[..n]);
                     let mut gone = false;
                     for part in parts {
                         if egress.send(Egress::Datagram(part)).await.is_err() {
@@ -1208,8 +1219,7 @@ impl Hy2Udp {
                 }
                 if let Some(owner) = owner.upgrade() {
                     let mut g = owner.inner.lock().await;
-                    if g
-                        .socks
+                    if g.socks
                         .get(&session)
                         .map(|s| Arc::ptr_eq(&s.sock, &reader))
                         .unwrap_or(false)
@@ -1600,8 +1610,8 @@ fn pool_class() -> Class {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
     use crate::quic::{BytesIn, StreamOut};
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn per_ip_key_groups_ipv6_by_slash64_and_unmaps_v4() {
@@ -1617,13 +1627,17 @@ mod tests {
     #[tokio::test]
     async fn idle_wait_fires_only_after_the_idle_timeout() {
         let old = std::sync::atomic::AtomicU64::new(0);
-        assert!(tokio::time::timeout(Duration::from_millis(200), idle_wait(&old))
-            .await
-            .is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), idle_wait(&old))
+                .await
+                .is_ok()
+        );
         let fresh = std::sync::atomic::AtomicU64::new(millis());
-        assert!(tokio::time::timeout(Duration::from_millis(200), idle_wait(&fresh))
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), idle_wait(&fresh))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1651,7 +1665,11 @@ mod tests {
         let (etx, mut erx) = tokio::sync::mpsc::channel(16);
         let pool = Pool::new(1024 * 1024);
         relay_quic(
-            StreamOut { id: 4, recv: rx, backlog: Default::default() },
+            StreamOut {
+                id: 4,
+                recv: rx,
+                backlog: Default::default(),
+            },
             dest,
             0,
             Vec::new(),
@@ -1690,10 +1708,12 @@ mod tests {
             b.fail(ip, t0);
         }
         assert!(b.blocked(ip, t0 + Duration::from_secs(59)));
-        assert!(!b.blocked(ip, t0 + Duration::from_secs(61)), "capped at 60 s");
+        assert!(
+            !b.blocked(ip, t0 + Duration::from_secs(61)),
+            "capped at 60 s"
+        );
         b.ok(ip);
         assert!(!b.blocked(ip, t0));
         assert!(ct_eq(b"pass", b"pass") && !ct_eq(b"pass", b"pasS") && !ct_eq(b"pass", b"pas"));
     }
-
 }

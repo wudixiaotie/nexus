@@ -23,8 +23,8 @@ use super::frame::{encode_frames, parse_frames, Frame};
 use super::packet::{
     open_datagram, peek_dcid, protect_long, protect_short, short_key_phase, Cid, Level, Opened,
 };
-use super::recovery::{Reordering, 
-    detect_lost, pto_duration, RttEstimate, Sent, Space, MAX_ACK_DELAY,
+use super::recovery::{
+    detect_lost, pto_duration, Reordering, RttEstimate, Sent, Space, MAX_ACK_DELAY,
 };
 use super::{Backlog, BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_UNI_CLIENT};
 
@@ -477,7 +477,9 @@ impl Conn {
             .time_until_send(rate, nbytes, now)
             .unwrap_or(Duration::ZERO);
         let bucket = self.bw.down.time_until(nbytes, now);
-        let wait = own.max(bucket).clamp(Duration::from_millis(1), Duration::from_millis(5));
+        let wait = own
+            .max(bucket)
+            .clamp(Duration::from_millis(1), Duration::from_millis(5));
         self.pace_wait = Some(wait);
     }
 
@@ -739,7 +741,9 @@ impl Conn {
             let (o, d) = space.crypto_pending.swap_remove(pos);
             let e = o + d.len() as u64;
             if e > have {
-                space.crypto_buf.extend_from_slice(&d[(have - o) as usize..]);
+                space
+                    .crypto_buf
+                    .extend_from_slice(&d[(have - o) as usize..]);
             }
         }
     }
@@ -962,7 +966,8 @@ impl Conn {
             // Opening stream N implicitly opens the lower ones (RFC 9000 3.2).
             let send_max = self.send_limit(id);
             for g in self.bidi_next..idx {
-                self.streams.insert(g * 4, fresh_stream(send_max, self.stream_cap));
+                self.streams
+                    .insert(g * 4, fresh_stream(send_max, self.stream_cap));
             }
             self.bidi_next = idx + 1;
         }
@@ -1076,9 +1081,17 @@ impl Conn {
             let (tx, rx) = mpsc::channel(64);
             let backlog = Arc::new(Backlog::default());
             let kind = if id % 4 == 0 {
-                Ingress::Bidi(StreamOut { id, recv: rx, backlog: Arc::clone(&backlog) })
+                Ingress::Bidi(StreamOut {
+                    id,
+                    recv: rx,
+                    backlog: Arc::clone(&backlog),
+                })
             } else {
-                Ingress::Uni(StreamOut { id, recv: rx, backlog: Arc::clone(&backlog) })
+                Ingress::Uni(StreamOut {
+                    id,
+                    recv: rx,
+                    backlog: Arc::clone(&backlog),
+                })
             };
             // The receiver must be handed to the app before data.
             if self.app_ingress.try_send(kind).is_err() {
@@ -1170,9 +1183,17 @@ impl Conn {
             let (tx, rx) = mpsc::channel(64);
             let backlog = Arc::new(Backlog::default());
             let kind = if id % 4 == 0 {
-                Ingress::Bidi(StreamOut { id, recv: rx, backlog: Arc::clone(&backlog) })
+                Ingress::Bidi(StreamOut {
+                    id,
+                    recv: rx,
+                    backlog: Arc::clone(&backlog),
+                })
             } else {
-                Ingress::Uni(StreamOut { id, recv: rx, backlog: Arc::clone(&backlog) })
+                Ingress::Uni(StreamOut {
+                    id,
+                    recv: rx,
+                    backlog: Arc::clone(&backlog),
+                })
             };
             if self.app_ingress.try_send(kind).is_err() {
                 self.rewind_deliver(id, &deliver, fin_now);
@@ -1294,7 +1315,9 @@ impl Conn {
         let done: Vec<u64> = self
             .streams
             .iter()
-            .filter(|(id, st)| **id % 4 == 0 && st.fin_recv && st.recv_buf.is_empty() && st.fin_sent)
+            .filter(|(id, st)| {
+                **id % 4 == 0 && st.fin_recv && st.recv_buf.is_empty() && st.fin_sent
+            })
             .map(|(id, _)| *id)
             .collect();
         if done.is_empty() {
@@ -1819,7 +1842,16 @@ impl Conn {
             protect_short(&keys, &self.peer_cid, pn, 2, &payload, self.key_phase)
         } else {
             let tb = if level == Level::Initial { 0 } else { 2 };
-            protect_long(&keys, tb, &self.peer_cid, self.scid.as_slice(), &[], pn, 2, &payload)
+            protect_long(
+                &keys,
+                tb,
+                &self.peer_cid,
+                self.scid.as_slice(),
+                &[],
+                pn,
+                2,
+                &payload,
+            )
         }
         .ok()?;
         self.spaces[level as usize].next_pn = pn + 1;
@@ -1837,7 +1869,10 @@ impl Conn {
                 frames.push(ack);
                 self.spaces[level as usize].ack_sent();
             }
-        } else if level == Level::App && self.spaces[2].ack_deadline.is_some() && !self.sendq.is_empty() {
+        } else if level == Level::App
+            && self.spaces[2].ack_deadline.is_some()
+            && !self.sendq.is_empty()
+        {
             // Data is going out anyway: piggyback the delayed ACK.
             if let Some(ack) = self.spaces[2].ack_frame(now) {
                 frames.push(ack);
@@ -2479,7 +2514,13 @@ mod tests {
         let keys = [None, None, conn.server_ap_keys.clone()];
         let opened = super::open_datagram(&pkts[0], &keys, &[0, 0, 0], 8).unwrap();
         let frames = super::parse_frames(&opened[0].payload).unwrap();
-        assert!(matches!(frames[0], Frame::Close { code: 0x0a, app: false }));
+        assert!(matches!(
+            frames[0],
+            Frame::Close {
+                code: 0x0a,
+                app: false
+            }
+        ));
         assert!(conn.sendq.is_empty(), "nothing else goes out once closing");
         assert!(conn.drain_output().is_empty());
         assert!(!conn.closed);
@@ -2598,7 +2639,10 @@ mod tests {
             .count();
         assert_eq!(n, 2, "a PTO resends the two oldest packets");
         let d2 = conn.next_timeout().unwrap();
-        assert!(d2 >= deadline + Duration::from_millis(1500), "backoff doubles");
+        assert!(
+            d2 >= deadline + Duration::from_millis(1500),
+            "backoff doubles"
+        );
     }
 
     #[test]
@@ -2614,7 +2658,10 @@ mod tests {
         let base = conn.pool.used();
         conn.enqueue_stream(4, vec![1u8; 2000], false);
         let _ = conn.drain_output();
-        assert!(conn.pool.used() >= base + 2000, "held bytes are not charged");
+        assert!(
+            conn.pool.used() >= base + 2000,
+            "held bytes are not charged"
+        );
         let hi = conn.spaces[2].next_pn - 1;
         conn.on_ack(super::Level::App, &[(0, hi)], 0);
         assert_eq!(conn.pool.used(), base, "acked bytes were not released");
@@ -2626,11 +2673,15 @@ mod tests {
         let certs = no_certs();
         let pkt = client_1rtt(&conn, 5, &[Frame::Ping]);
         let to: std::net::SocketAddr = "10.0.0.9:4444".parse().unwrap();
-        conn.rtt.update(Duration::from_millis(5), Duration::ZERO, None);
+        conn.rtt
+            .update(Duration::from_millis(5), Duration::ZERO, None);
         conn.input_from(&pkt, to, &certs).await.unwrap();
         assert_eq!(conn.peer, to);
         assert!(!conn.rtt.has_sample, "RTT of the old path was kept");
-        assert!(conn.sendq.iter().any(|f| matches!(f, Frame::PathChallenge(_))));
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::PathChallenge(_))));
         // An older packet from yet another address does not move it back.
         let old = client_1rtt(&conn, 2, &[Frame::Ping]);
         let other: std::net::SocketAddr = "10.0.0.7:1".parse().unwrap();
@@ -2653,15 +2704,25 @@ mod tests {
         ok.extend(tp(0x01, &[0x53, 0x88]));
         conn.parse_peer_params(Some(&ok)).unwrap();
         assert_eq!(conn.idle_timeout, Duration::from_millis(5000));
-        assert!(conn.parse_peer_params(Some(&tp(0x0f, &[9; 8]))).is_err(), "isrc mismatch");
-        assert!(conn.parse_peer_params(Some(&tp(0x01, &[1]))).is_err(), "isrc missing");
-        for bad in [tp(0x03, &[0x44, 0x00]), tp(0x0a, &[21]), tp(0x0b, &[0x80, 0, 0x40, 0]), tp(0x00, &[1])] {
+        assert!(
+            conn.parse_peer_params(Some(&tp(0x0f, &[9; 8]))).is_err(),
+            "isrc mismatch"
+        );
+        assert!(
+            conn.parse_peer_params(Some(&tp(0x01, &[1]))).is_err(),
+            "isrc missing"
+        );
+        for bad in [
+            tp(0x03, &[0x44, 0x00]),
+            tp(0x0a, &[21]),
+            tp(0x0b, &[0x80, 0, 0x40, 0]),
+            tp(0x00, &[1]),
+        ] {
             let mut b = isrc.clone();
             b.extend(bad);
             assert!(conn.parse_peer_params(Some(&b)).is_err());
         }
     }
-
 
     #[test]
     fn a_reordering_path_raises_the_loss_thresholds_instead_of_resending_everything() {
@@ -2685,7 +2746,9 @@ mod tests {
         let _ = conn.drain_output();
         let top = conn.spaces[2].next_pn - 1;
         conn.on_ack(super::Level::App, &[(top, top)], 0);
-        assert_eq!(conn.lost_pkts, lost, "no new losses within the learned reordering");
+        assert_eq!(
+            conn.lost_pkts, lost,
+            "no new losses within the learned reordering"
+        );
     }
-
 }
