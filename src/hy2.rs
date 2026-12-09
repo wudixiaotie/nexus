@@ -22,6 +22,38 @@ pub struct TcpRequest {
     pub consumed: usize,
 }
 
+/// Fields of a Hysteria 2 auth request (an HTTP/3 POST /auth).
+pub struct AuthRequest<'a> {
+    pub is_auth: bool,
+    pub name: &'a [u8],
+    pub pass: &'a [u8],
+    /// Hysteria-CC-RX: the client's receive rate in bytes/s; 0 when absent,
+    /// unparsable, or "auto".
+    pub cc_rx: u64,
+}
+
+/// Pick the auth fields out of request headers. "user:pass" splits at the
+/// first ':'; a value without one is all name.
+pub fn auth_request(headers: &[crate::hpack::Header]) -> AuthRequest<'_> {
+    let h = |n: &str| crate::hpack::header(headers, n);
+    let is_auth = h(":method") == Some(b"POST") && h(":path") == Some(b"/auth");
+    let authz = h("hysteria-auth").unwrap_or(b"");
+    let (name, pass) = match authz.iter().position(|&b| b == b':') {
+        Some(i) => (&authz[..i], &authz[i + 1..]),
+        None => (authz, &b""[..]),
+    };
+    let cc_rx = std::str::from_utf8(h("hysteria-cc-rx").unwrap_or(b"0"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    AuthRequest {
+        is_auth,
+        name,
+        pass,
+        cc_rx,
+    }
+}
+
 pub fn encode_tcp_response(status: u8, message: &str, padding: &[u8]) -> Vec<u8> {
     let mut o = Vec::new();
     o.push(status);

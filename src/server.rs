@@ -1376,11 +1376,8 @@ async fn hy2_bidi(
             return Err(err!("h3 headers"));
         }
     };
-    let method = crate::hpack::header(&headers.headers, ":method").unwrap_or(b"");
-    let path = crate::hpack::header(&headers.headers, ":path").unwrap_or(b"");
-    let authz = crate::hpack::header(&headers.headers, "hysteria-auth").unwrap_or(b"");
-    let cc = crate::hpack::header(&headers.headers, "hysteria-cc-rx").unwrap_or(b"0");
-    let is_auth = method == b"POST" && path == b"/auth";
+    let req = crate::hy2::auth_request(&headers.headers);
+    let is_auth = req.is_auth;
     let now = std::time::Instant::now();
     let backing_off = is_auth
         && !authed.load(Ordering::Acquire)
@@ -1391,10 +1388,7 @@ async fn hy2_bidi(
             .unwrap_or(false);
     let ok = is_auth && !backing_off && {
         // Constant-time on both fields, and every user is compared (M6).
-        let (name, pass) = match authz.iter().position(|&b| b == b':') {
-            Some(i) => (&authz[..i], &authz[i + 1..]),
-            None => (&authz[..], &b""[..]),
-        };
+        let (name, pass) = (req.name, req.pass);
         let users = shared.users.read().await;
         let mut hit = false;
         for u in users.iter() {
@@ -1422,7 +1416,7 @@ async fn hy2_bidi(
                     *udp.permit.lock().await = Some(p);
                 }
                 let id = stream.id;
-                let declared: u64 = String::from_utf8_lossy(cc).parse().unwrap_or(0);
+                let declared = req.cc_rx;
                 egress.send(Egress::Rate(declared)).await.ok();
                 let pad: String = util::random::<12>()
                     .iter()
