@@ -22,11 +22,31 @@ pub struct TcpRequest {
     pub consumed: usize,
 }
 
+/// True if the Hysteria-Auth value authenticates one of `users`, given as
+/// (name, password). Accepted forms: `user:password`, or the bare password
+/// (what a client sends when its URI userinfo is only the password). Every
+/// user is compared, in constant time per field.
+pub fn auth_ok<'a>(
+    req: &AuthRequest<'_>,
+    users: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    let mut hit = false;
+    for (name, pass) in users {
+        let m = crate::util::ct_eq(name.as_bytes(), req.name)
+            & crate::util::ct_eq(pass.as_bytes(), req.pass);
+        let bare = crate::util::ct_eq(pass.as_bytes(), req.authz);
+        hit |= m | bare;
+    }
+    hit
+}
+
 /// Fields of a Hysteria 2 auth request (an HTTP/3 POST /auth).
 pub struct AuthRequest<'a> {
     pub is_auth: bool,
     pub name: &'a [u8],
     pub pass: &'a [u8],
+    /// The whole Hysteria-Auth value, before splitting at ':'.
+    pub authz: &'a [u8],
     /// Hysteria-CC-RX: the client's receive rate in bytes/s; 0 when absent,
     /// unparsable, or "auto".
     pub cc_rx: u64,
@@ -50,6 +70,7 @@ pub fn auth_request(headers: &[crate::hpack::Header]) -> AuthRequest<'_> {
         is_auth,
         name,
         pass,
+        authz,
         cc_rx,
     }
 }
@@ -315,6 +336,32 @@ pub fn split_host_port(addr: &str) -> Result<(&str, u16)> {
 
 #[cfg(test)]
 mod tests {
+
+    fn auth_headers(auth: &str) -> Vec<crate::hpack::Header> {
+        vec![
+            (b":method".to_vec(), b"POST".to_vec()),
+            (b":path".to_vec(), b"/auth".to_vec()),
+            (b"hysteria-auth".to_vec(), auth.as_bytes().to_vec()),
+        ]
+    }
+
+    #[test]
+    fn auth_accepts_user_colon_password_and_bare_password() {
+        let users = [("alice", "pw-alice"), ("bob", "pw-bob")];
+        for (auth, ok) in [
+            ("alice:pw-alice", true),
+            ("pw-alice", true),
+            ("bob:pw-bob", true),
+            ("pw-bob", true),
+            ("alice:pw-bob", false),
+            ("alice", false),
+            ("", false),
+            ("pw-alic", false),
+        ] {
+            let h = auth_headers(auth);
+            assert_eq!(auth_ok(&auth_request(&h), users), ok, "{auth:?}");
+        }
+    }
     use super::*;
 
     #[test]

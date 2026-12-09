@@ -1398,14 +1398,11 @@ async fn hy2_bidi(
             .unwrap_or(false);
     let ok = is_auth && !backing_off && {
         // Constant-time on both fields, and every user is compared (M6).
-        let (name, pass) = (req.name, req.pass);
         let users = shared.users.read().await;
-        let mut hit = false;
-        for u in users.iter() {
-            let m = ct_eq(u.name.as_bytes(), name) & ct_eq(u.password.as_bytes(), pass);
-            hit |= m;
-        }
-        hit
+        crate::hy2::auth_ok(
+            &req,
+            users.iter().map(|u| (u.name.as_str(), u.password.as_str())),
+        )
     };
     if is_auth && !backing_off {
         if let Ok(mut b) = shared.auth_fail.lock() {

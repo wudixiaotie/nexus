@@ -624,7 +624,7 @@ pub fn cmd_gen_reality(path: &Path, force: bool) -> Result<()> {
     if cfg.reality_sk.is_some() && !force {
         println!("reality already set");
         if let Some(pk) = cfg.reality_public() {
-            println!("public_key {}", hex_encode(&pk));
+            println!("public_key {}", crate::util::b64url_encode(&pk));
         }
         if let Some(sid) = cfg.short_id {
             println!("short_id {}", hex_encode(&sid));
@@ -636,7 +636,7 @@ pub fn cmd_gen_reality(path: &Path, force: bool) -> Result<()> {
     cfg.reality_sk = Some(sk);
     cfg.short_id = Some(sid);
     cfg.store(path)?;
-    println!("public_key {}", hex_encode(&pk));
+    println!("public_key {}", crate::util::b64url_encode(&pk));
     println!("short_id {}", hex_encode(&sid));
     Ok(())
 }
@@ -891,6 +891,11 @@ fn r3(k: &str, v: String, n: &str) -> (String, String, String) {
 }
 
 pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
+    print!("{}", show_text(path, reveal)?);
+    Ok(())
+}
+
+pub fn show_text(path: &Path, reveal: bool) -> Result<String> {
     let cfg = Config::load(path)?;
     let mut out = String::new();
 
@@ -970,7 +975,10 @@ pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
     let rows = vec![
         r3(
             "公钥 public key",
-            secret(cfg.reality_public().map(|pk| hex_encode(&pk))),
+            secret(
+                cfg.reality_public()
+                    .map(|pk| crate::util::b64url_encode(&pk)),
+            ),
             "填到客户端 pbk",
         ),
         r3(
@@ -1107,7 +1115,7 @@ pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
             8
         };
         out.push_str(&format!(
-            "用户（UUID 用于 VLESS，密码用于 Hysteria2）\n  {}  {}  {}\n",
+            "用户（UUID 用于 VLESS；Hy2 客户端 auth 填密码）\n  {}  {}  {}\n",
             pad("名字", nw),
             pad("UUID", uw),
             "密码"
@@ -1132,9 +1140,9 @@ pub fn cmd_show(path: &Path, reveal: bool) -> Result<()> {
         }
     }
 
-    print!("{}", out.trim_end_matches('\n'));
-    println!();
-    Ok(())
+    let mut out = out.trim_end_matches('\n').to_string();
+    out.push('\n');
+    Ok(out)
 }
 
 fn load_or_empty(path: &Path) -> Result<Config> {
@@ -1230,5 +1238,42 @@ mod tests {
             .expect("lock released");
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_reveal_prints_full_client_credentials() {
+        let dir = std::env::temp_dir().join(format!("nexus-show-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nexus.db");
+        cmd_set_domain(&path, "example.com").unwrap();
+        cmd_gen_reality(&path, false).unwrap();
+        cmd_gen_user(&path, "alice", false).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        let pk = crate::util::b64url_encode(&cfg.reality_public().unwrap());
+        let sid = hex_encode(&cfg.short_id.unwrap());
+        let uuid = uuid_format(&cfg.users[0].uuid);
+        let pw = cfg.users[0].password.clone();
+        assert_eq!(pk.len(), 43, "xray/sing-box public key is 43 chars");
+        assert!(pk
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+
+        let r = show_text(&path, true).unwrap();
+        assert!(r.contains(&pk), "full base64url public key");
+        assert!(r.contains(&sid));
+        assert!(r.contains(&uuid));
+        assert!(r.contains(&pw));
+        assert!(!r.contains('…'), "no ellipsis");
+        assert!(!r.contains("://"), "no client links");
+        assert!(!r.contains("私钥 private key"));
+        let sk = hex_encode(&cfg.reality_sk.unwrap());
+        assert!(!r.contains(&sk), "private key never printed");
+
+        let p = show_text(&path, false).unwrap();
+        for secret in [&pk, &sid, &uuid, &pw] {
+            assert!(!p.contains(secret.as_str()), "hidden without --reveal");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
