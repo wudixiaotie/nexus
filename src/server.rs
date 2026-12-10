@@ -1248,6 +1248,8 @@ struct Hy2Udp {
     shared: Arc<Shared>,
     inner: Mutex<Hy2UdpInner>,
     permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    /// Per-user count of this client connection (stats 连接 table).
+    client_guard: Mutex<Option<stats::Hy2ClientGuard>>,
     /// QUIC peer address, for the access log.
     peer: SocketAddr,
     /// The user this QUIC connection authenticated as. Set once, before the
@@ -1290,6 +1292,7 @@ impl Hy2Udp {
                 socks: std::collections::HashMap::new(),
             }),
             permit: Mutex::new(None),
+            client_guard: Mutex::new(None),
         }
     }
 
@@ -1628,6 +1631,11 @@ async fn hy2_bidi(
                     }
                 }
                 if !authed.swap(true, Ordering::AcqRel) {
+                    // Count this client connection for its user too, for the
+                    // 连接 table; both live until the QUIC connection ends.
+                    if let Some(m) = udp.user() {
+                        *udp.client_guard.lock().await = Some(m.open_hy2_client(udp.peer));
+                    }
                     *udp.permit.lock().await = Some(p);
                 }
                 let id = stream.id;

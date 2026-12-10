@@ -78,7 +78,7 @@ Client-initiated QUIC unidirectional streams are limited to three: the HTTP/3 co
 
 Access log and per-user accounting. Every proxied connection writes two INFO lines to the log: `conn open proto=vless|hy2|hy2-udp user=NAME src=IP:PORT dst=HOST:PORT` when the outbound connection is up (the target is the domain the client sent, or the IP), and `conn close ... dur=SECONDS up=BYTES down=BYTES` when it ends. A Hysteria2 UDP tunnel logs once per session, not per datagram. A target that could not be reached logs `conn fail ... err=...`. The log therefore records which sites each user visits; it is rotated like before (32 MiB, one old generation).
 
-Payload bytes (up = client to server, down = server to client) are counted per user in atomic counters, rolled into hourly buckets once a minute, and written to `<db>.traffic` (same style as the database: magic, checksum, atomic rename) only when something changed, and again on SIGTERM/SIGINT. Buckets older than 30 days are dropped. A crash loses at most the last minute. The same process answers `nexus stat` on a mode-0600 unix socket `<db>.sock` in the data directory, so the CLI has to run as root (or the daemon's user). `nexus stat` shows, per user: VLESS connection count, Hysteria2 connection count (TCP streams plus UDP sessions), source IPs, and up/down/total for the last 24 hours and 30 days, from hourly buckets (24 h is the last 24 hour-buckets, the current one included). Without the daemon it prints the saved history and says the daemon is not running. A user with zero VLESS and Hy2 connections is offline; the daemon table counts online users (at least one active proxied connection). It never prints passwords, UUIDs or links. The output is three box-drawing tables (daemon status, connections, traffic); with the daemon stopped the connections table is left out. The daemon table also has a short resource summary: process RSS against the memory ceiling (`limit ceiling`, default 200 MiB) and the buffer-pool ledger used/budget; the payload rate up/down over the last 10 seconds (sampled once a second by the daemon) against the configured bandwidth; the session caps (see below); and the certificate's remaining days plus the result and UTC time of the latest ACME attempt (a failed attempt adds a 失败原因 row with the short error). Limits are written in full-width parentheses as （上限 …）, with the percentage used for memory and the buffer pool, and rates use Mbps, so no `/` appears. With the daemon stopped, the daemon table keeps only the 状态 and 证书 groups. Both certificate rows come from the database, so they read the same whether or not the daemon runs. 上次续期 reads 从未续期 only on a fresh install that has no certificate and no attempt on record:
+Payload bytes (up = client to server, down = server to client) are counted per user in atomic counters, rolled into hourly buckets once a minute, and written to `<db>.traffic` (same style as the database: magic, checksum, atomic rename) only when something changed, and again on SIGTERM/SIGINT. Buckets older than 30 days are dropped. A crash loses at most the last minute. The same process answers `nexus stat` on a mode-0600 unix socket `<db>.sock` in the data directory, so the CLI has to run as root (or the daemon's user). `nexus stat` shows, per user: VLESS 代理 count, Hy2 代理 count (TCP streams plus UDP sessions), Hy2 客户端 count, source IPs, and up/down/total for the last 24 hours and 30 days, from hourly buckets (24 h is the last 24 hour-buckets, the current one included). Without the daemon it prints the saved history and says the daemon is not running. A user with zero VLESS and Hy2 connections is offline; the daemon table counts online users (at least one active proxied connection). It never prints passwords, UUIDs or links. The output is three box-drawing tables (daemon status, connections, traffic); with the daemon stopped the connections table is left out. The daemon table also has a short resource summary: process RSS against the memory ceiling (`limit ceiling`, default 200 MiB) and the buffer-pool ledger used/budget; the payload rate up/down over the last 10 seconds (sampled once a second by the daemon) against the configured bandwidth; the session caps (see below); and the certificate's remaining days plus the result and UTC time of the latest ACME attempt (a failed attempt adds a 失败原因 row with the short error). Limits are written in full-width parentheses as （上限 …）, with the percentage used for memory and the buffer pool, and rates use Mbps, so no `/` appears. With the daemon stopped, the daemon table keeps only the 状态 and 证书 groups. Both certificate rows come from the database, so they read the same whether or not the daemon runs. 上次续期 reads 从未续期 only on a fresh install that has no certificate and no attempt on record:
 
 ```
 守护进程
@@ -89,9 +89,9 @@ Payload bytes (up = client to server, down = server to client) are counted per u
 │ 内存       │ 14.3 MiB（上限 200 MiB，7%）          │
 │ 缓冲池     │ 0 B（上限 96 MiB，0%）                │
 ├────────────┼───────────────────────────────────────┤
-│ VLESS 连接 │ 3（上限 1200，0%，峰值 9）            │
-│ Hy2 客户端 │ 2（上限 300，1%，峰值 4）             │
+│ VLESS 代理 │ 3（上限 1200，0%，峰值 9）            │
 │ Hy2 代理   │ 12 个（每客户端上限 64 TCP、256 UDP） │
+│ Hy2 客户端 │ 2（上限 300，1%，峰值 4）             │
 ├────────────┼───────────────────────────────────────┤
 │ 上行速率   │ 1.2 Mbps（上限 300 Mbps）             │
 │ 下行速率   │ 18.6 Mbps（上限 300 Mbps）            │
@@ -101,12 +101,12 @@ Payload bytes (up = client to server, down = server to client) are counted per u
 └────────────┴───────────────────────────────────────┘
 
 连接
-┌─────────┬───────┬─────┬──────────────────┐
-│ 用户    │ VLESS │ Hy2 │ 来源 IP          │
-├─────────┼───────┼─────┼──────────────────┤
-│ alice │     0 │  12 │ 198.51.100.10×12 │
-│ bob   │     0 │   0 │                  │
-└─────────┴───────┴─────┴──────────────────┘
+┌─────────┬────────────┬──────────┬────────────┬──────────────────┐
+│ 用户    │ VLESS 代理 │ Hy2 代理 │ Hy2 客户端 │ 来源 IP          │
+├─────────┼────────────┼──────────┼────────────┼──────────────────┤
+│ alice │          0 │       12 │          2 │ 198.51.100.10×12 │
+│ bob   │          0 │        0 │          0 │                  │
+└─────────┴────────────┴──────────┴────────────┴──────────────────┘
 
 流量
 ┌─────────┬────────────────────────────────┬────────────────────────────────┐
@@ -150,11 +150,13 @@ Outbound connections are refused when the address is local, special-purpose, or 
 
 The memory plan (`src/limit.rs`) sizes two global caps from the memory left after the buffer pool (or from `limit sessions`): `vless_sessions` and `hy2_sessions`. Both are semaphores the daemon holds for the life of a session.
 
-- **VLESS 连接** counts VLESS sessions: one per Reality TCP connection that passed authentication. That is the same number as the VLESS column of the connections table. At the cap a new authenticated connection is closed.
-- **Hy2 客户端** counts authenticated Hysteria2 QUIC connections, one per client connection after a good `/auth`. At the cap, `/auth` is refused.
-- **Hy2 代理** is the total of proxied TCP streams and UDP sessions over all Hy2 clients, the same number as the Hy2 column of the connections table. It has no global cap. Each QUIC connection may have at most 64 open streams (`MAX_STREAMS`, raised as streams finish) and 256 UDP sessions.
+- **VLESS 代理** counts VLESS proxies: one per Reality TCP connection that passed authentication. That is the same number as the VLESS 代理 column of the connections table. At the cap a new authenticated connection is closed.
+- **Hy2 客户端** counts authenticated Hysteria2 QUIC client connections (devices), one per connection after a good `/auth`. At the cap, `/auth` is refused.
+- **Hy2 代理** is the total of proxied TCP streams and UDP sessions over all Hy2 clients, the same number as the Hy2 代理 column of the connections table. It has no global cap. Each QUIC connection may have at most 64 open streams (`MAX_STREAMS`, raised as streams finish) and 256 UDP sessions.
 
 The VLESS and Hy2 client rows show the current count, the cap, the share used and the peak since the daemon started, for example `3（上限 1200，0%，峰值 9）`. The values come over the control socket as six extra fields at the end of the `R` line, which older CLIs ignore. A daemon older than 0.4.0 does not send them, so the rows are left out, as they are when the daemon is stopped.
+
+`nexus stat` uses two terms. **代理** is one proxied request that is open now: a VLESS session, or a Hy2 TCP stream or UDP session. **客户端** is a Hy2 QUIC client connection, that is one device. The 连接 table has one column for each: 用户 | VLESS 代理 | Hy2 代理 | Hy2 客户端 | 来源 IP. The 来源 IP column lists each source address with ×N, where N is the user's 代理 (VLESS and Hy2) plus Hy2 客户端 from that address, so an idle Hy2 client with no open proxy still shows up. The per-user Hy2 client count travels on its own `C\t<user>\t<count>` lines after the `U` lines, so a CLI older than 0.4.1 (which rejects a `U` line that is not ten fields) still reads the reply, and a daemon older than 0.4.1 sends no `C` line, which reads as 0.
 
 ### The latest ACME attempt
 
