@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn the_longest_silent_connection_is_evicted_when_past_the_threshold() {
         let d = Devices::new(3);
-        let mut devs = vec![dev(100_000), dev(60_000), dev(99_000)];
+        let mut devs = [dev(100_000), dev(60_000), dev(99_000)];
         let _guards: Vec<_> = devs
             .iter()
             .enumerate()
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn nobody_is_evicted_while_every_connection_is_heartbeating() {
         let d = Devices::new(2);
-        let mut devs = vec![dev(100_000), dev(100_000)];
+        let mut devs = [dev(100_000), dev(100_000)];
         let _g: Vec<_> = (0..2)
             .map(|i| match admit(&d, "a", i, &devs[i as usize], 100_000) {
                 Admission::Granted(g, _) => g,
@@ -327,7 +327,7 @@ mod tests {
     fn eviction_sends_an_application_close_not_a_transport_error() {
         // 0x107 is H3_EXCESSIVE_LOAD, distinct from H3_NO_ERROR (0x100) and
         // from every QUIC transport code (< 0x100).
-        assert!(DEVICE_LIMIT_CODE >= 0x100 && DEVICE_LIMIT_CODE != 0x100);
+        const { assert!(DEVICE_LIMIT_CODE > 0x100) };
         assert_eq!(DEVICE_LIMIT_CODE, 0x107);
         const { assert!(EVICT_SILENCE_MS > 2 * 10_000 - 1) };
         const { assert!(EVICT_SILENCE_MS < 30_000) };
