@@ -206,6 +206,23 @@ fn be64(b: &[u8]) -> u64 {
 
 /// One per configured user. The byte counters hold what has not been rolled
 /// into [`History`] yet.
+/// Live counts of one user from one source IP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IpUse {
+    /// VLESS 代理 (proxied TCP connections).
+    pub vless: u32,
+    /// Hy2 代理 (streams plus UDP sessions).
+    pub hy2: u32,
+    /// Hy2 客户端 (QUIC connections).
+    pub clients: u32,
+}
+
+impl IpUse {
+    pub fn total(&self) -> u32 {
+        self.vless + self.hy2 + self.clients
+    }
+}
+
 pub struct UserMeter {
     pub name: String,
     up: AtomicU64,
@@ -215,7 +232,7 @@ pub struct UserMeter {
     /// before the outbound connect so a burst cannot overshoot the cap.
     vless_slots: AtomicU32,
     hy2: AtomicU32,
-    ips: Mutex<HashMap<IpAddr, u32>>,
+    ips: Mutex<HashMap<IpAddr, IpUse>>,
     /// Hy2 QUIC client connections (devices) authenticated as this user.
     hy2_clients: AtomicU32,
     /// Monotonic payload totals (never rolled), for the real-time rate.
@@ -261,12 +278,15 @@ impl UserMeter {
         };
         counter.fetch_add(1, Ordering::Relaxed);
         let ip = peer.ip().to_canonical();
-        *self
-            .ips
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(ip)
-            .or_insert(0) += 1;
+        {
+            let mut ips = self.ips.lock().unwrap_or_else(|p| p.into_inner());
+            let e = ips.entry(ip).or_default();
+            if proto == Proto::Vless {
+                e.vless += 1;
+            } else {
+                e.hy2 += 1;
+            }
+        }
         let conn = Conn {
             meter: Arc::clone(self),
             proto,
@@ -314,12 +334,12 @@ impl UserMeter {
     pub fn open_hy2_client(self: &Arc<Self>, peer: SocketAddr) -> Hy2ClientGuard {
         self.hy2_clients.fetch_add(1, Ordering::Relaxed);
         let ip = peer.ip().to_canonical();
-        *self
-            .ips
+        self.ips
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(ip)
-            .or_insert(0) += 1;
+            .or_default()
+            .clients += 1;
         Hy2ClientGuard {
             meter: Arc::clone(self),
             ip,
@@ -345,15 +365,15 @@ impl UserMeter {
         );
     }
 
-    fn live(&self) -> (u32, u32, Vec<(IpAddr, u32)>) {
-        let mut ips: Vec<(IpAddr, u32)> = self
+    fn live(&self) -> (u32, u32, Vec<(IpAddr, IpUse)>) {
+        let mut ips: Vec<(IpAddr, IpUse)> = self
             .ips
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .map(|(a, n)| (*a, *n))
             .collect();
-        ips.sort();
+        ips.sort_by_key(|(a, _)| *a);
         (
             self.vless.load(Ordering::Relaxed),
             self.hy2.load(Ordering::Relaxed),
@@ -385,8 +405,8 @@ impl Drop for Hy2ClientGuard {
         self.meter.hy2_clients.fetch_sub(1, Ordering::Relaxed);
         let mut ips = self.meter.ips.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(n) = ips.get_mut(&self.ip) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
+            n.clients = n.clients.saturating_sub(1);
+            if n.total() == 0 {
                 ips.remove(&self.ip);
             }
         }
@@ -431,8 +451,13 @@ impl Drop for Conn {
         let ip = self.peer.ip().to_canonical();
         let mut ips = self.meter.ips.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(n) = ips.get_mut(&ip) {
-            *n -= 1;
-            if *n == 0 {
+            let c = if self.proto == Proto::Vless {
+                &mut n.vless
+            } else {
+                &mut n.hy2
+            };
+            *c = c.saturating_sub(1);
+            if n.total() == 0 {
                 ips.remove(&ip);
             }
         }
@@ -484,8 +509,10 @@ pub struct UserRow {
     pub name: String,
     pub vless: u32,
     pub hy2: u32,
-    /// Source IPs with their count of 代理 plus Hy2 客户端.
-    pub ips: Vec<(IpAddr, u32)>,
+    /// Source IPs with their own VLESS 代理, Hy2 代理 and Hy2 客户端 counts,
+    /// sorted by address. An all-zero entry is an IP a daemon older than
+    /// 0.6.0 reported without the split.
+    pub ips: Vec<(IpAddr, IpUse)>,
     /// Hy2 client connections (QUIC connections) of this user.
     pub hy2_clients: u32,
     pub h24: Pair,
@@ -901,6 +928,20 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
         if let Some(m) = res.vless_mem_cap {
             s.pop();
             s.push_str(&format!("\t{m}\n"));
+            // v0.6.0: from the 18th field on, one field per online user,
+            // `name|ip=vless/hy2/clients,ip=...`. Every older reader takes
+            // the first nine to seventeen fields and ignores the rest, so no
+            // new line type is needed (v0.5.0 and older reject those).
+            for r in rows.iter().filter(|r| !r.ips.is_empty()) {
+                let list = r
+                    .ips
+                    .iter()
+                    .map(|(a, u)| format!("{a}={}/{}/{}", u.vless, u.hy2, u.clients))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                s.pop();
+                s.push_str(&format!("\t{}|{list}\n", r.name));
+            }
         }
     }
     if !res.version.is_empty() {
@@ -912,7 +953,7 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
         } else {
             r.ips
                 .iter()
-                .map(|(a, n)| format!("{a}={n}"))
+                .map(|(a, n)| format!("{a}={}", n.total()))
                 .collect::<Vec<_>>()
                 .join(",")
         };
@@ -939,6 +980,8 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
     }
     let mut rows: Vec<UserRow> = Vec::new();
     let mut res = None;
+    // Per-IP detail from the trailing fields of the `R` line.
+    let mut detail: Vec<(String, Vec<(IpAddr, IpUse)>)> = Vec::new();
     for line in lines {
         let f: Vec<&str> = line.split('\t').collect();
         let num = |s: &str| s.parse::<u64>().map_err(|_| err!("bad number in stats"));
@@ -985,6 +1028,13 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                     None
                 },
             });
+            for part in f.iter().skip(17) {
+                // A malformed detail field only costs the split; the rest of
+                // the reply is still good.
+                if let Some(d) = parse_ip_detail(part) {
+                    detail.push(d);
+                }
+            }
             continue;
         }
         if f.len() == 2 && f[0] == "V" {
@@ -1023,10 +1073,10 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
         if f[5] != "-" {
             for part in f[5].split(',') {
                 let (a, n) = part.split_once('=').ok_or_else(|| err!("bad ip entry"))?;
-                ips.push((
-                    a.parse::<IpAddr>().map_err(|_| err!("bad ip in stats"))?,
-                    n.parse::<u32>().map_err(|_| err!("bad count in stats"))?,
-                ));
+                // The total only; the split comes from the `R` line below.
+                n.parse::<u32>().map_err(|_| err!("bad count in stats"))?;
+                let ip = a.parse::<IpAddr>().map_err(|_| err!("bad ip in stats"))?;
+                ips.push((ip, IpUse::default()));
             }
         }
         rows.push(UserRow {
@@ -1040,7 +1090,30 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
             d30: (num(f[8])?, num(f[9])?),
         });
     }
+    for (name, list) in detail {
+        if let Some(r) = rows.iter_mut().find(|r| r.name == name) {
+            r.ips = list;
+        }
+    }
     Ok((rows, res))
+}
+
+/// One `name|ip=vless/hy2/clients,...` field of the `R` line.
+fn parse_ip_detail(part: &str) -> Option<(String, Vec<(IpAddr, IpUse)>)> {
+    let (name, list) = part.rsplit_once('|')?;
+    let mut ips = Vec::new();
+    for item in list.split(',') {
+        let (a, n) = item.split_once('=')?;
+        let mut it = n.split('/');
+        let mut next = || it.next()?.parse::<u32>().ok();
+        let u = IpUse {
+            vless: next()?,
+            hy2: next()?,
+            clients: next()?,
+        };
+        ips.push((a.parse::<IpAddr>().ok()?, u));
+    }
+    Some((name.to_string(), ips))
 }
 
 /// Daemon side. Binds `path` (replacing a stale socket), mode 0600, and
@@ -1658,89 +1731,127 @@ fn wrap_tokens(tokens: &[String], limit: usize) -> Vec<String> {
     lines
 }
 
+/// One row of the 连接 table before layout.
+struct ConnRow {
+    name: String,
+    vless: String,
+    hy2: String,
+    clients: String,
+    ip: String,
+}
+
+/// `3 / 512` with the left number padded to `lw` digits so the slashes of
+/// every capped cell in a column line up. No cap: just the number.
+fn capped(n: u32, cap: Option<u32>, lw: usize) -> String {
+    match cap {
+        Some(c) => format!("{n:>lw$} / {c}"),
+        None => n.to_string(),
+    }
+}
+
 fn conn_table(rows: &[UserRow], cert: &CertView) -> String {
-    let head_vless = match cert.vless_per_user {
-        Some(n) => format!("VLESS 代理（上限 {n}）"),
-        None => "VLESS 代理".to_string(),
-    };
-    let head_clients = match cert.hy2_per_user {
-        Some(n) => format!("Hy2 客户端（上限 {n}）"),
-        None => "Hy2 客户端".to_string(),
-    };
-    let names: Vec<String> = rows.iter().map(display_name).collect();
-    let vless: Vec<String> = rows.iter().map(|r| r.vless.to_string()).collect();
-    let hy2: Vec<String> = rows.iter().map(|r| r.hy2.to_string()).collect();
-    let clients: Vec<String> = rows.iter().map(|r| r.hy2_clients.to_string()).collect();
-    let ips: Vec<Vec<String>> = rows
+    let digits = |n: u32| n.to_string().len();
+    let lw_vless = rows.iter().map(|r| digits(r.vless)).max().unwrap_or(1);
+    let lw_clients = rows
         .iter()
-        .map(|r| r.ips.iter().map(|(a, n)| format!("{a}×{n}")).collect())
-        .collect();
-    let nw = col_width(&["用户"], &names);
-    let vw = col_width(&[head_vless.as_str()], &vless);
-    let hw = col_width(&["Hy2 代理"], &hy2);
-    let cw = col_width(&[head_clients.as_str()], &clients);
-    let flat: Vec<String> = ips.iter().flatten().cloned().collect();
-    // Widest IP list if every user's IPs were on one line.
-    let one_line = ips
-        .iter()
-        .map(|l| dw(&l.join("  ")))
+        .map(|r| digits(r.hy2_clients))
         .max()
-        .unwrap_or(0)
-        .max(dw("来源 IP"));
-    let longest = flat
-        .iter()
-        .map(|t| dw(t))
-        .max()
-        .unwrap_or(0)
-        .max(dw("来源 IP"));
-    // Fit 80 columns if wrapping the IP list can do it; otherwise grow.
-    // Width of the table without the IP column, plus the IP column's own
-    // padding and right border.
-    let fixed = table_width(&[nw, vw, hw, cw]) + 3;
-    let budget = TERM_COLS.saturating_sub(fixed);
-    let iw = if one_line <= budget {
-        one_line
-    } else {
-        longest.max(budget)
+        .unwrap_or(1);
+    let (cap_v, cap_c) = (cert.vless_per_user, cert.hy2_per_user);
+    // One group of display rows per user.
+    let mut groups: Vec<Vec<ConnRow>> = Vec::new();
+    for r in rows {
+        let mut g = Vec::new();
+        let name = display_name(r);
+        // Deleted users have no limits to show.
+        let (cv, cc) = if r.current {
+            (cap_v, cap_c)
+        } else {
+            (None, None)
+        };
+        if r.ips.is_empty() {
+            g.push(ConnRow {
+                name,
+                vless: capped(r.vless, cv, lw_vless),
+                hy2: r.hy2.to_string(),
+                clients: capped(r.hy2_clients, cc, lw_clients),
+                ip: String::new(),
+            });
+        } else {
+            let mut ips = r.ips.clone();
+            // Busiest first; an IP the daemon reported without a split
+            // (all zero) keeps address order after the others.
+            ips.sort_by(|(a, x), (b, y)| y.total().cmp(&x.total()).then(a.cmp(b)));
+            for (i, (addr, u)) in ips.iter().enumerate() {
+                let known = u.total() > 0;
+                let cell = |n: u32| {
+                    if known {
+                        n.to_string()
+                    } else {
+                        "-".to_string()
+                    }
+                };
+                g.push(ConnRow {
+                    name: if i == 0 { name.clone() } else { String::new() },
+                    vless: cell(u.vless),
+                    hy2: cell(u.hy2),
+                    clients: cell(u.clients),
+                    ip: addr.to_string(),
+                });
+            }
+            g.push(ConnRow {
+                name: "合计".to_string(),
+                vless: capped(r.vless, cv, lw_vless),
+                hy2: r.hy2.to_string(),
+                clients: capped(r.hy2_clients, cc, lw_clients),
+                ip: String::new(),
+            });
+        }
+        groups.push(g);
+    }
+    let all: Vec<&ConnRow> = groups.iter().flatten().collect();
+    let col = |head: &str, f: fn(&ConnRow) -> &str| {
+        let cells: Vec<String> = all.iter().map(|r| f(r).to_string()).collect();
+        col_width(&[head], &cells)
     };
-    // Do not keep unused room: shrink to the widest wrapped line.
-    let used = ips
-        .iter()
-        .flat_map(|l| wrap_tokens(l, iw))
-        .map(|l| dw(&l))
-        .max()
-        .unwrap_or(0);
-    let iw = used.max(dw("来源 IP"));
-    let w = vec![nw, vw, hw, cw, iw];
+    let w = vec![
+        col("用户", |r| &r.name),
+        col("VLESS 代理", |r| &r.vless),
+        col("Hy2 代理", |r| &r.hy2),
+        col("Hy2 客户端", |r| &r.clients),
+        col("来源 IP", |r| &r.ip),
+    ];
     let n = w.len();
-    let mut body = Vec::new();
-    for (i, _r) in rows.iter().enumerate() {
-        body.push(vec![
-            Cell::new(&names[i], Align::Left),
-            Cell::new(&vless[i], Align::Right),
-            Cell::new(&hy2[i], Align::Right),
-            Cell::new(&clients[i], Align::Right),
-            Cell {
-                span: 1,
-                lines: wrap_tokens(&ips[i], iw),
-                align: Align::Left,
-            },
-        ]);
+    let mut sections = vec![vec![vec![
+        Cell::new("用户", Align::Left),
+        Cell::new("VLESS 代理", Align::Right),
+        Cell::new("Hy2 代理", Align::Right),
+        Cell::new("Hy2 客户端", Align::Right),
+        Cell::new("来源 IP", Align::Left),
+    ]]];
+    for g in &groups {
+        sections.push(
+            g.iter()
+                .map(|r| {
+                    let total = r.name == "合计";
+                    vec![
+                        Cell::new(&r.name, if total { Align::Center } else { Align::Left }),
+                        Cell::new(&r.vless, Align::Right),
+                        Cell::new(&r.hy2, Align::Right),
+                        Cell::new(&r.clients, Align::Right),
+                        Cell::new(&r.ip, Align::Left),
+                    ]
+                })
+                .collect(),
+        );
     }
     if rows.is_empty() {
-        body.push(vec![Cell::new("还没有用户", Align::Left).span(n)]);
+        sections.push(vec![vec![Cell::new("还没有用户", Align::Left).span(n)]]);
     }
-    let header = vec![
-        Cell::new("用户", Align::Left),
-        Cell::new(&head_vless, Align::Right),
-        Cell::new("Hy2 代理", Align::Right),
-        Cell::new(&head_clients, Align::Right),
-        Cell::new("来源 IP", Align::Left),
-    ];
     Table {
         w,
-        borders: simple_borders(n, 3),
-        rows: vec![vec![header], body],
+        borders: simple_borders(n, sections.len() + 1),
+        rows: sections,
     }
     .render()
 }
@@ -1845,6 +1956,14 @@ mod tests {
     use super::*;
 
     const H: u64 = 3600;
+
+    fn iu(vless: u32, hy2: u32, clients: u32) -> IpUse {
+        IpUse {
+            vless,
+            hy2,
+            clients,
+        }
+    }
 
     fn peer(s: &str) -> SocketAddr {
         s.parse().unwrap()
@@ -1989,8 +2108,8 @@ mod tests {
         assert_eq!(
             row.ips,
             vec![
-                ("203.0.113.5".parse().unwrap(), 2),
-                ("2001:db8::7".parse().unwrap(), 2)
+                ("203.0.113.5".parse().unwrap(), iu(2, 0, 0)),
+                ("2001:db8::7".parse().unwrap(), iu(0, 2, 0))
             ]
         );
         drop(a);
@@ -2010,7 +2129,7 @@ mod tests {
         let m = UserMeter::new("alice");
         let _c = m.open(Proto::Vless, peer("[::ffff:192.0.2.7]:5"), "x:1");
         let (_, _, ips) = m.live();
-        assert_eq!(ips, vec![("192.0.2.7".parse().unwrap(), 1)]);
+        assert_eq!(ips, vec![("192.0.2.7".parse().unwrap(), iu(1, 0, 0))]);
     }
 
     #[test]
@@ -2072,8 +2191,11 @@ mod tests {
                 name: "alice".into(),
                 vless: 3,
                 hy2: 1,
-                ips: vec![("203.0.113.5".parse().unwrap(), 4)],
-                hy2_clients: 0,
+                ips: vec![
+                    ("203.0.113.5".parse().unwrap(), iu(3, 1, 0)),
+                    ("2001:db8::7".parse().unwrap(), iu(0, 2, 1)),
+                ],
+                hy2_clients: 1,
                 h24: (1, 2),
                 d30: (3, 4),
                 current: true,
@@ -2089,13 +2211,83 @@ mod tests {
                 current: false,
             },
         ];
+        let res = Resources {
+            version: "0.6.0".into(),
+            caps: Some((CapUse::default(), CapUse::default())),
+            vless_mem_cap: Some(512),
+            ..Resources::default()
+        };
         assert_eq!(
-            parse_reply(&encode_reply(&rows, &Resources::default())).unwrap(),
-            (rows, Some(Resources::default()))
+            parse_reply(&encode_reply(&rows, &res)).unwrap(),
+            (rows, Some(res))
         );
         assert!(parse_reply("nope\n").is_err());
         assert!(parse_reply("NEXUS-STATS 1\nU\tonly\n").is_err());
         assert_eq!(parse_reply("NEXUS-STATS 1\n").unwrap(), (vec![], None));
+    }
+
+    #[test]
+    fn per_ip_detail_rides_on_the_r_line_so_older_readers_are_unaffected() {
+        let rows = vec![UserRow {
+            name: "a|b".into(),
+            vless: 1,
+            hy2: 2,
+            ips: vec![
+                ("203.0.113.5".parse().unwrap(), iu(1, 2, 0)),
+                ("2001:db8::7".parse().unwrap(), iu(0, 0, 1)),
+            ],
+            hy2_clients: 1,
+            h24: (0, 0),
+            d30: (0, 0),
+            current: true,
+        }];
+        let res = Resources {
+            version: "0.6.0".into(),
+            caps: Some((CapUse::default(), CapUse::default())),
+            vless_mem_cap: Some(512),
+            ..Resources::default()
+        };
+        let text = encode_reply(&rows, &res);
+        // No line type other than R, V, U, C (v0.5.0 and older reject others),
+        // the U line keeps ten fields with the per-IP total, and the R line's
+        // first seventeen fields are the ones v0.5.x reads.
+        for l in text.lines().skip(1) {
+            assert!(
+                matches!(l.split('\t').next().unwrap(), "R" | "V" | "U" | "C"),
+                "{l}"
+            );
+        }
+        let u = text.lines().find(|l| l.starts_with("U\t")).unwrap();
+        assert_eq!(u.split('\t').count(), 10);
+        assert!(u.contains("203.0.113.5=3,2001:db8::7=1"), "{u}");
+        let r = text.lines().find(|l| l.starts_with("R\t")).unwrap();
+        assert_eq!(r.split('\t').count(), 18, "{r}");
+        assert_eq!(parse_reply(&text).unwrap().0, rows);
+
+        // A daemon older than 0.6.0 sends no detail: the IPs come back
+        // without a split and render as "-".
+        let old: String = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("R\t") {
+                    l.split('\t').take(17).collect::<Vec<_>>().join("\t")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (got, _) = parse_reply(&old).unwrap();
+        assert_eq!(got[0].ips.len(), 2);
+        assert!(got[0].ips.iter().all(|(_, u)| *u == IpUse::default()));
+        let t = conn_table(&got, &CertView::default());
+        assert!(t.contains("203.0.113.5") && t.contains(" - │"), "{t}");
+
+        // A damaged detail field costs the split, not the whole reply.
+        let bad = text.replacen("203.0.113.5=1/2/0", "203.0.113.5=x", 1);
+        let (got, _) = parse_reply(&bad).unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].ips.iter().all(|(_, u)| *u == IpUse::default()));
     }
 
     fn user_example() -> Vec<UserRow> {
@@ -2105,7 +2297,7 @@ mod tests {
                 name: "alice".into(),
                 vless: 0,
                 hy2: 12,
-                ips: vec![("198.51.100.10".parse().unwrap(), 12)],
+                ips: vec![("198.51.100.10".parse().unwrap(), iu(0, 12, 2))],
                 hy2_clients: 2,
                 h24: (188 * tenth_mib, 235 * tenth_mib),
                 d30: (188 * tenth_mib, 235 * tenth_mib),
@@ -2130,7 +2322,7 @@ mod tests {
                 name: "alice".into(),
                 vless: 3,
                 hy2: 1,
-                ips: vec![("203.0.113.5".parse().unwrap(), 4)],
+                ips: vec![("203.0.113.5".parse().unwrap(), iu(3, 1, 0))],
                 hy2_clients: 0,
                 h24: (5 << 20, 300 << 20),
                 d30: (2 << 30, 40 << 30),
@@ -2230,12 +2422,14 @@ mod tests {
 └────────────┴─────────────────────────────────────────┘
 
 连接
-┌─────────┬────────────────────────┬──────────┬──────────────────────┬──────────────────┐
-│ 用户    │ VLESS 代理（上限 512） │ Hy2 代理 │ Hy2 客户端（上限 5） │ 来源 IP          │
-├─────────┼────────────────────────┼──────────┼──────────────────────┼──────────────────┤
-│ alice │                      0 │       12 │                    2 │ 198.51.100.10×12 │
-│ bob   │                      0 │        0 │                    0 │                  │
-└─────────┴────────────────────────┴──────────┴──────────────────────┴──────────────────┘
+┌─────────┬────────────┬──────────┬────────────┬───────────────┐
+│ 用户    │ VLESS 代理 │ Hy2 代理 │ Hy2 客户端 │ 来源 IP       │
+├─────────┼────────────┼──────────┼────────────┼───────────────┤
+│ alice │          0 │       12 │          2 │ 198.51.100.10 │
+│  合计   │    0 / 512 │       12 │      2 / 5 │               │
+├─────────┼────────────┼──────────┼────────────┼───────────────┤
+│ bob   │    0 / 512 │        0 │      0 / 5 │               │
+└─────────┴────────────┴──────────┴────────────┴───────────────┘
 
 流量
 ┌─────────┬────────────────────────────────┬────────────────────────────────┐
@@ -2326,8 +2520,11 @@ mod tests {
             Some(&example_resources()),
             &example_cert(),
         );
-        assert!(t.contains("│ VLESS 代理（上限 512） │"), "{t}");
-        assert!(t.contains("│ Hy2 客户端（上限 5） │"), "{t}");
+        // The 连接 table headers stay plain; the caps sit in the 合计 and
+        // offline rows as `n / cap`.
+        assert!(!t.contains("VLESS 代理（上限"), "{t}");
+        assert!(!t.contains("Hy2 客户端（上限"), "{t}");
+        assert!(t.contains("0 / 512") && t.contains("2 / 5"), "{t}");
         assert!(t.contains("│ VLESS 代理 │ 3（峰值 9）"), "{t}");
         assert!(t.contains("│ Hy2 客户端 │ 2（峰值 4）"), "{t}");
         assert!(!t.contains("上限 1200") && !t.contains("上限 300，"), "{t}");
@@ -2349,7 +2546,8 @@ mod tests {
             t.contains("│ 状态     │ 运行中") && t.contains("│ 在线用户 │ 1 人（共 2 人）"),
             "{t}"
         );
-        assert!(t.contains("alice") && t.contains("203.0.113.5×4"));
+        assert!(t.contains("alice") && t.contains("203.0.113.5"));
+        assert!(!t.contains('×'), "{t}");
         assert!(t.contains("300.0 MiB") && t.contains("40.0 GiB") && t.contains("42.0 GiB"));
         assert!(t.contains("过去 24 小时") && t.contains("过去 30 天"));
         assert!(!t.contains("整点"), "{t}");
@@ -2358,7 +2556,10 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("│ bob ") && l.contains("│"))
             .unwrap();
-        assert!(bob.trim_end().ends_with("0 │               │"), "{bob}");
+        assert!(
+            bob.contains(" 0 │") && bob.trim_end().ends_with("│"),
+            "{bob}"
+        );
         for secret in ["vless://", "hy2://", "password", "uuid"] {
             assert!(!t.to_lowercase().contains(secret));
         }
@@ -2378,47 +2579,92 @@ mod tests {
     }
 
     #[test]
-    fn render_wraps_many_source_ips_and_stays_near_80_columns() {
+    fn render_lists_one_row_per_source_ip_with_a_total() {
         let mut rows = user_example();
+        rows[0].vless = 3;
+        rows[0].hy2 = 8;
+        rows[0].hy2_clients = 2;
         rows[0].ips = vec![
-            ("198.51.100.10".parse().unwrap(), 3),
+            ("198.51.100.17".parse().unwrap(), iu(0, 2, 1)),
+            ("198.51.100.10".parse().unwrap(), iu(3, 6, 1)),
             (
                 "2001:db8:1234:5678:abcd:ef01:2345:6789".parse().unwrap(),
-                2,
+                iu(0, 0, 0),
             ),
-            ("2001:db8:8a00:1234:5678::1".parse().unwrap(), 4),
-            ("1.2.3.4".parse().unwrap(), 1),
-            ("198.51.100.6".parse().unwrap(), 2),
         ];
-        let t = render(&rows, true, None, &CertView::default());
+        let cert = CertView {
+            vless_per_user: Some(512),
+            hy2_per_user: Some(5),
+            ..CertView::default()
+        };
+        let t = render(&rows, true, None, &cert);
         let conn: Vec<&str> = t
             .lines()
             .skip_while(|l| *l != "连接")
-            .take_while(|l| !l.starts_with('└'))
+            .skip(1)
+            .take_while(|l| !l.is_empty())
             .collect();
-        // The IPv6 address is 39 columns, so the list wraps onto several lines
-        // of the same row. With five columns the 连接 table can pass 80
-        // columns (a full IPv6 address is never broken), but not by much.
-        assert!(conn.iter().filter(|l| l.contains('×')).count() >= 3, "{t}");
-        for l in t.lines() {
-            assert!(crate::config::width(l) <= 92, "{l}");
-        }
+        let text = conn.join("\n");
+        // Plain headers; the name only on a user's first row; busiest IP
+        // first; an IP without a split reads "-" and goes last.
+        assert!(
+            conn[1].contains("│ 用户") && conn[1].contains("│ VLESS 代理 │"),
+            "{t}"
+        );
+        assert!(!conn[1].contains("上限"), "{t}");
+        let ip_rows: Vec<&&str> = conn
+            .iter()
+            .filter(|l| l.contains("│ alice") || l.contains("│         │"))
+            .collect();
+        assert!(ip_rows[0].contains("198.51.100.10"), "{t}");
+        assert!(ip_rows[1].contains("198.51.100.17"), "{t}");
+        assert!(
+            ip_rows[2].contains("2001:db8:1234:5678:abcd:ef01:2345:6789"),
+            "{t}"
+        );
+        assert!(ip_rows[2].contains("-"), "{t}");
+        assert!(!text.contains('×'), "{t}");
+        // 合计 row: capped columns are `n / cap`, the slashes line up, and a
+        // plain Hy2 代理 total. Offline user: name, zeros and caps, no IP.
+        let total = conn.iter().find(|l| l.contains("合计")).unwrap();
+        assert!(total.contains("3 / 512") && total.contains("2 / 5"), "{t}");
+        assert!(total.contains("│ 8 │") || total.contains(" 8 │"), "{t}");
+        let off = conn.iter().find(|l| l.contains("bob")).unwrap();
+        assert!(off.contains("0 / 512") && off.contains("0 / 5"), "{t}");
+        assert!(!off.contains("合计"));
+        let slash = |l: &str| l.find("3 / 512").or_else(|| l.find("0 / 512")).unwrap();
+        // Same display column for the slash of both rows (left numbers are
+        // padded to a common width; both are one digit here).
+        assert_eq!(
+            crate::config::width(&total[..slash(total)]),
+            crate::config::width(&off[..slash(off)]),
+            "{t}"
+        );
+        // A rule between users, none between a user's IP rows and 合计.
+        let rules = conn.iter().filter(|l| l.starts_with('├')).count();
+        assert_eq!(rules, 2, "{t}");
         assert_boxes_rectangular(&t);
 
-        // A deleted user with a 32-character name makes the name column wide;
-        // the table may then exceed 80 columns rather than cut anything.
+        // Without caps (no database) the totals are plain numbers.
+        let t = render(&rows, true, None, &CertView::default());
+        assert!(!t.contains(" / "), "{t}");
+        // A deleted user's long name widens the column, nothing is cut.
         rows[1].current = false;
         rows[1].name = "a-very-long-user-name-32-chars-x".into();
-        let t = render(&rows, true, None, &CertView::default());
+        let t = render(&rows, true, None, &cert);
         assert!(
             t.contains("a-very-long-user-name-32-chars-x（已删除）"),
             "{t}"
         );
-        assert!(
-            t.contains("2001:db8:1234:5678:abcd:ef01:2345:6789×2"),
-            "{t}"
-        );
+        assert!(t.contains("2001:db8:1234:5678:abcd:ef01:2345:6789"), "{t}");
         assert_boxes_rectangular(&t);
+    }
+
+    #[test]
+    fn capped_numbers_pad_so_slashes_align() {
+        assert_eq!(capped(3, Some(512), 3), "  3 / 512");
+        assert_eq!(capped(120, Some(512), 3), "120 / 512");
+        assert_eq!(capped(3, None, 3), "3");
     }
 
     #[test]
@@ -2824,6 +3070,14 @@ pub fn cmd_user_stats(db: &Path, user: &str) -> Result<()> {
 mod client_tests {
     use super::*;
 
+    fn iu(vless: u32, hy2: u32, clients: u32) -> IpUse {
+        IpUse {
+            vless,
+            hy2,
+            clients,
+        }
+    }
+
     #[test]
     fn hy2_client_guard_counts_per_user_and_ip_and_releases() {
         let m = UserMeter::new("alice");
@@ -2832,10 +3086,13 @@ mod client_tests {
         let g2 = m.open_hy2_client(peer);
         let (v, h, ips) = m.live();
         assert_eq!((v, h, m.hy2_clients()), (0, 0, 2));
-        assert_eq!(ips, vec![("203.0.113.5".parse().unwrap(), 2)]);
+        assert_eq!(ips, vec![("203.0.113.5".parse().unwrap(), iu(0, 0, 2))]);
         // A proxied stream of the same client adds to the IP count too.
         let c = m.open(Proto::Hy2, peer, "example.org:443");
-        assert_eq!(m.live().2, vec![("203.0.113.5".parse().unwrap(), 3)]);
+        assert_eq!(
+            m.live().2,
+            vec![("203.0.113.5".parse().unwrap(), iu(0, 1, 2))]
+        );
         drop(c);
         drop(g1);
         assert_eq!(m.hy2_clients(), 1);

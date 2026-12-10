@@ -21,6 +21,7 @@ use super::frame::Frame;
 use super::packet::{peek_dcid, Cid};
 use super::retry::{self, HalfOpen, TokenKey};
 use super::{CertSnap, Egress, QuicSession};
+use crate::obfs::{Salamander, SaltRng};
 
 pub async fn endpoint(
     sock: Arc<UdpSocket>,
@@ -28,6 +29,7 @@ pub async fn endpoint(
     quic_pool: Arc<Pool>,
     bw: Arc<Bandwidth>,
     session_tx: mpsc::Sender<QuicSession>,
+    obfs: Option<Arc<Salamander>>,
 ) -> Result<()> {
     // quic-go asks for ~7 MiB via SO_RCVBUF, then SO_RCVBUFFORCE (and the
     // send equivalents). FORCE needs CAP_NET_ADMIN. Linux reports twice the
@@ -45,13 +47,23 @@ pub async fn endpoint(
     let mut dropped: u64 = 0;
     let (out_tx, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(2048);
     let send_sock = Arc::clone(&sock);
+    let send_obfs = obfs.clone();
     tokio::spawn(async move {
         // One failed datagram (ENOBUFS, EHOSTUNREACH, a peer address the
         // route table rejects) must not end the writer every connection
         // shares. quic-go logs send errors per packet and keeps going.
         let mut errors: u64 = 0;
+        let mut rng = SaltRng::new();
+        let mut wire: Vec<u8> = Vec::new();
         while let Some((peer, pkt)) = out_rx.recv().await {
-            if let Err(e) = send_sock.send_to(&pkt, peer).await {
+            let data: &[u8] = match &send_obfs {
+                Some(o) => {
+                    o.obfuscate_into(&mut rng, &pkt, &mut wire);
+                    &wire
+                }
+                None => &pkt,
+            };
+            if let Err(e) = send_sock.send_to(data, peer).await {
                 errors = errors.saturating_add(1);
                 if errors == 1 || errors % 1000 == 0 {
                     ::log::warn!("udp send to {peer}: {e} ({errors} errors)");
@@ -92,7 +104,16 @@ pub async fn endpoint(
                 continue;
             }
         };
-        let pkt = buf[..n].to_vec();
+        // With salamander on every datagram is obfuscated; anything that does
+        // not unwrap to a QUIC packet is dropped by the normal parsing below.
+        let start = match &obfs {
+            Some(o) => match o.deobfuscate(&mut buf[..n]) {
+                Some(off) => off,
+                None => continue,
+            },
+            None => 0,
+        };
+        let pkt = buf[start..n].to_vec();
         if pkt.is_empty() {
             continue;
         }

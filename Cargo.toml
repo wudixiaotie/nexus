@@ -1,6 +1,6 @@
 [package]
 name = "nexus"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2021"
 publish = false
 description = "Single-binary VLESS Reality Vision and Hysteria2 server"
@@ -23,6 +23,8 @@ ecdsa = { version = "0.16", features = ["der", "signing"] }
 # Reality temporary certificate key and CertificateVerify.
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 sha2 = "0.10"
+# BLAKE2b-256 for Hysteria 2 "salamander" UDP obfuscation.
+blake2 = { version = "0.10", default-features = false }
 hkdf = "0.12"
 hmac = "0.12"
 rand_core = { version = "0.6", features = ["getrandom"] }

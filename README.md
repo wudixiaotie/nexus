@@ -22,6 +22,7 @@ nexus config set limit rtt 250ms  # optional override; see below
 nexus config del limit rtt
 nexus config set timezone +08:00  # day boundary for `nexus stat USER`
 nexus config set hy2-devices 5    # Hy2 clients per user at once (default 5; restart to apply)
+nexus config set obfs on          # Hy2 salamander obfuscation, off by default (see below)
 nexus config set vless-sessions 512  # VLESS sessions per user at once (default 512; restart to apply)
 nexus config check
 nexus config show                 # hides the Reality public key, short id, user UUIDs and passwords; no links
@@ -80,7 +81,7 @@ Client-initiated QUIC unidirectional streams are limited to three: the HTTP/3 co
 
 Access log and per-user accounting. Every proxied connection writes two INFO lines to the log: `conn open proto=vless|hy2|hy2-udp user=NAME src=IP:PORT dst=HOST:PORT` when the outbound connection is up (the target is the domain the client sent, or the IP), and `conn close ... dur=SECONDS up=BYTES down=BYTES` when it ends. A Hysteria2 UDP tunnel logs once per session, not per datagram. A target that could not be reached logs `conn fail ... err=...`. The log therefore records which sites each user visits; it is rotated like before (32 MiB, one old generation).
 
-Payload bytes (up = client to server, down = server to client) are counted per user in atomic counters, rolled into hourly buckets once a minute, and written to `<db>.traffic` (same style as the database: magic, checksum, atomic rename) only when something changed, and again on SIGTERM/SIGINT. Buckets older than 30 days are dropped. A crash loses at most the last minute. The same process answers `nexus stat` on a mode-0600 unix socket `<db>.sock` in the data directory, so the CLI has to run as root (or the daemon's user). `nexus stat` shows, per user: VLESS 代理 count, Hy2 代理 count (TCP streams plus UDP sessions), Hy2 客户端 count, source IPs, and up/down/total for the last 24 hours and 30 days, from hourly buckets (24 h is the last 24 hour-buckets, the current one included). Without the daemon it prints the saved history and says the daemon is not running. A user with zero VLESS and Hy2 connections is offline; the daemon table counts online users (at least one active proxied connection). It never prints passwords, UUIDs or links. The output is three box-drawing tables (daemon status, connections, traffic); with the daemon stopped the connections table is left out. The 状态 row shows the running daemon's version, `运行中（v0.5.1）`. The daemon table also has a short resource summary: process RSS against the memory ceiling (`limit ceiling`, default 200 MiB) and the buffer-pool ledger used/budget; the payload rate up/down over the last 10 seconds (sampled once a second by the daemon) against the configured bandwidth; the session caps (see below); and the certificate's remaining days plus the result and UTC time of the latest ACME attempt (a failed attempt adds a 失败原因 row with the short error). Limits are written in full-width parentheses as （上限 …）, with the percentage used for memory and the buffer pool, and rates use Mbps, so no `/` appears. With the daemon stopped, the daemon table keeps only the 状态 and 证书 groups. Both certificate rows come from the database, so they read the same whether or not the daemon runs. 上次续期 reads 从未续期 only on a fresh install that has no certificate and no attempt on record:
+Payload bytes (up = client to server, down = server to client) are counted per user in atomic counters, rolled into hourly buckets once a minute, and written to `<db>.traffic` (same style as the database: magic, checksum, atomic rename) only when something changed, and again on SIGTERM/SIGINT. Buckets older than 30 days are dropped. A crash loses at most the last minute. The same process answers `nexus stat` on a mode-0600 unix socket `<db>.sock` in the data directory, so the CLI has to run as root (or the daemon's user). `nexus stat` shows, per user: VLESS 代理 count, Hy2 代理 count (TCP streams plus UDP sessions), Hy2 客户端 count, source IPs, and up/down/total for the last 24 hours and 30 days, from hourly buckets (24 h is the last 24 hour-buckets, the current one included). Without the daemon it prints the saved history and says the daemon is not running. A user with zero VLESS and Hy2 connections is offline; the daemon table counts online users (at least one active proxied connection). It never prints passwords, UUIDs or links. The output is three box-drawing tables (daemon status, connections, traffic); with the daemon stopped the connections table is left out. The 状态 row shows the running daemon's version, `运行中（v0.5.1）`. The daemon table also has a short resource summary: process RSS against the memory ceiling (`limit ceiling`, default 200 MiB) and the buffer-pool ledger used/budget; the payload rate up/down over the last 10 seconds (sampled once a second by the daemon) against the configured bandwidth; the session caps (see below); and the certificate's remaining days plus the result and UTC time of the latest ACME attempt (a failed attempt adds a 失败原因 row with the short error). Limits in the daemon table are written in full-width parentheses as （上限 …）, with the percentage used for memory and the buffer pool, and rates use Mbps. The only `/` in `nexus stat` is the `n / cap` form of the 连接 table's 合计 rows (below). With the daemon stopped, the daemon table keeps only the 状态 and 证书 groups. Both certificate rows come from the database, so they read the same whether or not the daemon runs. 上次续期 reads 从未续期 only on a fresh install that has no certificate and no attempt on record:
 
 ```
 守护进程
@@ -104,12 +105,15 @@ Payload bytes (up = client to server, down = server to client) are counted per u
 └────────────┴─────────────────────────────────────────┘
 
 连接
-┌─────────┬────────────────────────┬──────────┬──────────────────────┬──────────────────┐
-│ 用户    │ VLESS 代理（上限 512） │ Hy2 代理 │ Hy2 客户端（上限 5） │ 来源 IP          │
-├─────────┼────────────────────────┼──────────┼──────────────────────┼──────────────────┤
-│ alice │                      0 │       12 │                    2 │ 198.51.100.10×12 │
-│ bob   │                      0 │        0 │                    0 │                  │
-└─────────┴────────────────────────┴──────────┴──────────────────────┴──────────────────┘
+┌─────────┬────────────┬──────────┬────────────┬───────────────┐
+│ 用户    │ VLESS 代理 │ Hy2 代理 │ Hy2 客户端 │ 来源 IP       │
+├─────────┼────────────┼──────────┼────────────┼───────────────┤
+│ alice │          3 │        6 │          1 │ 198.51.100.10 │
+│         │          0 │        2 │          1 │ 198.51.100.17  │
+│  合计   │    3 / 512 │        8 │      2 / 5 │               │
+├─────────┼────────────┼──────────┼────────────┼───────────────┤
+│ bob   │    0 / 512 │        0 │      0 / 5 │               │
+└─────────┴────────────┴──────────┴────────────┴───────────────┘
 
 流量
 ┌─────────┬────────────────────────────────┬────────────────────────────────┐
@@ -161,9 +165,9 @@ Two global caps are shown, both semaphores the daemon holds for the life of a se
 
 - **Hy2 代理** is the total of proxied TCP streams and UDP sessions over all Hy2 clients, the same number as the Hy2 代理 column of the connections table. It has no global cap. Each QUIC connection may have at most 1024 open streams (`MAX_STREAMS`, raised as streams finish) and 256 UDP sessions.
 
-The daemon table's VLESS 代理 and Hy2 客户端 rows show the current total and the peak since the daemon started, for example `3（峰值 9）`; the caps are per user, so they are in the headers of the 连接 table instead, read from the database: `VLESS 代理（上限 512）` and `Hy2 客户端（上限 5）`. The daemon-wide caps (see above) are enforced but not displayed. One row shows the safety net instead: `内存可承载 │ 每用户 1895 个 VLESS 代理` is the memory-derived VLESS cap divided by the number of users (floor; no row with zero users or from a daemon older than 0.5.1), with `，低于设定的 512` appended when the configured `vless-sessions` is higher, meaning memory would refuse sessions before the per-user cap does. The daemon sends that cap as a 17th field of the `R` line, which older CLIs ignore. Also, the start-up memory line logs `vless_sessions` and `hy2_clients`. The six extra `R` fields still carry the caps, for older CLIs. The values come over the control socket as six extra fields at the end of the `R` line, which older CLIs ignore. A reader skips reply lines of a type it does not know, and `nexus upgrade` only checks the header and the `V` version line, so later releases can add lines without a deployed older `nexus upgrade` mistaking the new daemon for a dead one. A daemon older than 0.4.0 does not send them, so the rows are left out, as they are when the daemon is stopped.
+The daemon table's VLESS 代理 and Hy2 客户端 rows show the current total and the peak since the daemon started, for example `3（峰值 9）`; the caps are per user, so they are in the 合计 row of each user in the 连接 table instead, read from the database: `3 / 512` for VLESS 代理 and `2 / 5` for Hy2 客户端 (the left numbers are padded so the slashes line up). The daemon-wide caps (see above) are enforced but not displayed. One row shows the safety net instead: `内存可承载 │ 每用户 1895 个 VLESS 代理` is the memory-derived VLESS cap divided by the number of users (floor; no row with zero users or from a daemon older than 0.5.1), with `，低于设定的 512` appended when the configured `vless-sessions` is higher, meaning memory would refuse sessions before the per-user cap does. The daemon sends that cap as a 17th field of the `R` line, which older CLIs ignore. Also, the start-up memory line logs `vless_sessions` and `hy2_clients`. The six extra `R` fields still carry the caps, for older CLIs. The values come over the control socket as six extra fields at the end of the `R` line, which older CLIs ignore. A reader skips reply lines of a type it does not know, and `nexus upgrade` only checks the header and the `V` version line, so later releases can add lines without a deployed older `nexus upgrade` mistaking the new daemon for a dead one. A daemon older than 0.4.0 does not send them, so the rows are left out, as they are when the daemon is stopped.
 
-`nexus stat` uses two terms. **代理** is one proxied request that is open now: a VLESS session, or a Hy2 TCP stream or UDP session. **客户端** is a Hy2 QUIC client connection, that is one device. The 连接 table has one column for each: 用户 | VLESS 代理 | Hy2 代理 | Hy2 客户端 | 来源 IP. The 来源 IP column lists each source address with ×N, where N is the user's 代理 (VLESS and Hy2) plus Hy2 客户端 from that address, so an idle Hy2 client with no open proxy still shows up. The per-user Hy2 client count travels on its own `C\t<user>\t<count>` lines after the `U` lines, so a CLI older than 0.4.1 (which rejects a `U` line that is not ten fields) still reads the reply, and a daemon older than 0.4.1 sends no `C` line, which reads as 0.
+`nexus stat` uses two terms. **代理** is one proxied request that is open now: a VLESS session, or a Hy2 TCP stream or UDP session. **客户端** is a Hy2 QUIC client connection, that is one device. The 连接 table has one column for each: 用户 | VLESS 代理 | Hy2 代理 | Hy2 客户端 | 来源 IP. The 连接 table has one row per user and source IP, so the 来源 IP column holds exactly one address per row and each row carries that address's own counts. The user's name is on the first row only, and the addresses are sorted by their total (VLESS 代理 + Hy2 代理 + Hy2 客户端) with the busiest first, so an idle Hy2 client with no open proxy still shows up. Every user then has a 合计 row with the user's totals: VLESS 代理 and Hy2 客户端 read `n / cap` (the caps are `vless-sessions` and `hy2-devices`), Hy2 代理 is the plain number, and the 来源 IP cell is empty. A user with no connection has only that row, with their name, zeros and the caps. A horizontal rule separates users. The headers carry no caps. A deleted user's row shows plain numbers. The split per address travels as extra fields at the end of the `R` line, one `name|ip=vless/hy2/clients,...` field per online user; the `U` line keeps its ten fields with the per-address total, and no new line type is added, so every older CLI (and the `nexus upgrade` readiness check of an older install) still reads the reply, and a v0.6.0 CLI reading an older daemon shows `-` for the split. The per-user Hy2 client count travels on its own `C\t<user>\t<count>` lines after the `U` lines, so a CLI older than 0.4.1 (which rejects a `U` line that is not ten fields) still reads the reply, and a daemon older than 0.4.1 sends no `C` line, which reads as 0.
 
 ### The latest ACME attempt
 
@@ -196,6 +200,40 @@ alice  最近 30 天每日流量（按北京时间，新的在上）
 └───────────┴───────────┴───────────┴───────────┴──────────────────────┘
   上行 = 客户端 → 服务器，下行 = 服务器 → 客户端；守护进程未运行，只统计已落盘的流量
 ```
+
+## Hysteria2 obfuscation (salamander)
+
+```
+nexus config set obfs on     # makes a new random password, restart to apply
+nexus config show --reveal   # the 混淆 obfs row shows it
+nexus config set obfs off    # deletes the password (same as: config del obfs)
+```
+
+Default off. Turn it on when plain Hysteria2 is blocked or throttled on your network: the QUIC handshake of a plain Hy2 server is recognizable on the wire, while salamander makes every UDP datagram look like random bytes. It is the same scheme as official Hysteria 2 and sing-box (sing-quic), so sing-box, NekoBox and the official client work with it. Each datagram is an 8-byte random salt followed by the QUIC packet XORed with `BLAKE2b-256(password || salt)`, repeated over the packet. It is not encryption (QUIC/TLS still protects the payload); it only hides the protocol. Turning it on creates a 32-character URL-safe random password (the minimum the protocol accepts is 4 bytes); turning it off deletes it, and turning it on again makes a **new** password, so rotating means `off` then `on` (or just `on` again), after which every client has to be updated. `config show` hides the password without `--reveal`; links are never printed.
+
+Trade-offs:
+
+- **All UDP 443 traffic must be obfuscated while it is on.** Plain QUIC is not accepted, every client has to use the same password, and a client without it cannot connect at all.
+- **The HTTP/3 decoy page is unreachable on UDP.** A browser or a prober that speaks plain HTTP/3 to UDP 443 gets nothing (the datagrams fail to unwrap and are dropped). The decoy on TCP 443 (Reality fallback) is unaffected.
+- Each datagram is 8 bytes larger, and one BLAKE2b-256 hash plus an XOR runs per packet. Measured against a real sing-box client on the build box: 200 MiB through the daemon cost 157 CPU ticks with salamander and 154 without (about 2%), and the throughput was the same (the 1 Gbit/s bandwidth setting was the limit).
+- It does not change TCP/VLESS.
+
+sing-box client (`outbounds`):
+
+```json
+{
+  "type": "hysteria2",
+  "server": "your.domain",
+  "server_port": 443,
+  "password": "USER:PASSWORD",
+  "obfs": { "type": "salamander", "password": "THE-OBFS-PASSWORD" },
+  "tls": { "enabled": true, "server_name": "your.domain" }
+}
+```
+
+In NekoBox fill the Hysteria2 profile's obfuscation password with the same value (it implies salamander). Official Hysteria 2 clients take `obfs: { type: salamander, salamander: { password: ... } }`.
+
+How it was checked: the keystream and wire format match vectors printed by the official Hysteria Go code (`extras/obfs/salamander.go`, run with `golang.org/x/crypto/blake2b`) and Python `hashlib.blake2b`; a real sing-box 1.14.8 `hysteria2` outbound with salamander fetched 200 MiB through the daemon byte-for-byte; a wrong password, a client without obfs against an obfs server, and an obfs client against a plain server all fail to connect; with obfs off the same client without obfs works as before.
 
 ## Hysteria2 password backoff
 
@@ -284,6 +322,7 @@ git tag v0.1.0 && git push origin v0.1.0
 | `ml-kem` (`default-features = false`) | Server side of `X25519MLKEM768`: checks the client's ML-KEM-768 encapsulation key (FIPS 203 modulus check) and encapsulates. Pure Rust, about 48 KB of binary. |
 | `p384`, `ecdsa` | Let's Encrypt certificate, ACME account (ES384), and `CertificateVerify`. |
 | `ed25519-dalek` | Reality temporary certificate key. The certificate signature field is `HMAC-SHA512`, not an Ed25519 signature; `CertificateVerify` is a real Ed25519 signature. |
+| `blake2` (`default-features = false`) | BLAKE2b-256 for the Hysteria2 salamander keystream. |
 | `sha2`, `hkdf`, `hmac` | TLS 1.3 / QUIC key schedule, Reality `auth_key`, and the database checksum. |
 | `rand_core` / `getrandom` | Keys, short ids, passwords, record nonces. |
 | `subtle` | Constant-time compares for Finished and Reality auth. |

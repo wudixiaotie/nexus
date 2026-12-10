@@ -26,6 +26,7 @@ pub mod http;
 pub mod hy2;
 pub mod limit;
 pub mod log;
+pub mod obfs;
 pub mod pool;
 pub mod quic;
 pub mod reality;

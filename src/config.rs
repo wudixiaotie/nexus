@@ -96,6 +96,8 @@ pub struct Config {
     /// Most simultaneous VLESS sessions per user. `None` means
     /// [`crate::devices::DEFAULT_VLESS_SESSIONS`].
     pub vless_sessions: Option<u32>,
+    /// Hy2 salamander obfuscation password. `None` means obfuscation is off.
+    pub obfs_password: Option<String>,
 }
 
 /// Default day boundary offset: Beijing time.
@@ -212,6 +214,9 @@ const EXT_TZ_OFFSET: u8 = 1;
 const EXT_HY2_DEVICES: u8 = 2;
 /// Extension field type: VLESS sessions per user, u16 big-endian (1..=65535).
 const EXT_VLESS_SESSIONS: u8 = 3;
+/// Extension field type: Hy2 salamander password (UTF-8, 4..=255 bytes).
+/// Present means obfuscation is on.
+const EXT_OBFS_PASSWORD: u8 = 4;
 
 impl Default for Config {
     fn default() -> Self {
@@ -232,6 +237,7 @@ impl Default for Config {
             tz_offset_min: None,
             hy2_devices: None,
             vless_sessions: None,
+            obfs_password: None,
         }
     }
 }
@@ -394,6 +400,14 @@ impl Config {
             e.extend_from_slice(&n.to_be_bytes());
             ext.push(e);
         }
+        if let Some(p) = &self.obfs_password {
+            let b = p.as_bytes();
+            if (crate::obfs::MIN_PSK..=255).contains(&b.len()) {
+                let mut e = vec![EXT_OBFS_PASSWORD, b.len() as u8];
+                e.extend_from_slice(b);
+                ext.push(e);
+            }
+        }
         if !ext.is_empty() {
             body.push(ext.len() as u8);
             for e in ext {
@@ -489,6 +503,11 @@ impl Config {
                     let n = u16::from_be_bytes([value[0], value[1]]);
                     if n >= 1 {
                         cfg.vless_sessions = Some(n as u32);
+                    }
+                }
+                if kind == EXT_OBFS_PASSWORD && len >= crate::obfs::MIN_PSK {
+                    if let Ok(p) = std::str::from_utf8(value) {
+                        cfg.obfs_password = Some(p.to_string());
                     }
                 }
                 if kind == EXT_HY2_DEVICES && len == 1 && value[0] >= 1 {
@@ -1019,6 +1038,35 @@ pub fn cmd_del_vless_sessions(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `config set obfs on|off`. Turning it on always makes a new password, so
+/// a leaked one stops working after off, then on.
+pub fn cmd_set_obfs(path: &Path, value: &str) -> Result<()> {
+    let on = match value.trim().to_ascii_lowercase().as_str() {
+        "on" => true,
+        "off" => false,
+        _ => return Err(err!("obfs must be on or off")),
+    };
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = load_or_empty(path)?;
+    cfg.obfs_password = on.then(crate::obfs::generate_password);
+    cfg.store(path)?;
+    if on {
+        println!("obfs on（已生成新密码；nexus config show --reveal 查看）");
+    } else {
+        println!("obfs off（密码已删除）");
+    }
+    Ok(())
+}
+
+pub fn cmd_del_obfs(path: &Path) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = Config::load(path)?;
+    cfg.obfs_password = None;
+    cfg.store(path)?;
+    println!("obfs off（密码已删除）");
+    Ok(())
+}
+
 pub fn cmd_set_hy2_devices(path: &Path, value: &str) -> Result<()> {
     let n = parse_hy2_devices(value)?;
     let _lock = DbLock::acquire(path)?;
@@ -1299,6 +1347,15 @@ pub fn show_text(path: &Path, reveal: bool) -> Result<String> {
             None => format!("{}（默认）", crate::devices::DEFAULT_LIMIT),
         },
         "每用户同时在线的 Hy2 客户端上限",
+    ));
+    rows.push(r3(
+        "混淆 obfs",
+        match &cfg.obfs_password {
+            None => "off（默认）".to_string(),
+            Some(_) if !reveal => "on，密码已隐藏（--reveal 显示）".to_string(),
+            Some(p) => format!("on，密码 {p}"),
+        },
+        "Hy2 salamander；开启后 UDP 443 只收混淆包",
     ));
     out.push_str(&section("服务器与证书", &rows));
 
@@ -1757,6 +1814,61 @@ mod tests {
             .expect("lock released");
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn obfs_on_off_regenerates_hides_and_defaults_off() {
+        let dir = std::env::temp_dir().join(format!("nexus-obfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nexus.db");
+        cmd_set_domain(&path, "example.com").unwrap();
+        // Default and older databases: off.
+        assert_eq!(Config::load(&path).unwrap().obfs_password, None);
+        assert!(show_text(&path, true).unwrap().contains("off（默认）"));
+        assert!(cmd_set_obfs(&path, "maybe").is_err());
+        assert!(cmd_set_obfs(&path, "").is_err());
+
+        cmd_set_obfs(&path, "on").unwrap();
+        let p1 = Config::load(&path).unwrap().obfs_password.unwrap();
+        assert!(p1.len() >= 24, "strong password");
+        let hidden = show_text(&path, false).unwrap();
+        assert!(!hidden.contains(&p1), "hidden without --reveal");
+        assert!(hidden.contains("混淆 obfs"));
+        assert!(show_text(&path, true).unwrap().contains(&p1));
+        assert!(!show_text(&path, true).unwrap().contains("://"));
+
+        // Off deletes it, on again makes a different one.
+        cmd_set_obfs(&path, "OFF").unwrap();
+        assert_eq!(Config::load(&path).unwrap().obfs_password, None);
+        cmd_set_obfs(&path, "on").unwrap();
+        let p2 = Config::load(&path).unwrap().obfs_password.unwrap();
+        assert_ne!(p1, p2);
+        // on while on also rotates.
+        cmd_set_obfs(&path, "on").unwrap();
+        let p3 = Config::load(&path).unwrap().obfs_password.unwrap();
+        assert_ne!(p2, p3);
+        cmd_del_obfs(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().obfs_password, None);
+        // Other settings survive and an unknown future TLV is still skipped.
+        cmd_set_hy2_devices(&path, "3").unwrap();
+        cmd_set_obfs(&path, "on").unwrap();
+        let c = Config::load(&path).unwrap();
+        assert_eq!(c.hy2_devices, Some(3));
+        assert!(c.obfs_password.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn obfs_password_roundtrips_in_the_extension_section() {
+        let mut cfg = Config::default();
+        cfg.obfs_password = Some("abcd".into());
+        let d = Config::decode(&cfg.encode().unwrap()).unwrap();
+        assert_eq!(d.obfs_password.as_deref(), Some("abcd"));
+        // Too short to be valid: stored as off.
+        cfg.obfs_password = Some("abc".into());
+        let d = Config::decode(&cfg.encode().unwrap()).unwrap();
+        assert_eq!(d.obfs_password, None);
     }
 
     #[test]

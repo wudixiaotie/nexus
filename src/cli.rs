@@ -40,6 +40,8 @@ pub enum Command {
     DelTimezone,
     SetHy2Devices(String),
     DelHy2Devices,
+    SetObfs(String),
+    DelObfs,
     SetVlessSessions(String),
     DelVlessSessions,
     Upgrade(crate::upgrade::Options),
@@ -294,6 +296,12 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
         {
             Ok(Command::DelHy2Devices)
         }
+        Some("set") if rest.get(2).map(String::as_str) == Some("obfs") && rest.len() == 4 => {
+            Ok(Command::SetObfs(rest[3].clone()))
+        }
+        Some("del") if rest.get(2).map(String::as_str) == Some("obfs") && rest.len() == 3 => {
+            Ok(Command::DelObfs)
+        }
         Some("del") if rest.get(2).map(String::as_str) == Some("timezone") && rest.len() == 3 => {
             Ok(Command::DelTimezone)
         }
@@ -451,6 +459,7 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config set timezone OFFSET
   nexus config set hy2-devices N
   nexus config set vless-sessions N
+  nexus config set obfs on|off
   nexus config add user NAME
   nexus config gen user NAME [--force]
   nexus config gen reality [--force]
@@ -462,6 +471,7 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config del timezone
   nexus config del hy2-devices
   nexus config del vless-sessions
+  nexus config del obfs
   nexus config check
   nexus config show [--reveal]
   nexus config -h
@@ -483,6 +493,11 @@ set / add / del
                     err=session limit N）。stat 里 VLESS 代理的总上限取
                     用户数乘 N 与内存推导值中较小的一个。重启服务生效。
                     del vless-sessions 恢复默认
+  obfs on|off       Hy2 salamander 混淆，默认 off。on 时生成一个新的随机密码（再次 on
+                    会换新密码；off 删除密码），nexus config show --reveal 查看，填进
+                    客户端 obfs 的 password。开启后 UDP 443 只接受混淆包，普通 QUIC
+                    与 HTTP/3 伪装页都打不开，所有 Hy2 客户端必须同步配置。
+                    重启服务生效。del obfs 等同 off
   limit KEY VALUE   覆盖启动时推导的内存参数。KEY：
                       fraction     可用内存百分比，30 或 0.30
                       ceiling      硬顶，默认 200mib
@@ -597,6 +612,20 @@ mod tests {
         assert!(Opts::parse(&args("config del hy2-devices 3")).is_err());
         let o = Opts::parse(&args("config -h")).unwrap();
         assert!(matches!(o.cmd, Command::Help(t) if t.contains("hy2-devices")));
+    }
+
+    #[test]
+    fn obfs_commands_parse() {
+        let o = Opts::parse(&args("config set obfs on")).unwrap();
+        assert!(matches!(o.cmd, Command::SetObfs(v) if v == "on"));
+        let o = Opts::parse(&args("config set obfs off")).unwrap();
+        assert!(matches!(o.cmd, Command::SetObfs(v) if v == "off"));
+        let o = Opts::parse(&args("config del obfs")).unwrap();
+        assert!(matches!(o.cmd, Command::DelObfs));
+        assert!(Opts::parse(&args("config set obfs")).is_err());
+        assert!(Opts::parse(&args("config del obfs now")).is_err());
+        let o = Opts::parse(&args("config -h")).unwrap();
+        assert!(matches!(o.cmd, Command::Help(t) if t.contains("salamander")));
     }
 
     #[test]

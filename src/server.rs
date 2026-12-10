@@ -48,6 +48,8 @@ pub struct Shared {
     pub quic_pool: Arc<Pool>,
     pub bw: Arc<Bandwidth>,
     pub per_conn: usize,
+    /// Hy2 salamander obfuscation, when switched on in the database.
+    pub obfs: Option<Arc<crate::obfs::Salamander>>,
     pub hs: Arc<Semaphore>,
     /// Concurrent handshakes and decoy pages per source (/64 for IPv6).
     pub per_ip: std::sync::Mutex<HashMap<IpAddr, u32>>,
@@ -259,6 +261,10 @@ impl Shared {
         } else {
             None
         };
+        let obfs = match &cfg.obfs_password {
+            Some(p) => Some(Arc::new(crate::obfs::Salamander::new(p.as_bytes())?)),
+            None => None,
+        };
         let names: Vec<String> = cfg.users.iter().map(|u| u.name.clone()).collect();
         let stats = Arc::new(Stats::load(stats::traffic_path(&opts.db), &names));
         let cert_not_after = Arc::new(std::sync::Mutex::new(cfg.cert_not_after));
@@ -294,6 +300,7 @@ impl Shared {
             quic_pool,
             bw: Bandwidth::new(plan.bw_up, plan.bw_down),
             per_conn: plan.per_conn as usize,
+            obfs,
             // Reading a ClientHello needs only a few KiB, so slots are cheap;
             // the per-IP limit keeps one source from holding them all.
             hs: Arc::new(Semaphore::new(HS_SLOTS)),
@@ -335,6 +342,10 @@ async fn spawn_udp(shared: Arc<Shared>, addr: SocketAddr) {
             let certs = certs_view(Arc::clone(&shared)).await;
             let quic_pool = Arc::clone(&shared.quic_pool);
             let bw = Arc::clone(&shared.bw);
+            let obfs = shared.obfs.clone();
+            if obfs.is_some() {
+                ::log::info!("hy2 salamander obfuscation on; plain QUIC is not accepted on udp");
+            }
             let (tx, mut rx) = tokio::sync::mpsc::channel::<QuicSession>(64);
             // The endpoint only returns on a setup error. Restart it on the
             // same socket rather than leaving UDP dead with udp_started set.
@@ -347,6 +358,7 @@ async fn spawn_udp(shared: Arc<Shared>, addr: SocketAddr) {
                         Arc::clone(&quic_pool),
                         Arc::clone(&bw),
                         tx.clone(),
+                        obfs.clone(),
                     )
                     .await;
                     if let Err(e) = r {
