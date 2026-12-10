@@ -524,6 +524,8 @@ pub struct ResourceSources {
     /// connections.
     pub vless: Arc<SessionCap>,
     pub hy2: Arc<SessionCap>,
+    /// The memory plan's VLESS session cap, before the per-user bound.
+    pub vless_mem_cap: u32,
 }
 
 /// A global session cap (a semaphore) that also remembers the highest number
@@ -661,6 +663,7 @@ impl Stats {
             r.bw_down = src.bw_down;
             r.cert_not_after = *src.cert_not_after.lock().unwrap_or_else(|p| p.into_inner());
             r.caps = Some((CapUse::of(&src.vless), CapUse::of(&src.hy2)));
+            r.vless_mem_cap = Some(src.vless_mem_cap);
         }
         r
     }
@@ -895,6 +898,10 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
             "\t{}\t{}\t{}\t{}\t{}\t{}\n",
             v.now, v.max, v.peak, h.now, h.max, h.peak
         ));
+        if let Some(m) = res.vless_mem_cap {
+            s.pop();
+            s.push_str(&format!("\t{m}\n"));
+        }
     }
     if !res.version.is_empty() {
         s.push_str(&format!("V\t{}\n", res.version));
@@ -969,6 +976,11 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                             peak: n(15)?,
                         },
                     ))
+                } else {
+                    None
+                },
+                vless_mem_cap: if f.len() >= 17 {
+                    Some(num(f[16])?.min(u32::MAX as u64) as u32)
                 } else {
                     None
                 },
@@ -1412,6 +1424,9 @@ pub struct Resources {
     /// VLESS sessions and Hy2 client connections against their caps;
     /// `None` from a daemon older than 0.4.0.
     pub caps: Option<(CapUse, CapUse)>,
+    /// Memory-derived VLESS cap, a 17th field of the `R` line (older CLIs
+    /// ignore trailing fields); `None` from a daemon older than 0.5.1.
+    pub vless_mem_cap: Option<u32>,
 }
 
 /// What `nexus stat` shows about the certificate, read from the database
@@ -1463,7 +1478,17 @@ fn status_table(
     // Groups of (label, value) rows; a separator line goes between groups.
     let mut groups: Vec<Vec<(&str, String)>> = Vec::new();
 
-    let mut g = vec![("状态", if daemon { "运行中" } else { "未运行" }.to_string())];
+    // The daemon's own version rides along while it runs, so the table says
+    // which release is live after an upgrade.
+    let state = match live
+        .map(|r| r.version.as_str())
+        .filter(|v| daemon && !v.is_empty())
+    {
+        Some(v) => format!("运行中（v{v}）"),
+        None if daemon => "运行中".to_string(),
+        None => "未运行".to_string(),
+    };
+    let mut g = vec![("状态", state)];
     if daemon {
         let online = rows.iter().filter(|r| r.online()).count();
         let total = rows.iter().filter(|r| r.current).count();
@@ -1497,7 +1522,7 @@ fn status_table(
             // daemon-wide caps stay internal (logged at start).
             let cap = |c: CapUse| format!("{}（峰值 {}）", c.now, c.peak);
             let streams: u64 = rows.iter().map(|r| r.hy2 as u64).sum();
-            groups.push(vec![
+            let mut group = vec![
                 ("VLESS 代理", cap(v)),
                 (
                     "Hy2 代理",
@@ -1508,7 +1533,17 @@ fn status_table(
                     ),
                 ),
                 ("Hy2 客户端", cap(h)),
-            ]);
+            ];
+            let users = rows.iter().filter(|r| r.current).count() as u64;
+            if let (Some(mem), true) = (r.vless_mem_cap, users > 0) {
+                let each = mem as u64 / users;
+                let mut text = format!("每用户 {each} 个 VLESS 代理");
+                if let Some(set) = cert.vless_per_user.filter(|s| *s as u64 > each) {
+                    text.push_str(&format!("，低于设定的 {set}"));
+                }
+                group.push(("内存可承载", text));
+            }
+            groups.push(group);
         }
         groups.push(vec![
             (
@@ -2143,7 +2178,7 @@ mod tests {
             bw_up: 37_500_000,
             bw_down: 37_500_000,
             cert_not_after: Some(crate::util::now_unix() + 61 * 86400 + 3600),
-            version: "0.4.0".to_string(),
+            version: "0.5.1".to_string(),
             caps: Some((
                 CapUse {
                     now: 3,
@@ -2156,6 +2191,7 @@ mod tests {
                     peak: 4,
                 },
             )),
+            vless_mem_cap: Some(3790),
         }
     }
 
@@ -2175,7 +2211,7 @@ mod tests {
         let running = "\
 守护进程
 ┌────────────┬─────────────────────────────────────────┐
-│ 状态       │ 运行中                                  │
+│ 状态       │ 运行中（v0.5.1）                        │
 │ 在线用户   │ 1 人（共 2 人）                         │
 ├────────────┼─────────────────────────────────────────┤
 │ 内存       │ 14.3 MiB（上限 200 MiB，7%）            │
@@ -2184,6 +2220,7 @@ mod tests {
 │ VLESS 代理 │ 3（峰值 9）                             │
 │ Hy2 代理   │ 12 个（每客户端上限 1024 TCP、256 UDP） │
 │ Hy2 客户端 │ 2（峰值 4）                             │
+│ 内存可承载 │ 每用户 1895 个 VLESS 代理               │
 ├────────────┼─────────────────────────────────────────┤
 │ 上行速率   │ 1.2 Mbps（上限 300 Mbps）               │
 │ 下行速率   │ 18.6 Mbps（上限 300 Mbps）              │
@@ -2235,6 +2272,50 @@ mod tests {
             render(&user_example(), false, None, &example_cert()),
             stopped
         );
+    }
+
+    #[test]
+    fn memory_headroom_row_per_user_and_warning_when_below_the_setting() {
+        let mut r = example_resources();
+        let t = render(&user_example(), true, Some(&r), &example_cert());
+        assert!(
+            t.contains("│ 内存可承载 │ 每用户 1895 个 VLESS 代理"),
+            "{t}"
+        );
+        assert!(!t.contains("低于设定"), "{t}");
+        // 700 / 2 users = 350, below the configured 512.
+        r.vless_mem_cap = Some(700);
+        let t = render(&user_example(), true, Some(&r), &example_cert());
+        assert!(
+            t.contains("每用户 350 个 VLESS 代理，低于设定的 512"),
+            "{t}"
+        );
+        // Equal to the setting is not below it.
+        r.vless_mem_cap = Some(1024);
+        let t = render(&user_example(), true, Some(&r), &example_cert());
+        assert!(t.contains("每用户 512 个 VLESS 代理 "), "{t}");
+        // No users, or a daemon that does not send the cap: no row.
+        let t = render(&[], true, Some(&r), &example_cert());
+        assert!(!t.contains("内存可承载"), "{t}");
+        r.vless_mem_cap = None;
+        let t = render(&user_example(), true, Some(&r), &example_cert());
+        assert!(!t.contains("内存可承载"), "{t}");
+    }
+
+    #[test]
+    fn memory_cap_is_a_trailing_r_field_that_a_v0_4_reader_ignores() {
+        let text = encode_reply(&[], &example_resources());
+        let r = text.lines().nth(1).unwrap();
+        let f: Vec<&str> = r.split('\t').collect();
+        assert_eq!(f.len(), 17);
+        assert_eq!(f[16], "3790");
+        assert_eq!(
+            parse_reply(&text).unwrap().1.unwrap().vless_mem_cap,
+            Some(3790)
+        );
+        // A 0.5.0-style reply (16 fields) reads as no cap.
+        let old = "NEXUS-STATS 1\nR\t1\t2\t3\t4\t5\t6\t7\t8\t-\t1\t2\t3\t4\t5\t6\n";
+        assert_eq!(parse_reply(old).unwrap().1.unwrap().vless_mem_cap, None);
     }
 
     #[test]
@@ -2669,7 +2750,11 @@ pub fn render_daily(user: &str, deleted: bool, days: &[DayTraffic], offset_min: 
         col_width(&["上行"], &up).max(dw(&human(sum.0))),
         col_width(&["下行"], &down).max(dw(&human(sum.1))),
         col_width(&["合计"], &total).max(dw(&sum_total)),
-        bars.iter().map(|b| dw(b)).max().unwrap_or(0),
+        bars.iter()
+            .map(|b| dw(b))
+            .max()
+            .unwrap_or(0)
+            .max(dw("比例")),
     ];
     let n = w.len();
     let header = vec![
@@ -2677,7 +2762,7 @@ pub fn render_daily(user: &str, deleted: bool, days: &[DayTraffic], offset_min: 
         Cell::new("上行", Align::Right),
         Cell::new("下行", Align::Right),
         Cell::new("合计", Align::Right),
-        Cell::new("", Align::Left),
+        Cell::new("比例", Align::Left),
     ];
     let mut body: Vec<Vec<Cell>> = Vec::new();
     for i in (0..days.len()).rev() {

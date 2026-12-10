@@ -272,6 +272,7 @@ impl Shared {
         stats.set_sources(stats::ResourceSources {
             vless: Arc::clone(&vless),
             hy2: Arc::clone(&hy2),
+            vless_mem_cap: plan.vless_sessions,
             pool: Arc::clone(&vless_pool),
             ceiling: plan.ceiling,
             bw_up: plan.bw_up,
