@@ -21,12 +21,23 @@ pub enum Command {
     DelLimit(String),
     DelAcmeEmail,
     DelAcmeDirectory,
-    GenReality { force: bool },
-    GenUser { name: String, force: bool },
+    GenReality {
+        force: bool,
+    },
+    GenUser {
+        name: String,
+        force: bool,
+    },
     RmUser(String),
     Check,
-    Show { reveal: bool },
+    Show {
+        reveal: bool,
+    },
     Stats,
+    /// `nexus stat <user>`: that user's traffic per day.
+    UserStats(String),
+    SetTimezone(String),
+    DelTimezone,
     Upgrade(crate::upgrade::Options),
     Version,
 }
@@ -147,7 +158,13 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
         if rest.len() == 2 && matches!(rest[1].as_str(), "-h" | "--help" | "help") {
             return Ok(Command::Help(stats_help()));
         }
-        return Err(err!("stat takes no arguments: {}", rest[1..].join(" ")));
+        if rest.len() == 2 && !rest[1].starts_with('-') {
+            return Ok(Command::UserStats(rest[1].clone()));
+        }
+        return Err(err!(
+            "stat takes at most one user name: {}",
+            rest[1..].join(" ")
+        ));
     }
     if rest[0] == "version" && rest.len() == 1 {
         return Ok(Command::Version);
@@ -238,6 +255,12 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
         Some("del") if rest.get(2).map(String::as_str) == Some("limit") && rest.len() == 4 => {
             Ok(Command::DelLimit(rest[3].clone()))
         }
+        Some("set") if rest.get(2).map(String::as_str) == Some("timezone") && rest.len() == 4 => {
+            Ok(Command::SetTimezone(rest[3].clone()))
+        }
+        Some("del") if rest.get(2).map(String::as_str) == Some("timezone") && rest.len() == 3 => {
+            Ok(Command::DelTimezone)
+        }
         Some("del") if rest.get(2).map(String::as_str) == Some("acme-email") && rest.len() == 3 => {
             Ok(Command::DelAcmeEmail)
         }
@@ -264,6 +287,7 @@ nexus — VLESS Reality 与 Hysteria2 服务器
   nexus [全局选项] run             前台运行服务器（OpenRC 使用这一条）
   nexus [全局选项] config ...      读写二进制数据库
   nexus [全局选项] stat            在线用户、连接数与 24 小时 / 30 天流量
+  nexus [全局选项] stat USER       某个用户最近 30 天每天的流量
   nexus [全局选项] upgrade         升级到 GitHub 上的最新版本（需要 root）
   nexus version | --version        显示版本
   nexus -h | --help | help         本说明，退出码 0
@@ -330,6 +354,7 @@ nexus stat — 谁在线、各有多少连接、各用了多少流量
 
 用法
   nexus [--db PATH] stat
+  nexus [--db PATH] stat USER
 
 显示（三个表格）
   守护进程  每行一项，用横线分组：
@@ -355,6 +380,21 @@ nexus stat — 谁在线、各有多少连接、各用了多少流量
 查询通过 <db>.sock 本地套接字（权限 0600，属于守护进程用户），请用 root 运行。
 不显示密码、UUID 和链接。
 
+stat USER
+  某个用户最近 30 天每天的上行、下行、合计，新的一天在上，最后一行是 30 天合计，
+  每天后面有按合计比例画的小条。没有流量的日子显示 0 B；今天和最早一天可能不满一天。
+  按天切分用的时区默认是北京时间（UTC+08:00），可用
+  nexus config set timezone +05:30 之类修改（-14:00 到 +14:00）。
+  已删除但还有历史的用户也能查，标题会标“（已删除）”；没有这个用户则报错。
+  守护进程在运行时包含还没落盘的流量；没运行时只统计已落盘的（每分钟落盘一次）。
+
+  某个用户最近 30 天每天的上行、下行、合计，新的一天在上，最后一行是 30 天合计，
+  每天后面有按合计比例画的小条。没有流量的日子显示 0 B；今天和最早一天可能不满一天。
+  按天切分用的时区默认是北京时间（UTC+08:00），可用
+  nexus config set timezone +05:30 之类修改（-14:00 到 +14:00）。
+  已删除但还有历史的用户也能查，标题会标“（已删除）”；没有这个用户则报错。
+  守护进程在运行时包含还没落盘的流量；没运行时只统计已落盘的（每分钟落盘一次）。
+
 访问日志（--log 指定的文件）每个代理连接两行：
   conn open  proto=vless|hy2|hy2-udp user=名字 src=来源IP:端口 dst=目标域名或IP:端口
   conn close ... dur=时长 up=上行字节 down=下行字节
@@ -372,6 +412,7 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config set acme-email EMAIL
   nexus config set acme-directory HTTPS-URL
   nexus config set limit KEY VALUE
+  nexus config set timezone OFFSET
   nexus config add user NAME
   nexus config gen user NAME [--force]
   nexus config gen reality [--force]
@@ -380,6 +421,7 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config del limit KEY
   nexus config del acme-email
   nexus config del acme-directory
+  nexus config del timezone
   nexus config check
   nexus config show [--reveal]
   nexus config -h
@@ -389,6 +431,8 @@ set / add / del
   bandwidth         必填。UP DOWN，见 nexus -h
   acme-email        写入 ACME 账户 contact（mailto:）
   acme-directory    覆盖 --acme-directory，必须是 https URL
+  timezone OFFSET   stat USER 按天切分用的时区偏移，如 +08:00、-05:00、+05:30、utc；
+                    默认 +08:00（北京时间）。del timezone 恢复默认
   limit KEY VALUE   覆盖启动时推导的内存参数。KEY：
                       fraction     可用内存百分比，30 或 0.30
                       ceiling      硬顶，默认 200mib
@@ -501,7 +545,10 @@ mod tests {
         }
         let o = Opts::parse(&args("stat")).unwrap();
         assert!(matches!(o.cmd, Command::Stats));
-        assert!(Opts::parse(&args("stat extra")).is_err());
+        assert!(
+            matches!(Opts::parse(&args("stat extra")).unwrap().cmd, Command::UserStats(u) if u == "extra")
+        );
+        assert!(Opts::parse(&args("stat a b")).is_err());
         let o = Opts::parse(&args("stat -h")).unwrap();
         assert!(matches!(o.cmd, Command::Help(t) if t.contains("conn open")));
         let o = Opts::parse(&args("config -h")).unwrap();

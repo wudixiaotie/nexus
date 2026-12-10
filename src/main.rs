@@ -49,6 +49,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let Command::UserStats(user) = &opts.cmd {
+        return match nexus::stats::cmd_user_stats(&opts.db, user) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nexus: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if !matches!(opts.cmd, Command::Run) {
         return match dispatch_config(&opts) {
             Ok(()) => ExitCode::SUCCESS,
@@ -87,7 +96,10 @@ fn main() -> ExitCode {
 fn dispatch_config(opts: &Opts) -> nexus::Result<()> {
     let res = dispatch_config_inner(opts);
     // The daemon reads the DB once at startup (M13).
-    let changes = !matches!(opts.cmd, Command::Check | Command::Show { .. });
+    let changes = !matches!(
+        opts.cmd,
+        Command::Check | Command::Show { .. } | Command::SetTimezone(_) | Command::DelTimezone
+    );
     if res.is_ok() && changes {
         eprintln!("nexus: saved; restart the service to apply (rc-service nexus restart)");
     }
@@ -100,6 +112,8 @@ fn dispatch_config_inner(opts: &Opts) -> nexus::Result<()> {
         Command::SetBandwidth(up, down) => config::cmd_set_bandwidth(&opts.db, up, down),
         Command::SetLimit(k, v) => config::cmd_set_limit(&opts.db, k, v),
         Command::SetAcmeEmail(e) => config::cmd_set_acme_email(&opts.db, e),
+        Command::SetTimezone(t) => config::cmd_set_timezone(&opts.db, t),
+        Command::DelTimezone => config::cmd_del_timezone(&opts.db),
         Command::SetAcmeDirectory(u) => config::cmd_set_acme_directory(&opts.db, u),
         Command::DelLimit(k) => config::cmd_del_limit(&opts.db, k),
         Command::DelAcmeEmail => config::cmd_del_acme_email(&opts.db),
@@ -112,6 +126,7 @@ fn dispatch_config_inner(opts: &Opts) -> nexus::Result<()> {
         Command::Help(_)
         | Command::Run
         | Command::Stats
+        | Command::UserStats(_)
         | Command::Upgrade(_)
         | Command::Version => {
             unreachable!()

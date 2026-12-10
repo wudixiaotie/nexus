@@ -87,6 +87,63 @@ pub struct Config {
     pub acme_directory: Option<String>,
     /// Outcome of the last certificate order the daemon tried.
     pub acme_last: Option<AcmeAttempt>,
+    /// Offset from UTC, in minutes, that `nexus stat <user>` uses to cut
+    /// days. `None` means the default, Beijing time (UTC+8).
+    pub tz_offset_min: Option<i16>,
+}
+
+/// Default day boundary offset: Beijing time.
+pub const DEFAULT_TZ_OFFSET_MIN: i16 = 8 * 60;
+
+impl Config {
+    pub fn tz_offset_min(&self) -> i16 {
+        self.tz_offset_min.unwrap_or(DEFAULT_TZ_OFFSET_MIN)
+    }
+}
+
+/// Parse `+08:00`, `-5`, `+05:30`, `UTC+8`, `utc`, `8`.
+pub fn parse_tz_offset(s: &str) -> Result<i16> {
+    let mut t = s.trim().to_ascii_lowercase();
+    for p in ["utc", "gmt"] {
+        if let Some(r) = t.strip_prefix(p) {
+            t = r.trim().to_string();
+            break;
+        }
+    }
+    if t.is_empty() {
+        return Ok(0);
+    }
+    let (sign, rest) = match t.as_bytes()[0] {
+        b'-' => (-1i32, &t[1..]),
+        b'+' => (1, &t[1..]),
+        _ => (1, t.as_str()),
+    };
+    let (h, m) = match rest.split_once(':') {
+        Some((h, m)) => (h, m),
+        None => (rest, "0"),
+    };
+    let digits = |x: &str| !x.is_empty() && x.len() <= 2 && x.bytes().all(|b| b.is_ascii_digit());
+    if !digits(h) || !digits(m) {
+        return Err(err!(
+            "时区偏移格式不对：{s}（例如 +08:00、-05:00、+05:30、utc）"
+        ));
+    }
+    let (h, m): (i32, i32) = (h.parse().unwrap_or(0), m.parse().unwrap_or(0));
+    if m > 59 {
+        return Err(err!("时区偏移格式不对：{s}（分钟要小于 60）"));
+    }
+    let total = sign * (h * 60 + m);
+    if !(-14 * 60..=14 * 60).contains(&total) {
+        return Err(err!("时区偏移超出范围：{s}（-14:00 到 +14:00）"));
+    }
+    Ok(total as i16)
+}
+
+/// `+08:00`, `-05:30`.
+pub fn format_tz_offset(min: i16) -> String {
+    let sign = if min < 0 { '-' } else { '+' };
+    let a = min.unsigned_abs();
+    format!("{sign}{:02}:{:02}", a / 60, a % 60)
 }
 
 /// One ACME order attempt: when, whether it produced a certificate, and a
@@ -134,6 +191,9 @@ impl AcmeAttempt {
     }
 }
 
+/// Extension field type: timezone offset in minutes, i16 big-endian.
+const EXT_TZ_OFFSET: u8 = 1;
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -150,6 +210,7 @@ impl Default for Config {
             acme_email: None,
             acme_directory: None,
             acme_last: None,
+            tz_offset_min: None,
         }
     }
 }
@@ -291,6 +352,14 @@ impl Config {
             body.push(a.ok as u8);
             put_str(&mut body, &a.error)?;
         }
+        if let Some(tz) = self.tz_offset_min {
+            // Extension section (v0.4.0): u8 fields, then TLV entries
+            // (u8 type, u8 length, value). Readers skip unknown types.
+            body.push(1);
+            body.push(EXT_TZ_OFFSET);
+            body.push(2);
+            body.extend_from_slice(&tz.to_be_bytes());
+        }
         Ok(body)
     }
 
@@ -359,6 +428,24 @@ impl Config {
             let ok = take_u8(&mut body)? != 0;
             let error = take_str(&mut body)?;
             cfg.acme_last = Some(AcmeAttempt { at, ok, error });
+        }
+        if !body.is_empty() {
+            let n = take_u8(&mut body)?;
+            for _ in 0..n {
+                let kind = take_u8(&mut body)?;
+                let len = take_u8(&mut body)? as usize;
+                if body.len() < len {
+                    return Err(err!("database truncated"));
+                }
+                let (value, rest) = body.split_at(len);
+                body = rest;
+                if kind == EXT_TZ_OFFSET && len == 2 {
+                    let tz = i16::from_be_bytes([value[0], value[1]]);
+                    if (-14 * 60..=14 * 60).contains(&tz) {
+                        cfg.tz_offset_min = Some(tz);
+                    }
+                }
+            }
         }
         if !body.is_empty() {
             return Err(err!("database trailing bytes"));
@@ -814,6 +901,28 @@ pub fn cmd_check(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn cmd_set_timezone(path: &Path, value: &str) -> Result<()> {
+    let tz = parse_tz_offset(value)?;
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = load_or_empty(path)?;
+    cfg.tz_offset_min = Some(tz);
+    cfg.store(path)?;
+    println!("timezone {}", format_tz_offset(tz));
+    Ok(())
+}
+
+pub fn cmd_del_timezone(path: &Path) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = Config::load(path)?;
+    cfg.tz_offset_min = None;
+    cfg.store(path)?;
+    println!(
+        "timezone {}（默认，北京时间）",
+        format_tz_offset(DEFAULT_TZ_OFFSET_MIN)
+    );
+    Ok(())
+}
+
 pub fn cmd_set_acme_email(path: &Path, email: &str) -> Result<()> {
     let _lock = DbLock::acquire(path)?;
     if !email.contains('@') || email.contains(['"', '\\', ' ']) {
@@ -1045,6 +1154,21 @@ pub fn show_text(path: &Path, reveal: bool) -> Result<String> {
             .unwrap_or_else(|| "默认 Let's Encrypt".into()),
         "",
     ));
+    let tz = cfg.tz_offset_min();
+    let tz_text = if tz == DEFAULT_TZ_OFFSET_MIN {
+        format!(
+            "{}（北京时间{}）",
+            format_tz_offset(tz),
+            if cfg.tz_offset_min.is_some() {
+                ""
+            } else {
+                "，默认"
+            }
+        )
+    } else {
+        format_tz_offset(tz)
+    };
+    rows.push(r3("时区 timezone", tz_text, "stat <用户> 按此切分每天"));
     out.push_str(&section("服务器与证书", &rows));
 
     // Reality.
@@ -1295,6 +1419,40 @@ mod tests {
         assert_eq!(Config::decode_body(&body).unwrap().acme_last, cfg.acme_last);
         // A truncated record is rejected, not half-read.
         assert!(Config::decode_body(&body[..body.len() - 2]).is_err());
+    }
+
+    #[test]
+    fn timezone_offset_roundtrips_and_parses() {
+        assert_eq!(parse_tz_offset("+08:00").unwrap(), 480);
+        assert_eq!(parse_tz_offset("-5").unwrap(), -300);
+        assert_eq!(parse_tz_offset("+05:30").unwrap(), 330);
+        assert_eq!(parse_tz_offset("UTC+8").unwrap(), 480);
+        assert_eq!(parse_tz_offset("utc").unwrap(), 0);
+        assert_eq!(parse_tz_offset("-14:00").unwrap(), -840);
+        for bad in ["+15:00", "abc", "+8:60", "+-3", "8:0:0"] {
+            assert!(parse_tz_offset(bad).is_err(), "{bad}");
+        }
+        assert_eq!(format_tz_offset(480), "+08:00");
+        assert_eq!(format_tz_offset(-330), "-05:30");
+        let mut cfg = Config::default();
+        cfg.domain = "example.com".into();
+        cfg.acme_last = Some(AcmeAttempt::success(5));
+        assert_eq!(cfg.tz_offset_min(), DEFAULT_TZ_OFFSET_MIN);
+        let plain = cfg.encode().unwrap();
+        cfg.tz_offset_min = Some(-330);
+        let with = cfg.encode().unwrap();
+        assert_eq!(Config::decode(&plain).unwrap().tz_offset_min, None);
+        assert_eq!(Config::decode(&with).unwrap().tz_offset_min, Some(-330));
+        assert_eq!(Config::decode(&with).unwrap().acme_last, cfg.acme_last);
+        // An unknown extension type is skipped.
+        let mut body = cfg.encode_body().unwrap();
+        let n = body.len() - 5;
+        body[n] += 1; // one more field
+        body.extend_from_slice(&[9, 3, 1, 2, 3]);
+        assert_eq!(
+            Config::decode_body(&body).unwrap().tz_offset_min,
+            Some(-330)
+        );
     }
 
     #[test]

@@ -109,6 +109,14 @@ impl History {
         t
     }
 
+    /// Every hourly bucket of one user, by hour (unix/3600).
+    pub fn buckets(&self, name: &str) -> Vec<(u32, Pair)> {
+        self.users
+            .get(name)
+            .map(|b| b.iter().map(|(h, p)| (*h, *p)).collect())
+            .unwrap_or_default()
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &String> {
         self.users.keys()
     }
@@ -659,6 +667,13 @@ impl Stats {
         }
     }
 
+    /// A copy of the hourly history, rolled up to `now` (includes counters
+    /// not yet written to the traffic file).
+    pub fn history(&self, now: u64) -> History {
+        self.roll(now);
+        self.hist.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     /// Roll and write synchronously (shutdown).
     pub fn flush_now(&self, now: u64) {
         if let Some(b) = self.pending(now) {
@@ -724,6 +739,57 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
     let mut s = db.as_os_str().to_os_string();
     s.push(suffix);
     PathBuf::from(s)
+}
+
+// ---------------------------------------------------------------------------
+// `nexus stat <user>` over the control socket. Request: `history\n`. Reply:
+// a header, then `D\t<user>` and `B\t<hour>\t<up>\t<down>` lines. A daemon
+// older than 0.4.0 answers `ERR unknown command`; the CLI then uses the file.
+
+pub fn encode_history(h: &History) -> String {
+    let mut s = String::from("NEXUS-HISTORY 1\n");
+    for name in h.names() {
+        s.push_str(&format!("D\t{name}\n"));
+        for (hour, (up, down)) in h.buckets(name) {
+            s.push_str(&format!("B\t{hour}\t{up}\t{down}\n"));
+        }
+    }
+    s
+}
+
+pub fn parse_history(text: &str) -> Result<History> {
+    let mut lines = text.lines();
+    if lines.next() != Some("NEXUS-HISTORY 1") {
+        return Err(err!("daemon does not support per-user history"));
+    }
+    let mut h = History::default();
+    let mut cur: Option<String> = None;
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        match (f[0], f.len()) {
+            ("D", 2) => cur = Some(f[1].to_string()),
+            ("B", 4) => {
+                let name = cur
+                    .as_deref()
+                    .ok_or_else(|| err!("bucket before user in history reply"))?;
+                let hour: u32 = f[1].parse().map_err(|_| err!("bad hour in history"))?;
+                let num = |s: &str| s.parse::<u64>().map_err(|_| err!("bad number in history"));
+                h.add(name, hour, num(f[2])?, num(f[3])?);
+            }
+            _ => return Err(err!("bad history line")),
+        }
+    }
+    Ok(h)
+}
+
+/// Ask the daemon for its hourly history. `Ok(None)` when no daemon is
+/// listening or it predates the request.
+pub fn query_history(db: &Path) -> Result<Option<History>> {
+    match control_request(db, b"history\n")? {
+        Some(text) if text.starts_with("ERR ") => Ok(None),
+        Some(text) => parse_history(&text).map(Some),
+        None => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -900,6 +966,8 @@ pub async fn serve_control(stats: Arc<Stats>, path: PathBuf) {
             }
             let reply = if line.trim() == "stats" {
                 encode_reply(&stats.snapshot(crate::util::now_unix()), &stats.resources())
+            } else if line.trim() == "history" {
+                encode_history(&stats.history(crate::util::now_unix()))
             } else {
                 "ERR unknown command\n".to_string()
             };
@@ -910,7 +978,9 @@ pub async fn serve_control(stats: Arc<Stats>, path: PathBuf) {
 }
 
 /// CLI side. `Ok(None)` when no daemon is listening.
-pub fn query_daemon(db: &Path) -> Result<Option<(Vec<UserRow>, Option<Resources>)>> {
+/// Send one request line to the control socket. `Ok(None)` when no daemon
+/// is listening.
+fn control_request(db: &Path, request: &[u8]) -> Result<Option<String>> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     let path = socket_path(db);
@@ -934,10 +1004,18 @@ pub fn query_daemon(db: &Path) -> Result<Option<(Vec<UserRow>, Option<Resources>
     let t = Some(Duration::from_secs(3));
     let _ = s.set_read_timeout(t);
     let _ = s.set_write_timeout(t);
-    s.write_all(b"stats\n")?;
+    s.write_all(request)?;
     let mut text = String::new();
     s.take(MAX_REPLY).read_to_string(&mut text)?;
-    parse_reply(&text).map(Some)
+    Ok(Some(text))
+}
+
+/// CLI side. `Ok(None)` when no daemon is listening.
+pub fn query_daemon(db: &Path) -> Result<Option<(Vec<UserRow>, Option<Resources>)>> {
+    match control_request(db, b"stats\n")? {
+        Some(text) => parse_reply(&text).map(Some),
+        None => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,7 +1542,7 @@ fn conn_table(rows: &[UserRow]) -> String {
     let w = vec![nw, vw, hw, iw];
     let n = w.len();
     let mut body = Vec::new();
-    for (i, r) in rows.iter().enumerate() {
+    for (i, _r) in rows.iter().enumerate() {
         body.push(vec![
             Cell::new(&names[i], Align::Left),
             Cell::new(&vless[i], Align::Right),
@@ -2266,5 +2344,248 @@ mod tests {
         assert_eq!(mode, 0o600);
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `nexus stat <user>`: one user's traffic per day.
+
+/// One calendar day (in the configured offset) of a user's traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DayTraffic {
+    /// Local day number (days since 1970-01-01 in the offset).
+    pub day: i64,
+    pub up: u64,
+    pub down: u64,
+}
+
+/// Split the hourly buckets into calendar days for the configured UTC
+/// offset, keeping the `days` days that end today. Days without traffic are
+/// present with zeros. Oldest first.
+pub fn daily(buckets: &[(u32, Pair)], now: u64, offset_min: i16, days: i64) -> Vec<DayTraffic> {
+    let off = offset_min as i64 * 60;
+    let today = (now as i64 + off).div_euclid(86400);
+    let first = today - days + 1;
+    let mut out: Vec<DayTraffic> = (first..=today)
+        .map(|day| DayTraffic {
+            day,
+            ..Default::default()
+        })
+        .collect();
+    for (hour, (up, down)) in buckets {
+        let day = (*hour as i64 * 3600 + off).div_euclid(86400);
+        if day >= first && day <= today {
+            let e = &mut out[(day - first) as usize];
+            e.up = e.up.saturating_add(*up);
+            e.down = e.down.saturating_add(*down);
+        }
+    }
+    out
+}
+
+/// `MM-DD` of a local day number.
+fn month_day(day: i64) -> String {
+    let full = crate::config::utc_minute(day.max(0) as u64 * 86400);
+    full[5..10].to_string()
+}
+
+/// `+08:00` written as 「北京时间」 when it is the default, else `UTC+05:30`.
+pub fn tz_label(offset_min: i16) -> String {
+    if offset_min == crate::config::DEFAULT_TZ_OFFSET_MIN {
+        "北京时间".to_string()
+    } else {
+        format!(" UTC{}", crate::config::format_tz_offset(offset_min))
+    }
+}
+
+/// Inline bar of `v` against `max`, `width` columns of eighth-blocks.
+fn bar(v: u64, max: u64, width: usize) -> String {
+    const PARTS: [char; 7] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    if max == 0 || v == 0 {
+        return String::new();
+    }
+    let eighths = ((v as f64 / max as f64) * (width * 8) as f64).round() as usize;
+    let eighths = eighths.clamp(1, width * 8);
+    let (full, rem) = (eighths / 8, eighths % 8);
+    let mut s: String = "█".repeat(full);
+    if rem > 0 {
+        s.push(PARTS[rem - 1]);
+    }
+    s
+}
+
+pub fn render_daily(user: &str, deleted: bool, days: &[DayTraffic], offset_min: i16) -> String {
+    let title = format!(
+        "{user}{}  最近 30 天每日流量（按{}，新的在上）",
+        if deleted { "（已删除）" } else { "" },
+        tz_label(offset_min)
+    );
+    let up: Vec<String> = days.iter().map(|d| human(d.up)).collect();
+    let down: Vec<String> = days.iter().map(|d| human(d.down)).collect();
+    let total: Vec<String> = days
+        .iter()
+        .map(|d| human(d.up.saturating_add(d.down)))
+        .collect();
+    let dates: Vec<String> = days.iter().map(|d| month_day(d.day)).collect();
+    let mut sum = (0u64, 0u64);
+    for d in days {
+        sum.0 = sum.0.saturating_add(d.up);
+        sum.1 = sum.1.saturating_add(d.down);
+    }
+    let max = days
+        .iter()
+        .map(|d| d.up.saturating_add(d.down))
+        .max()
+        .unwrap_or(0);
+    let bars: Vec<String> = days
+        .iter()
+        .map(|d| bar(d.up.saturating_add(d.down), max, 20))
+        .collect();
+    let sum_total = human(sum.0.saturating_add(sum.1));
+    let (sum_up, sum_down) = (human(sum.0), human(sum.1));
+    let w = vec![
+        col_width(&["日期", "30 天合计"], &dates),
+        col_width(&["上行"], &up).max(dw(&human(sum.0))),
+        col_width(&["下行"], &down).max(dw(&human(sum.1))),
+        col_width(&["合计"], &total).max(dw(&sum_total)),
+        bars.iter().map(|b| dw(b)).max().unwrap_or(0),
+    ];
+    let n = w.len();
+    let header = vec![
+        Cell::new("日期", Align::Left),
+        Cell::new("上行", Align::Right),
+        Cell::new("下行", Align::Right),
+        Cell::new("合计", Align::Right),
+        Cell::new("", Align::Left),
+    ];
+    let mut body: Vec<Vec<Cell>> = Vec::new();
+    for i in (0..days.len()).rev() {
+        body.push(vec![
+            Cell::new(&dates[i], Align::Left),
+            Cell::new(&up[i], Align::Right),
+            Cell::new(&down[i], Align::Right),
+            Cell::new(&total[i], Align::Right),
+            Cell::new(&bars[i], Align::Left),
+        ]);
+    }
+    let foot = vec![
+        Cell::new("30 天合计", Align::Left),
+        Cell::new(&sum_up, Align::Right),
+        Cell::new(&sum_down, Align::Right),
+        Cell::new(&sum_total, Align::Right),
+        Cell::new("", Align::Left),
+    ];
+    let rules = 4;
+    let table = Table {
+        borders: simple_borders(n, rules),
+        w,
+        rows: vec![vec![header], body, vec![foot]],
+    }
+    .render();
+    format!("{title}\n{table}")
+}
+
+pub fn cmd_user_stats(db: &Path, user: &str) -> Result<()> {
+    let cfg = crate::config::Config::load(db).ok();
+    let in_config = cfg
+        .as_ref()
+        .map(|c| c.users.iter().any(|u| u.name == user))
+        .unwrap_or(false);
+    let offset = cfg.as_ref().map(|c| c.tz_offset_min()).unwrap_or(8 * 60);
+    // The daemon has the counters that are not flushed yet; without it the
+    // traffic file is the source.
+    let (hist, live) = match query_history(db)? {
+        Some(h) => (h, true),
+        None => (load_history(&traffic_path(db))?, false),
+    };
+    if !in_config && !hist.names().any(|n| n == user) {
+        return Err(err!("没有这个用户：{user}"));
+    }
+    let now = crate::util::now_unix();
+    let days = daily(&hist.buckets(user), now, offset, 30);
+    print!("{}", render_daily(user, !in_config, &days, offset));
+    if !live {
+        println!(
+            "  上行 = 客户端 → 服务器，下行 = 服务器 → 客户端；守护进程未运行，只统计已落盘的流量"
+        );
+    } else {
+        println!("  上行 = 客户端 → 服务器，下行 = 服务器 → 客户端");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod daily_tests {
+    use super::*;
+
+    const H: u64 = 3600;
+
+    #[test]
+    fn days_follow_the_offset_and_are_zero_when_empty() {
+        // 2026-12-11 16:00 UTC = 2026-12-12 00:00 Beijing. A bucket from
+        // nine hours earlier (07:00 UTC = 15:00 Beijing on the 11th) is on
+        // the previous Beijing day, but on the same UTC and New York day.
+        let now = 1_797_000_000 - (1_797_000_000 % 3600) + 2 * 3600;
+        let hour = (now / H) as u32;
+        let b = vec![
+            (hour - 9, (100, 200)),
+            (hour, (5, 7)),
+            (hour - 24 * 40, (9, 9)), // older than 30 days: ignored
+        ];
+        let bj = daily(&b, now, 8 * 60, 30);
+        assert_eq!(bj.len(), 30);
+        assert_eq!((bj[29].up, bj[29].down), (5, 7), "today in Beijing");
+        assert_eq!((bj[28].up, bj[28].down), (100, 200));
+        let half = daily(&b, now, 5 * 60 + 30, 30);
+        assert_eq!(
+            (half[29].up, half[29].down),
+            (105, 207),
+            "21:30 on the 11th"
+        );
+        let utc = daily(&b, now, 0, 30);
+        assert_eq!((utc[29].up, utc[29].down), (105, 207), "same UTC day");
+        let ny = daily(&b, now, -5 * 60, 30);
+        assert_eq!((ny[29].up, ny[29].down), (105, 207));
+        // Newest last in the data, oldest first; zeros for empty days.
+        assert!(bj.windows(2).all(|w| w[1].day == w[0].day + 1));
+        assert_eq!((bj[0].up, bj[0].down), (0, 0));
+    }
+
+    #[test]
+    fn history_reply_roundtrip() {
+        let mut h = History::default();
+        h.add("alice", 100, 1, 2);
+        h.add("alice", 101, 3, 4);
+        h.add("bob", 100, 5, 6);
+        let text = encode_history(&h);
+        assert_eq!(parse_history(&text).unwrap(), h);
+        assert!(parse_history("ERR unknown command\n").is_err());
+        assert!(parse_history("NEXUS-HISTORY 1\nB\t1\t2\t3\n").is_err());
+    }
+
+    #[test]
+    fn daily_render_is_rectangular_and_newest_first() {
+        let now = 1_797_000_000;
+        let hour = (now / H) as u32;
+        let days = daily(&[(hour, (1 << 20, 2 << 20))], now, 480, 30);
+        let t = render_daily("alice", false, &days, 480);
+        assert!(
+            t.starts_with("alice  最近 30 天每日流量（按北京时间，新的在上）"),
+            "{t}"
+        );
+        let first_day = t.lines().nth(4).unwrap();
+        assert!(
+            first_day.contains("3.0 MiB") && first_day.contains("█"),
+            "{first_day}"
+        );
+        assert!(t.contains("30 天合计"), "{t}");
+        let d = render_daily("gone", true, &days, -300);
+        assert!(
+            d.starts_with("gone（已删除）  最近 30 天每日流量（按 UTC-05:00"),
+            "{d}"
+        );
+        assert_eq!(bar(0, 10, 20), "");
+        assert_eq!(bar(10, 10, 20), "█".repeat(20));
+        assert_eq!(bar(1, 1000, 20), "▏");
     }
 }

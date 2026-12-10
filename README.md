@@ -20,10 +20,12 @@ nexus config add user alice       # UUID for VLESS, password for Hysteria2
 nexus config del user alice
 nexus config set limit rtt 250ms  # optional override; see below
 nexus config del limit rtt
+nexus config set timezone +08:00  # day boundary for `nexus stat USER`
 nexus config check
 nexus config show                 # hides the Reality public key, short id, user UUIDs and passwords; no links
 nexus config show --reveal        # shows those (never the Reality private key, never client links)
 nexus stat                        # who is online, connections per protocol, 24 h / 30 d traffic per user
+nexus stat alice                  # one user's traffic for each of the last 30 days
 nexus upgrade                     # replace this binary with the latest GitHub release (root)
 nexus version
 nexus                             # prints this help, exit 0
@@ -157,6 +159,28 @@ The VLESS and Hy2 client rows show the current count, the cap, the share used an
 ### The latest ACME attempt
 
 The daemon stores one record in the database: the time of the latest certificate order, whether it worked, and for a failure a short error (at most 120 bytes, one line). It is flag `0x80` in the body. A success is written in the same atomic store as the new certificate; a failure is written with its own load, change, store under the database lock (failures are at most one per ACME backoff step, so writes are rare). Every attempt overwrites the record, so repeated failures never grow the file. `nexus config` loads and stores the whole body under the same lock, so a config edit keeps the record, and a record write keeps config edits made meanwhile. `nexus stat` reads the record from the file, so a restart or a stopped daemon does not lose it. A database from before the record existed still reads: if it holds a certificate, the certificate's issue time is shown as the last (successful) attempt. A database that has the record cannot be opened by an older nexus (it stops at "trailing bytes"), so go back to an older binary only before the first attempt is recorded, or restore a database backup.
+
+### `nexus stat <user>`: daily traffic
+
+`nexus stat USER` shows one user's traffic for each of the last 30 days as a box table: 日期 (MM-DD), 上行, 下行, 合计, and a bar scaled to the busiest day. The newest day is on top and the last row is the 30-day total. Days without traffic show 0 B. Today is partial, and so is the oldest day, because the history keeps 30 × 24 hourly buckets.
+
+Days are cut at midnight in a configurable offset, Beijing time (UTC+08:00) by default. `nexus config set timezone OFFSET` takes `+08:00`, `-05:00`, `+05:30`, `utc`; `nexus config del timezone` restores the default. The title says which one is used (「按北京时间」 or 「按 UTC+05:30」). The offset is stored in an extension section at the end of the database body (a count of fields, then type/length/value entries; unknown types are skipped), so databases without it read as before.
+
+A user that was deleted but still has history works and is marked （已删除）. An unknown user is an error (exit 1): 「没有这个用户：NAME」. With the daemon running the CLI asks it for the hourly history (control socket request `history`), which includes counters not yet written to `<db>.traffic`; without the daemon it reads the file.
+
+```
+alice  最近 30 天每日流量（按北京时间，新的在上）
+┌───────────┬───────────┬───────────┬───────────┬──────────────────────┐
+│ 日期      │      上行 │      下行 │      合计 │                      │
+├───────────┼───────────┼───────────┼───────────┼──────────────────────┤
+│ 12-10     │ 309.3 KiB │   4.0 MiB │   4.3 MiB │ ▏                    │
+│ 12-09     │   3.4 MiB │  44.9 MiB │  48.3 MiB │ █▍                   │
+...
+├───────────┼───────────┼───────────┼───────────┼──────────────────────┤
+│ 30 天合计 │ 757.2 MiB │   9.8 GiB │  10.5 GiB │                      │
+└───────────┴───────────┴───────────┴───────────┴──────────────────────┘
+  上行 = 客户端 → 服务器，下行 = 服务器 → 客户端；守护进程未运行，只统计已落盘的流量
+```
 
 ## Hysteria2 password backoff
 
