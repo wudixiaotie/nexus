@@ -337,3 +337,15 @@ mod tests {
         assert_eq!(uuid_parse(&s).unwrap(), u);
     }
 }
+
+/// Monotonic milliseconds since the first call (M17), offset by a day so 0
+/// always reads as "long ago". A wall-clock step must not fire or postpone
+/// an idle check.
+pub fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 86_400_000
+}

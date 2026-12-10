@@ -90,12 +90,19 @@ pub struct Config {
     /// Offset from UTC, in minutes, that `nexus stat <user>` uses to cut
     /// days. `None` means the default, Beijing time (UTC+8).
     pub tz_offset_min: Option<i16>,
+    /// Most simultaneous Hy2 client connections per user. `None` means
+    /// [`crate::devices::DEFAULT_LIMIT`].
+    pub hy2_devices: Option<u32>,
 }
 
 /// Default day boundary offset: Beijing time.
 pub const DEFAULT_TZ_OFFSET_MIN: i16 = 8 * 60;
 
 impl Config {
+    pub fn hy2_devices(&self) -> u32 {
+        self.hy2_devices.unwrap_or(crate::devices::DEFAULT_LIMIT)
+    }
+
     pub fn tz_offset_min(&self) -> i16 {
         self.tz_offset_min.unwrap_or(DEFAULT_TZ_OFFSET_MIN)
     }
@@ -193,6 +200,8 @@ impl AcmeAttempt {
 
 /// Extension field type: timezone offset in minutes, i16 big-endian.
 const EXT_TZ_OFFSET: u8 = 1;
+/// Extension field type: Hy2 clients per user, one byte (1..=255).
+const EXT_HY2_DEVICES: u8 = 2;
 
 impl Default for Config {
     fn default() -> Self {
@@ -211,6 +220,7 @@ impl Default for Config {
             acme_directory: None,
             acme_last: None,
             tz_offset_min: None,
+            hy2_devices: None,
         }
     }
 }
@@ -352,13 +362,26 @@ impl Config {
             body.push(a.ok as u8);
             put_str(&mut body, &a.error)?;
         }
+        // Extension section (v0.4.0): u8 field count, then TLV entries
+        // (u8 type, u8 length, value). Readers skip unknown types.
+        let mut ext: Vec<Vec<u8>> = Vec::new();
         if let Some(tz) = self.tz_offset_min {
-            // Extension section (v0.4.0): u8 fields, then TLV entries
-            // (u8 type, u8 length, value). Readers skip unknown types.
-            body.push(1);
-            body.push(EXT_TZ_OFFSET);
-            body.push(2);
-            body.extend_from_slice(&tz.to_be_bytes());
+            let mut e = vec![EXT_TZ_OFFSET, 2];
+            e.extend_from_slice(&tz.to_be_bytes());
+            ext.push(e);
+        }
+        if let Some(n) = self.hy2_devices {
+            ext.push(vec![
+                EXT_HY2_DEVICES,
+                1,
+                n.clamp(1, crate::devices::MAX_LIMIT) as u8,
+            ]);
+        }
+        if !ext.is_empty() {
+            body.push(ext.len() as u8);
+            for e in ext {
+                body.extend_from_slice(&e);
+            }
         }
         Ok(body)
     }
@@ -444,6 +467,9 @@ impl Config {
                     if (-14 * 60..=14 * 60).contains(&tz) {
                         cfg.tz_offset_min = Some(tz);
                     }
+                }
+                if kind == EXT_HY2_DEVICES && len == 1 && value[0] >= 1 {
+                    cfg.hy2_devices = Some(value[0] as u32);
                 }
             }
         }
@@ -923,6 +949,36 @@ pub fn cmd_del_timezone(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Parse the `hy2-devices` value: a whole number, 1 to 255.
+pub fn parse_hy2_devices(s: &str) -> Result<u32> {
+    match s.trim().parse::<u32>() {
+        Ok(n) if (1..=crate::devices::MAX_LIMIT).contains(&n) => Ok(n),
+        _ => Err(err!(
+            "hy2-devices must be a whole number from 1 to {}",
+            crate::devices::MAX_LIMIT
+        )),
+    }
+}
+
+pub fn cmd_set_hy2_devices(path: &Path, value: &str) -> Result<()> {
+    let n = parse_hy2_devices(value)?;
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = load_or_empty(path)?;
+    cfg.hy2_devices = Some(n);
+    cfg.store(path)?;
+    println!("hy2-devices {n}");
+    Ok(())
+}
+
+pub fn cmd_del_hy2_devices(path: &Path) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = Config::load(path)?;
+    cfg.hy2_devices = None;
+    cfg.store(path)?;
+    println!("hy2-devices {}（默认）", crate::devices::DEFAULT_LIMIT);
+    Ok(())
+}
+
 pub fn cmd_set_acme_email(path: &Path, email: &str) -> Result<()> {
     let _lock = DbLock::acquire(path)?;
     if !email.contains('@') || email.contains(['"', '\\', ' ']) {
@@ -1169,6 +1225,14 @@ pub fn show_text(path: &Path, reveal: bool) -> Result<String> {
         format_tz_offset(tz)
     };
     rows.push(r3("时区 timezone", tz_text, "stat <用户> 按此切分每天"));
+    rows.push(r3(
+        "设备数 hy2-devices",
+        match cfg.hy2_devices {
+            Some(n) => n.to_string(),
+            None => format!("{}（默认）", crate::devices::DEFAULT_LIMIT),
+        },
+        "每用户同时在线的 Hy2 客户端上限",
+    ));
     out.push_str(&section("服务器与证书", &rows));
 
     // Reality.
@@ -1453,6 +1517,52 @@ mod tests {
             Config::decode_body(&body).unwrap().tz_offset_min,
             Some(-330)
         );
+    }
+
+    #[test]
+    fn hy2_devices_set_del_roundtrip_and_validation() {
+        for bad in ["0", "256", "-1", "abc", "", "1.5"] {
+            assert!(parse_hy2_devices(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_hy2_devices("1").unwrap(), 1);
+        assert_eq!(parse_hy2_devices(" 255 ").unwrap(), 255);
+        // Encoding is independent of the timezone field in either order.
+        let mut cfg = Config::default();
+        cfg.domain = "example.com".into();
+        assert_eq!(cfg.hy2_devices(), crate::devices::DEFAULT_LIMIT);
+        let plain = cfg.encode().unwrap();
+        cfg.hy2_devices = Some(8);
+        let only = cfg.encode().unwrap();
+        cfg.tz_offset_min = Some(-300);
+        let both = cfg.encode().unwrap();
+        assert_eq!(Config::decode(&plain).unwrap().hy2_devices, None);
+        let d = Config::decode(&only).unwrap();
+        assert_eq!((d.hy2_devices, d.tz_offset_min), (Some(8), None));
+        let d = Config::decode(&both).unwrap();
+        assert_eq!((d.hy2_devices, d.tz_offset_min), (Some(8), Some(-300)));
+        // A 0.4.x database (timezone only) still loads with the default.
+        cfg.hy2_devices = None;
+        let d = Config::decode(&cfg.encode().unwrap()).unwrap();
+        assert_eq!((d.hy2_devices, d.tz_offset_min), (None, Some(-300)));
+
+        let dir = std::env::temp_dir().join(format!("nexus-hy2dev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nexus.db");
+        cmd_set_domain(&path, "example.com").unwrap();
+        cmd_set_hy2_devices(&path, "3").unwrap();
+        assert_eq!(Config::load(&path).unwrap().hy2_devices(), 3);
+        assert!(cmd_set_hy2_devices(&path, "0").is_err());
+        assert_eq!(Config::load(&path).unwrap().hy2_devices(), 3);
+        cmd_set_timezone(&path, "+09:00").unwrap();
+        let c = Config::load(&path).unwrap();
+        assert_eq!((c.hy2_devices, c.tz_offset_min), (Some(3), Some(540)));
+        cmd_del_hy2_devices(&path).unwrap();
+        let c = Config::load(&path).unwrap();
+        assert_eq!(c.hy2_devices, None);
+        assert_eq!(c.hy2_devices(), 5);
+        assert_eq!(c.tz_offset_min, Some(540));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

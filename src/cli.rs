@@ -38,6 +38,8 @@ pub enum Command {
     UserStats(String),
     SetTimezone(String),
     DelTimezone,
+    SetHy2Devices(String),
+    DelHy2Devices,
     Upgrade(crate::upgrade::Options),
     Version,
 }
@@ -258,6 +260,22 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
         Some("set") if rest.get(2).map(String::as_str) == Some("timezone") && rest.len() == 4 => {
             Ok(Command::SetTimezone(rest[3].clone()))
         }
+        Some("set")
+            if matches!(
+                rest.get(2).map(String::as_str),
+                Some("hy2-devices" | "hy2_devices")
+            ) && rest.len() == 4 =>
+        {
+            Ok(Command::SetHy2Devices(rest[3].clone()))
+        }
+        Some("del")
+            if matches!(
+                rest.get(2).map(String::as_str),
+                Some("hy2-devices" | "hy2_devices")
+            ) && rest.len() == 3 =>
+        {
+            Ok(Command::DelHy2Devices)
+        }
         Some("del") if rest.get(2).map(String::as_str) == Some("timezone") && rest.len() == 3 => {
             Ok(Command::DelTimezone)
         }
@@ -413,6 +431,7 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config set acme-directory HTTPS-URL
   nexus config set limit KEY VALUE
   nexus config set timezone OFFSET
+  nexus config set hy2-devices N
   nexus config add user NAME
   nexus config gen user NAME [--force]
   nexus config gen reality [--force]
@@ -422,6 +441,7 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config del acme-email
   nexus config del acme-directory
   nexus config del timezone
+  nexus config del hy2-devices
   nexus config check
   nexus config show [--reveal]
   nexus config -h
@@ -433,6 +453,11 @@ set / add / del
   acme-directory    覆盖 --acme-directory，必须是 https URL
   timezone OFFSET   stat USER 按天切分用的时区偏移，如 +08:00、-05:00、+05:30、utc；
                     默认 +08:00（北京时间）。del timezone 恢复默认
+  hy2-devices N     每个用户同时在线的 Hy2 客户端（QUIC 连接）上限，1 到 255，默认 5。
+                    满额后新连接到来时，只顶掉已经静默超过 20 秒（两个 10 秒心跳都没到）
+                    的旧连接；心跳正常的连接不会被顶掉，新连接被拒绝（连接关闭，
+                    应用错误码 0x107，访问日志 err=device limit）。重启服务生效。
+                    del hy2-devices 恢复默认
   limit KEY VALUE   覆盖启动时推导的内存参数。KEY：
                       fraction     可用内存百分比，30 或 0.30
                       ceiling      硬顶，默认 200mib
@@ -520,6 +545,20 @@ mod tests {
             .chain(s.split_whitespace())
             .map(str::to_string)
             .collect()
+    }
+
+    #[test]
+    fn hy2_devices_commands_parse() {
+        for key in ["hy2-devices", "hy2_devices"] {
+            let o = Opts::parse(&args(&format!("config set {key} 3"))).unwrap();
+            assert!(matches!(o.cmd, Command::SetHy2Devices(n) if n == "3"));
+            let o = Opts::parse(&args(&format!("config del {key}"))).unwrap();
+            assert!(matches!(o.cmd, Command::DelHy2Devices));
+        }
+        assert!(Opts::parse(&args("config set hy2-devices")).is_err());
+        assert!(Opts::parse(&args("config del hy2-devices 3")).is_err());
+        let o = Opts::parse(&args("config -h")).unwrap();
+        assert!(matches!(o.cmd, Command::Help(t) if t.contains("hy2-devices")));
     }
 
     #[test]

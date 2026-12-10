@@ -16,6 +16,7 @@ pub mod bw;
 pub mod cli;
 pub mod config;
 pub mod crypto;
+pub mod devices;
 pub mod dns;
 pub mod fuzz;
 pub mod guard;

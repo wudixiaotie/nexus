@@ -496,6 +496,8 @@ pub struct ResourceSources {
     /// connections.
     pub vless: Arc<SessionCap>,
     pub hy2: Arc<SessionCap>,
+    /// Hy2 client connections one user may hold (`hy2-devices`).
+    pub device_limit: Option<u32>,
 }
 
 /// A global session cap (a semaphore) that also remembers the highest number
@@ -633,6 +635,7 @@ impl Stats {
             r.bw_down = src.bw_down;
             r.cert_not_after = *src.cert_not_after.lock().unwrap_or_else(|p| p.into_inner());
             r.caps = Some((CapUse::of(&src.vless), CapUse::of(&src.hy2)));
+            r.device_limit = src.device_limit;
         }
         r
     }
@@ -871,6 +874,10 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
     if !res.version.is_empty() {
         s.push_str(&format!("V\t{}\n", res.version));
     }
+    // Own line: older CLIs skip lines they do not know.
+    if let Some(n) = res.device_limit {
+        s.push_str(&format!("D\t{n}\n"));
+    }
     for r in rows {
         let ips = if r.ips.is_empty() {
             "-".to_string()
@@ -916,8 +923,10 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
         };
         // Extra trailing fields (a v0.2.x daemon sent two more) are ignored.
         if f.len() >= 10 && f[0] == "R" {
+            let prev: Option<Resources> = res.take();
             res = Some(Resources {
-                version: res.map(|r: Resources| r.version).unwrap_or_default(),
+                version: prev.as_ref().map(|r| r.version.clone()).unwrap_or_default(),
+                device_limit: prev.and_then(|r| r.device_limit),
                 rss: opt(f[1])?,
                 ceiling: num(f[2])?,
                 pool_used: num(f[3])?,
@@ -945,6 +954,19 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                     None
                 },
             });
+            continue;
+        }
+        if f.len() == 2 && f[0] == "D" {
+            let n = f[1].parse::<u32>().ok();
+            match &mut res {
+                Some(r) => r.device_limit = n,
+                None => {
+                    res = Some(Resources {
+                        device_limit: n,
+                        ..Resources::default()
+                    })
+                }
+            }
             continue;
         }
         if f.len() == 2 && f[0] == "V" {
@@ -1353,6 +1375,9 @@ pub struct Resources {
     /// VLESS sessions and Hy2 client connections against their caps;
     /// `None` from a daemon older than 0.4.0.
     pub caps: Option<(CapUse, CapUse)>,
+    /// Hy2 client connections per user (`D` line); `None` from a daemon
+    /// older than 0.5.0.
+    pub device_limit: Option<u32>,
 }
 
 /// What `nexus stat` shows about the certificate, read from the database
@@ -1450,6 +1475,11 @@ fn status_table(
                 ),
                 ("Hy2 客户端", cap(h)),
             ]);
+            if let Some(n) = r.device_limit {
+                if let Some(last) = groups.last_mut() {
+                    last.push(("每用户设备", format!("上限 {n} 个")));
+                }
+            }
         }
         groups.push(vec![
             (
@@ -1920,6 +1950,21 @@ mod tests {
     }
 
     #[test]
+    fn device_limit_line_roundtrips_and_old_readers_skip_it() {
+        let res = Resources {
+            version: "0.5.0".into(),
+            device_limit: Some(5),
+            ..Resources::default()
+        };
+        let text = encode_reply(&[], &res);
+        assert!(text.contains("\nD\t5\n"));
+        assert_eq!(parse_reply(&text).unwrap(), (vec![], Some(res)));
+        // Without the line (a 0.4.x daemon) nothing is shown.
+        let old = parse_reply("NEXUS-STATS 1\nV\t0.4.2\n").unwrap();
+        assert_eq!(old.1.unwrap().device_limit, None);
+    }
+
+    #[test]
     fn reply_roundtrip() {
         let rows = vec![
             UserRow {
@@ -2045,6 +2090,7 @@ mod tests {
                     peak: 4,
                 },
             )),
+            device_limit: Some(5),
         }
     }
 
@@ -2071,6 +2117,7 @@ mod tests {
 │ VLESS 代理 │ 3（上限 1200，0%，峰值 9）              │
 │ Hy2 代理   │ 12 个（每客户端上限 1024 TCP、256 UDP） │
 │ Hy2 客户端 │ 2（上限 300，1%，峰值 4）               │
+│ 每用户设备 │ 上限 5 个                               │
 ├────────────┼─────────────────────────────────────────┤
 │ 上行速率   │ 1.2 Mbps（上限 300 Mbps）               │
 │ 下行速率   │ 18.6 Mbps（上限 300 Mbps）              │

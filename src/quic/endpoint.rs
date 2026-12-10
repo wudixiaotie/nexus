@@ -144,10 +144,12 @@ pub async fn endpoint(
         let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
         let (ingress_tx, ingress_rx) = mpsc::channel(128);
         let (egress_tx, egress_rx) = mpsc::channel(64);
+        let last_rx = Arc::new(std::sync::atomic::AtomicU64::new(util::mono_ms()));
         let session = QuicSession {
             ingress: ingress_rx,
             egress: egress_tx,
             peer,
+            last_rx: Arc::clone(&last_rx),
         };
         // A full session queue used to leave the route installed and
         // the connection task unspawned, so every later packet for
@@ -167,6 +169,7 @@ pub async fn endpoint(
             Arc::clone(&bw),
         );
         conn.half_open = Some(slot);
+        conn.rx_stamp = last_rx;
         if let Some(r) = retried {
             // The client proved its address: no anti-amplification limit.
             conn.validated = true;
@@ -199,6 +202,7 @@ fn take_egress(conn: &mut Conn, msg: Egress) {
         Egress::Rate(r) => conn.set_rate(r),
         Egress::Abort { id } => conn.abort_stream(id),
         Egress::Close => conn.fail(super::conn::code::NO_ERROR),
+        Egress::CloseApp(code) => conn.fail_app(code),
     }
 }
 

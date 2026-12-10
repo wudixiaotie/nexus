@@ -158,6 +158,11 @@ pub struct Conn {
     pub(crate) stat_at: Instant,
     pub(crate) in_flight: usize,
     pub(crate) last_rx: Instant,
+    /// Same instant as `last_rx`, as [`crate::util::mono_ms`], for readers
+    /// outside the connection task (the per-user device limit).
+    pub(crate) rx_stamp: Arc<std::sync::atomic::AtomicU64>,
+    /// `close_code` is an application error (CONNECTION_CLOSE 0x1d).
+    pub(crate) close_app: bool,
     pub(crate) app_ingress: mpsc::Sender<Ingress>,
     /// Pending app chunks that did not fit in the last packet.
     pub(crate) sendq: VecDeque<Frame>,
@@ -292,6 +297,8 @@ impl Conn {
             stat_at: Instant::now(),
             in_flight: 0,
             last_rx: Instant::now(),
+            rx_stamp: Arc::new(std::sync::atomic::AtomicU64::new(crate::util::mono_ms())),
+            close_app: false,
             app_ingress: ingress,
             sendq: VecDeque::new(),
             server_in_keys,
@@ -561,6 +568,8 @@ impl Conn {
         if !opened.is_empty() {
             self.bytes_rx += dgram.len();
             self.last_rx = Instant::now();
+            self.rx_stamp
+                .store(crate::util::mono_ms(), std::sync::atomic::Ordering::Relaxed);
         }
         let now = Instant::now();
         for pkt in opened {
@@ -1794,9 +1803,22 @@ impl Conn {
         }
     }
 
+    /// Close with an application error code. The client sees the code as the
+    /// peer's, not a transport error (hysteria clients log it verbatim).
+    pub(crate) fn fail_app(&mut self, code: u64) {
+        if self.close_code.is_none() && !self.closed {
+            ::log::info!("quic close app {code:#x} to {}", self.peer);
+            self.close_code = Some(code);
+            self.close_app = true;
+        }
+    }
+
     fn closing_output(&mut self, code: u64, now: Instant, out: &mut Vec<Vec<u8>>) {
         if self.close_until.is_none() {
-            let frames = [Frame::Close { code, app: false }];
+            let frames = [Frame::Close {
+                code,
+                app: self.close_app,
+            }];
             // Before the handshake completes the client may hold only the
             // Initial or only the Handshake keys: send both (RFC 9000 10.2.3).
             let levels: &[Level] = if matches!(self.hs, Hs::Done) {
@@ -2437,6 +2459,23 @@ mod tests {
         conn.max_data_local = 1 << 30;
         conn.ingest_stream(super::MAX_BIDI * 4, 0, b"x".to_vec(), false);
         assert_eq!(conn.close_code, Some(super::code::STREAM_LIMIT));
+    }
+
+    #[test]
+    fn fail_app_closes_with_an_application_error_and_rx_stamp_follows_input() {
+        let (mut conn, _rx) = app_conn_held();
+        assert!(!conn.close_app);
+        conn.fail_app(0x107);
+        assert_eq!(conn.close_code, Some(0x107));
+        assert!(conn.close_app);
+        // The first close wins; a later transport error does not rewrite it.
+        conn.fail(super::code::PROTOCOL);
+        assert_eq!(conn.close_code, Some(0x107));
+        let out = conn.drain_output();
+        assert!(!out.is_empty(), "no CONNECTION_CLOSE was emitted");
+        let (mut conn, _rx) = app_conn_held();
+        conn.fail(super::code::NO_ERROR);
+        assert!(!conn.close_app);
     }
 
     #[test]

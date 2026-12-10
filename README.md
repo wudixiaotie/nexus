@@ -21,6 +21,7 @@ nexus config del user alice
 nexus config set limit rtt 250ms  # optional override; see below
 nexus config del limit rtt
 nexus config set timezone +08:00  # day boundary for `nexus stat USER`
+nexus config set hy2-devices 5    # Hy2 clients per user at once (default 5; restart to apply)
 nexus config check
 nexus config show                 # hides the Reality public key, short id, user UUIDs and passwords; no links
 nexus config show --reveal        # shows those (never the Reality private key, never client links)
@@ -92,6 +93,7 @@ Payload bytes (up = client to server, down = server to client) are counted per u
 │ VLESS 代理 │ 3（上限 1200，0%，峰值 9）              │
 │ Hy2 代理   │ 12 个（每客户端上限 1024 TCP、256 UDP） │
 │ Hy2 客户端 │ 2（上限 300，1%，峰值 4）               │
+│ 每用户设备 │ 上限 5 个                               │
 ├────────────┼─────────────────────────────────────────┤
 │ 上行速率   │ 1.2 Mbps（上限 300 Mbps）               │
 │ 下行速率   │ 18.6 Mbps（上限 300 Mbps）              │
@@ -152,7 +154,8 @@ The memory plan (`src/limit.rs`) sizes two global caps from the memory left afte
 
 - **VLESS 代理** counts VLESS proxies: one per Reality TCP connection that passed authentication. That is the same number as the VLESS 代理 column of the connections table. At the cap a new authenticated connection is closed.
 - **Hy2 客户端** counts authenticated Hysteria2 QUIC client connections (devices), one per connection after a good `/auth`. At the cap, `/auth` is refused.
-- **Hy2 代理** is the total of proxied TCP streams and UDP sessions over all Hy2 clients, the same number as the Hy2 代理 column of the connections table. It has no global cap. Each QUIC connection may have at most 64 open streams (`MAX_STREAMS`, raised as streams finish) and 256 UDP sessions.
+- **每用户设备** (Hy2 only) is the per-user device limit, the `hy2-devices` setting, below the Hy2 客户端 row. It is reported by the running daemon on its own `D\t<n>` line of the control reply, so a CLI or daemon of another version simply omits the row.
+- **Hy2 代理** is the total of proxied TCP streams and UDP sessions over all Hy2 clients, the same number as the Hy2 代理 column of the connections table. It has no global cap. Each QUIC connection may have at most 1024 open streams (`MAX_STREAMS`, raised as streams finish) and 256 UDP sessions.
 
 The VLESS and Hy2 client rows show the current count, the cap, the share used and the peak since the daemon started, for example `3（上限 1200，0%，峰值 9）`. The values come over the control socket as six extra fields at the end of the `R` line, which older CLIs ignore. A daemon older than 0.4.0 does not send them, so the rows are left out, as they are when the daemon is stopped.
 
@@ -165,6 +168,12 @@ The daemon stores one record in the database: the time of the latest certificate
 ### `nexus stat <user>`: daily traffic
 
 `nexus stat USER` shows one user's traffic for each of the last 30 days as a box table: 日期 (MM-DD), 上行, 下行, 合计, and a bar scaled to the busiest day. The newest day is on top and the last row is the 30-day total. Days without traffic show 0 B. Today is partial, and so is the oldest day, because the history keeps 30 × 24 hourly buckets.
+
+**Device limit.** Each user may hold at most N authenticated Hysteria2 QUIC client connections at once (N = `hy2-devices`, default 5, 1 to 255; `nexus config set hy2-devices N`, `nexus config del hy2-devices`, shown in `nexus config show`; the daemon reads it at start, so restart to apply). It is a global value, there is no per-user override. The value is stored as a second entry in the same database extension section as the timezone; older databases read as the default.
+
+When a connection authenticates and its user is already at N, nexus looks at that user's connections and takes the one with the longest silence (time since the last authenticated packet from the client, `Conn::last_rx`). If that silence is **more than 20 seconds** the old connection is closed (CONNECTION_CLOSE, application error `0x107`, H3_EXCESSIVE_LOAD) and the new one is accepted, with the INFO line `device evict user=NAME src=OLD silent=Ns for src=NEW`. Otherwise every connection is alive and the **new** one is refused: it is closed with the same `0x107` application error and the log gets `conn fail proto=hy2 user=NAME src=IP:PORT dst=- err=device limit N (quietest Ms)`. A connection that is heartbeating is never evicted, so an always-on PC keeps its slot while a phone that changed networks has to wait until its stale connection has been quiet for 20 s (it is gone after at most 30 s, our idle timeout, anyway). The refusal happens after the password was verified, so it is not a failed login: it does not touch the per-IP AuthBackoff, and a client sees an application close, not the decoy page a wrong password gets.
+
+The 20 s threshold is twice the client keepalive. sing-box's hysteria2 outbound (sing-quic, which NekoBox uses; the official Hysteria client has the same defaults) runs quic-go with `KeepAlivePeriod` 10 s and `MaxIdleTimeout` 30 s (`DefaultKeepAlivePeriod` / `DefaultMaxIdleTimeout` in sing-quic `hysteria/protocol.go`, used by `hysteria2/client.go`). A live client sends something at least every ~10 s, so 20 s means two keepalives in a row were lost, and it is still below our 30 s idle timeout.
 
 Days are cut at midnight in a configurable offset, Beijing time (UTC+08:00) by default. `nexus config set timezone OFFSET` takes `+08:00`, `-05:00`, `+05:30`, `utc`; `nexus config del timezone` restores the default. The title says which one is used (「按北京时间」 or 「按 UTC+05:30」). The offset is stored in an extension section at the end of the database body (a count of fields, then type/length/value entries; unknown types are skipped), so databases without it read as before.
 

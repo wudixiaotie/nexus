@@ -114,6 +114,8 @@ fn dispatch_config_inner(opts: &Opts) -> nexus::Result<()> {
         Command::SetAcmeEmail(e) => config::cmd_set_acme_email(&opts.db, e),
         Command::SetTimezone(t) => config::cmd_set_timezone(&opts.db, t),
         Command::DelTimezone => config::cmd_del_timezone(&opts.db),
+        Command::SetHy2Devices(n) => config::cmd_set_hy2_devices(&opts.db, n),
+        Command::DelHy2Devices => config::cmd_del_hy2_devices(&opts.db),
         Command::SetAcmeDirectory(u) => config::cmd_set_acme_directory(&opts.db, u),
         Command::DelLimit(k) => config::cmd_del_limit(&opts.db, k),
         Command::DelAcmeEmail => config::cmd_del_acme_email(&opts.db),

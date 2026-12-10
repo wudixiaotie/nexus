@@ -148,6 +148,8 @@ pub enum Egress {
         id: u64,
     },
     Close,
+    /// Close with an application error code (CONNECTION_CLOSE type 0x1d).
+    CloseApp(u64),
 }
 
 pub struct QuicSession {
@@ -155,4 +157,8 @@ pub struct QuicSession {
     pub egress: mpsc::Sender<Egress>,
     /// Client address at connection start (for per-IP auth backoff).
     pub peer: std::net::SocketAddr,
+    /// [`crate::util::mono_ms`] of the last authenticated packet from the
+    /// client, kept current by the connection task. The device limit reads it
+    /// to tell a live client from one that went silent.
+    pub last_rx: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }

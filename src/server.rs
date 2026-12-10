@@ -63,6 +63,8 @@ pub struct Shared {
     /// Hy2 clients (one per authenticated QUIC connection; its streams and
     /// UDP sessions are capped per connection by MAX_BIDI and HY2_UDP_MAX).
     pub hy2: Arc<stats::SessionCap>,
+    /// Per-user cap on authenticated Hy2 client connections.
+    pub devices: Arc<crate::devices::Devices>,
     pub allow_loopback: bool,
     pub acme_directory: String,
     pub acme_email: String,
@@ -251,6 +253,7 @@ impl Shared {
         let cert_not_after = Arc::new(std::sync::Mutex::new(cfg.cert_not_after));
         let vless = Arc::new(stats::SessionCap::new(plan.vless_sessions));
         let hy2 = Arc::new(stats::SessionCap::new(plan.hy2_sessions));
+        let devices = crate::devices::Devices::new(cfg.hy2_devices());
         stats.set_sources(stats::ResourceSources {
             vless: Arc::clone(&vless),
             hy2: Arc::clone(&hy2),
@@ -259,6 +262,7 @@ impl Shared {
             bw_up: plan.bw_up,
             bw_down: plan.bw_down,
             cert_not_after: Arc::clone(&cert_not_after),
+            device_limit: Some(devices.limit()),
         });
         Ok(Shared {
             db_path: opts.db,
@@ -284,6 +288,7 @@ impl Shared {
             fallback_pool: Pool::new(FALLBACK_SLOTS * 4 * 16 * 1024),
             vless,
             hy2,
+            devices,
             allow_loopback: opts.allow_loopback,
             acme_directory: cfg.acme_directory.clone().unwrap_or(opts.acme_directory),
             acme_email: cfg.acme_email.clone().unwrap_or_default(),
@@ -1110,13 +1115,7 @@ async fn pace(pacer: &mut Pacer, bw: &Arc<Bandwidth>, down: bool, n: usize) {
 /// Monotonic milliseconds since the first call (M17): a wall-clock step
 /// (NTP, manual date) must not fire or postpone the idle timeout.
 fn millis() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    // Offset by a day so 0 always reads as "long ago".
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
-        + 86_400_000
+    util::mono_ms()
 }
 
 async fn serve_page(alpn: &[u8], mut read: TlsRead, mut write: TlsWrite) -> Result<()> {
@@ -1217,6 +1216,7 @@ async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()
         session.egress.clone(),
         Arc::clone(&shared),
         session.peer,
+        Arc::clone(&session.last_rx),
     ));
     let peer_ip = session.peer.ip();
     while let Some(ev) = session.ingress.recv().await {
@@ -1250,6 +1250,10 @@ struct Hy2Udp {
     permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     /// Per-user count of this client connection (stats 连接 table).
     client_guard: Mutex<Option<stats::Hy2ClientGuard>>,
+    /// This connection's slot in the per-user device limit.
+    device_guard: Mutex<Option<crate::devices::DeviceGuard>>,
+    /// Last-packet clock of the QUIC connection, for the device limit.
+    last_rx: Arc<std::sync::atomic::AtomicU64>,
     /// QUIC peer address, for the access log.
     peer: SocketAddr,
     /// The user this QUIC connection authenticated as. Set once, before the
@@ -1281,9 +1285,12 @@ impl Hy2Udp {
         egress: tokio::sync::mpsc::Sender<Egress>,
         shared: Arc<Shared>,
         peer: SocketAddr,
+        last_rx: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         Hy2Udp {
             peer,
+            last_rx,
+            device_guard: Mutex::new(None),
             user: std::sync::Mutex::new(None),
             egress,
             shared,
@@ -1626,6 +1633,54 @@ async fn hy2_bidi(
                 // task drops the Arc that owns it. Subsequent /auth retries
                 // on the same connection see the flag already set.
                 if !authed.load(Ordering::Acquire) {
+                    // Per-user device limit. The credentials were valid, so
+                    // AuthBackoff was already cleared above and a refusal
+                    // here is not a failed login: it closes the connection
+                    // with an application error instead of serving the decoy
+                    // page a wrong password gets.
+                    let name = who.as_deref().unwrap_or_default();
+                    let mut slot = udp.device_guard.lock().await;
+                    if slot.is_none() {
+                        match shared.devices.admit(
+                            name,
+                            udp.peer,
+                            Arc::clone(&udp.last_rx),
+                            egress.clone(),
+                            util::mono_ms(),
+                        ) {
+                            crate::devices::Admission::Granted(g, evicted) => {
+                                if let Some(ev) = evicted {
+                                    ::log::info!(
+                                        "device evict user={name} src={} silent={}s for src={}",
+                                        ev.peer,
+                                        ev.silent_ms / 1000,
+                                        udp.peer
+                                    );
+                                }
+                                *slot = Some(g);
+                            }
+                            crate::devices::Admission::Full { quietest_ms } => {
+                                if let Some(m) = shared.stats.meter(name) {
+                                    m.failed(
+                                        Proto::Hy2,
+                                        udp.peer,
+                                        "-",
+                                        &format!(
+                                            "device limit {} (quietest {}s)",
+                                            shared.devices.limit(),
+                                            quietest_ms / 1000
+                                        ),
+                                    );
+                                }
+                                drop(slot);
+                                let _ = egress
+                                    .send(Egress::CloseApp(crate::devices::DEVICE_LIMIT_CODE))
+                                    .await;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    drop(slot);
                     if let Some(m) = who.as_deref().and_then(|n| shared.stats.meter(n)) {
                         *udp.user.lock().unwrap_or_else(|p| p.into_inner()) = Some(m);
                     }
@@ -1839,6 +1894,54 @@ mod tests {
         assert_ne!(ip_key(a), ip_key(c));
         let m: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
         assert_eq!(ip_key(m), "192.0.2.7".parse::<IpAddr>().unwrap());
+    }
+
+    /// A refused device is a successful login, not a failed one: the order in
+    /// `hy2_bidi` is credentials -> AuthBackoff::ok -> device admission, and
+    /// admission has no access to the backoff table. A wrong password from the
+    /// same source still counts as one failure, not as a continuation.
+    #[test]
+    fn device_limit_refusal_does_not_feed_auth_backoff() {
+        use crate::devices::{Admission, Devices, EVICT_SILENCE_MS};
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let now = std::time::Instant::now();
+        let mut backoff = AuthBackoff::default();
+        // A mistyped password earlier: one strike.
+        backoff.fail(ip, now);
+        backoff.ok(ip); // correct password arrives: strikes cleared
+        assert_eq!(backoff.len(), 0);
+
+        let devices = Devices::new(1);
+        let mk = || {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            (Arc::new(std::sync::atomic::AtomicU64::new(100_000)), tx, rx)
+        };
+        let (s1, t1, _r1) = mk();
+        let _g = match devices.admit("u", "203.0.113.9:1".parse().unwrap(), s1, t1, 100_000) {
+            Admission::Granted(g, _) => g,
+            _ => panic!("first device refused"),
+        };
+        // Second login with valid credentials while the first is alive.
+        backoff.ok(ip);
+        let (s2, t2, _r2) = mk();
+        let refused = devices.admit(
+            "u",
+            "203.0.113.9:2".parse().unwrap(),
+            s2,
+            t2,
+            100_000 + EVICT_SILENCE_MS,
+        );
+        assert!(matches!(refused, Admission::Full { .. }));
+        assert_eq!(backoff.len(), 0, "a refused device must leave no strike");
+        assert!(!backoff.blocked(ip, now));
+        // Many refusals in a row never block the source either.
+        for _ in 0..20 {
+            backoff.ok(ip);
+            let (s, t, _r) = mk();
+            let r = devices.admit("u", "203.0.113.9:3".parse().unwrap(), s, t, 100_000);
+            assert!(matches!(r, Admission::Full { .. }));
+        }
+        assert!(!backoff.blocked(ip, now));
     }
 
     #[tokio::test]
