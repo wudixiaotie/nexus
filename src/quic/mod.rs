@@ -30,7 +30,12 @@ pub fn fuzz_frames(data: &[u8]) {
 
 pub const MAX_DATA: u64 = 1024 * 1024;
 pub const MAX_STREAM_DATA: u64 = 256 * 1024;
-pub const MAX_BIDI: u64 = 64;
+/// Concurrent client-initiated bidi streams (= Hy2 TCP/UDP requests) per
+/// connection. Hysteria's server default is 1024; a browser behind sing-box
+/// opens a stream per request and 64 ran out within seconds. Per-stream
+/// state is a few KiB (two tasks, one StreamState); buffered data is bounded
+/// by MAX_DATA per connection and charged to the global pool.
+pub const MAX_BIDI: u64 = 1024;
 pub const MAX_UNI_CLIENT: u64 = 3;
 
 #[derive(Clone, Debug)]

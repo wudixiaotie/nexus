@@ -2411,6 +2411,35 @@ mod tests {
     }
 
     #[test]
+    fn reset_streams_are_reaped_and_credit_keeps_flowing() {
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 30;
+        // Client resets every stream (browser tab closed / dial aborted) well
+        // past the initial grant; the server never sends a FIN of its own
+        // except through abort_stream.
+        for i in 0..(3 * super::MAX_BIDI) {
+            let id = i * 4;
+            conn.ingest_stream(id, 0, b"req".to_vec(), false);
+            assert!(!conn.closed, "stream {id} was refused");
+            conn.on_reset_stream(id, 3);
+            conn.abort_stream(id);
+            let _ = conn.drain_output();
+            let _ = conn.drain_output();
+            conn.in_flight = 0;
+        }
+        assert!(conn.streams.len() <= 2, "reset streams were kept");
+        assert!(conn.bidi_limit >= 3 * super::MAX_BIDI);
+    }
+
+    #[test]
+    fn more_than_max_bidi_open_at_once_is_refused() {
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 30;
+        conn.ingest_stream(super::MAX_BIDI * 4, 0, b"x".to_vec(), false);
+        assert_eq!(conn.close_code, Some(super::code::STREAM_LIMIT));
+    }
+
+    #[test]
     fn stop_sending_drops_queued_data_and_resets() {
         let (mut conn, _rx) = app_conn_held();
         conn.max_data_local = 1 << 20;
