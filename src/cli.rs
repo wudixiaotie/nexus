@@ -512,6 +512,7 @@ set / add / del
                     全局 IPv6 地址，只有 IPv6 的目标会失败（ipv6 disabled）。on 时按
                     本机是否有 IPv6 路由自动判断（v0.6.2 的行为）。重启服务生效。
                     del ipv6 恢复默认（off）
+                    注意：开启 IPv6 出站有很大风险被谷歌判定为中国（送中），除非确认 IPv6 网段干净，否则建议保持关闭。
   limit KEY VALUE   覆盖启动时推导的内存参数。KEY：
                       fraction     可用内存百分比，30 或 0.30
                       ceiling      硬顶，默认 200mib
@@ -654,6 +655,8 @@ mod tests {
         assert!(Opts::parse(&args("config del ipv6 now")).is_err());
         let o = Opts::parse(&args("config -h")).unwrap();
         assert!(matches!(o.cmd, Command::Help(t) if t.contains("ipv6 on|off")));
+        let o = Opts::parse(&args("config -h")).unwrap();
+        assert!(matches!(o.cmd, Command::Help(t) if t.contains("送中")));
     }
 
     #[test]

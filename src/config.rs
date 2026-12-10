@@ -1080,6 +1080,10 @@ pub fn cmd_del_obfs(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Printed after `config set ipv6 on` is saved.
+pub const IPV6_RISK_WARNING: &str =
+    "注意：开启 IPv6 出站有很大风险被谷歌判定为中国（送中），除非确认 IPv6 网段干净，否则建议保持关闭。";
+
 /// `config set ipv6 on|off`.
 pub fn cmd_set_ipv6(path: &Path, value: &str) -> Result<()> {
     let on = match value.trim().to_ascii_lowercase().as_str() {
@@ -1092,6 +1096,9 @@ pub fn cmd_set_ipv6(path: &Path, value: &str) -> Result<()> {
     cfg.ipv6_outbound = on;
     cfg.store(path)?;
     println!("ipv6 {}", if on { "on" } else { "off" });
+    if on {
+        println!("{IPV6_RISK_WARNING}");
+    }
     Ok(())
 }
 
@@ -1401,7 +1408,7 @@ pub fn show_text(path: &Path, reveal: bool) -> Result<String> {
         } else {
             "关闭（默认）".to_string()
         },
-        "关闭时不连 IPv6 目标；开启时按本机 IPv6 路由自动判断",
+        "开启有较大送中风险，建议关闭",
     ));
     out.push_str(&section("服务器与证书", &rows));
 
@@ -1880,6 +1887,8 @@ mod tests {
             shown.contains("IPv6 出站 ipv6") && shown.contains("开启"),
             "{shown}"
         );
+        assert!(shown.contains("开启有较大送中风险，建议关闭"), "{shown}");
+        assert!(IPV6_RISK_WARNING.contains("送中"));
         cmd_set_obfs(&path, "on").unwrap();
         assert!(
             Config::load(&path).unwrap().ipv6_outbound,

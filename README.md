@@ -248,6 +248,10 @@ nexus config del ipv6        # same as off
 
 The default is off: VLESS TCP, Hysteria2 TCP streams and Hysteria2 UDP sessions never connect to a global IPv6 address, whether or not the host has an IPv6 route. A target that only has AAAA records then fails with `ipv6 disabled` (one `conn fail` line). Turn it on with `nexus config set ipv6 on` to get the automatic behavior described next. The setting is stored in the database extension section (absent means off, so older databases read as off), and the daemon reads it at startup, so a change needs a restart (`rc-service nexus restart`), like the other config keys. `nexus config show` has a row `IPv6 出站 ipv6`. The startup log says `ipv6=disabled (config)` when the switch is off; otherwise `ipv6=on` or `ipv6=off (no route)`.
 
+> **注意：开启 IPv6 出站有很大风险被谷歌判定为中国（送中），除非确认 IPv6 网段干净，否则建议保持关闭。**
+>
+> `nexus config set ipv6 on` prints this warning after saving, and the daemon writes it to the log at startup while the switch is on.
+
 When the switch is on:
 
 At startup nexus checks whether the host can reach the IPv6 internet: a UDP `connect` to a public IPv6 address (`2606:4700:4700::1111`), which only looks up the route and sends no packet. If IPv6 sockets cannot be created, it falls back to `/proc/net/ipv6_route` (a `::/0` route that is not the kernel's reject route). It logs one line, `ipv6=on` or `ipv6=off (no route)`, and checks again every 5 minutes, logging only when the answer changes. While the host has no IPv6 route, AAAA addresses are skipped for outbound connections (VLESS TCP, Hysteria2 TCP streams and UDP sessions), so no attempt fails with `ENETUNREACH` and nothing is logged for it. If a name has only AAAA records, the connection fails with `ipv6 unavailable (no route)`. Link-local IPv6 targets are not skipped.

@@ -105,6 +105,9 @@ pub async fn serve(opts: Opts) -> Result<()> {
     crate::dial::set_ipv6_config(shared.ipv6_outbound);
     crate::dial::refresh_ipv6_host();
     ::log::info!("{}", crate::dial::ipv6_status_line());
+    if shared.ipv6_outbound {
+        ::log::warn!("{}", crate::config::IPV6_RISK_WARNING);
+    }
     let refresh = Arc::clone(&shared);
     tokio::spawn(async move {
         let mut n: u32 = 0;
