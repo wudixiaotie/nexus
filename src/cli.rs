@@ -42,6 +42,8 @@ pub enum Command {
     DelHy2Devices,
     SetObfs(String),
     DelObfs,
+    SetIpv6(String),
+    DelIpv6,
     SetVlessSessions(String),
     DelVlessSessions,
     Upgrade(crate::upgrade::Options),
@@ -302,6 +304,12 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
         Some("del") if rest.get(2).map(String::as_str) == Some("obfs") && rest.len() == 3 => {
             Ok(Command::DelObfs)
         }
+        Some("set") if rest.get(2).map(String::as_str) == Some("ipv6") && rest.len() == 4 => {
+            Ok(Command::SetIpv6(rest[3].clone()))
+        }
+        Some("del") if rest.get(2).map(String::as_str) == Some("ipv6") && rest.len() == 3 => {
+            Ok(Command::DelIpv6)
+        }
         Some("del") if rest.get(2).map(String::as_str) == Some("timezone") && rest.len() == 3 => {
             Ok(Command::DelTimezone)
         }
@@ -460,6 +468,7 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config set hy2-devices N
   nexus config set vless-sessions N
   nexus config set obfs on|off
+  nexus config set ipv6 on|off
   nexus config add user NAME
   nexus config gen user NAME [--force]
   nexus config gen reality [--force]
@@ -472,6 +481,7 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config del hy2-devices
   nexus config del vless-sessions
   nexus config del obfs
+  nexus config del ipv6
   nexus config check
   nexus config show [--reveal]
   nexus config -h
@@ -498,6 +508,10 @@ set / add / del
                     客户端 obfs 的 password。开启后 UDP 443 只接受混淆包，普通 QUIC
                     与 HTTP/3 伪装页都打不开，所有 Hy2 客户端必须同步配置。
                     重启服务生效。del obfs 等同 off
+  ipv6 on|off       出站 IPv6 开关，默认 off。off 时 VLESS、Hy2 TCP、Hy2 UDP 都不连
+                    全局 IPv6 地址，只有 IPv6 的目标会失败（ipv6 disabled）。on 时按
+                    本机是否有 IPv6 路由自动判断（v0.6.2 的行为）。重启服务生效。
+                    del ipv6 恢复默认（off）
   limit KEY VALUE   覆盖启动时推导的内存参数。KEY：
                       fraction     可用内存百分比，30 或 0.30
                       ceiling      硬顶，默认 200mib
@@ -626,6 +640,20 @@ mod tests {
         assert!(Opts::parse(&args("config del obfs now")).is_err());
         let o = Opts::parse(&args("config -h")).unwrap();
         assert!(matches!(o.cmd, Command::Help(t) if t.contains("salamander")));
+    }
+
+    #[test]
+    fn ipv6_commands_parse() {
+        let o = Opts::parse(&args("config set ipv6 on")).unwrap();
+        assert!(matches!(o.cmd, Command::SetIpv6(v) if v == "on"));
+        let o = Opts::parse(&args("config set ipv6 off")).unwrap();
+        assert!(matches!(o.cmd, Command::SetIpv6(v) if v == "off"));
+        let o = Opts::parse(&args("config del ipv6")).unwrap();
+        assert!(matches!(o.cmd, Command::DelIpv6));
+        assert!(Opts::parse(&args("config set ipv6")).is_err());
+        assert!(Opts::parse(&args("config del ipv6 now")).is_err());
+        let o = Opts::parse(&args("config -h")).unwrap();
+        assert!(matches!(o.cmd, Command::Help(t) if t.contains("ipv6 on|off")));
     }
 
     #[test]

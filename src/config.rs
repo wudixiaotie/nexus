@@ -98,6 +98,9 @@ pub struct Config {
     pub vless_sessions: Option<u32>,
     /// Hy2 salamander obfuscation password. `None` means obfuscation is off.
     pub obfs_password: Option<String>,
+    /// Outbound IPv6 switch (`ipv6 on|off`). Default off: nexus never dials
+    /// global IPv6. On: the automatic route detection of v0.6.2 applies.
+    pub ipv6_outbound: bool,
 }
 
 /// Default day boundary offset: Beijing time.
@@ -217,6 +220,9 @@ const EXT_VLESS_SESSIONS: u8 = 3;
 /// Extension field type: Hy2 salamander password (UTF-8, 4..=255 bytes).
 /// Present means obfuscation is on.
 const EXT_OBFS_PASSWORD: u8 = 4;
+/// Extension field type: outbound IPv6 switch, one byte (1 = on). Absent
+/// means off, so databases written before 0.7.0 read as off.
+const EXT_IPV6_OUTBOUND: u8 = 5;
 
 impl Default for Config {
     fn default() -> Self {
@@ -238,6 +244,7 @@ impl Default for Config {
             hy2_devices: None,
             vless_sessions: None,
             obfs_password: None,
+            ipv6_outbound: false,
         }
     }
 }
@@ -408,6 +415,9 @@ impl Config {
                 ext.push(e);
             }
         }
+        if self.ipv6_outbound {
+            ext.push(vec![EXT_IPV6_OUTBOUND, 1, 1]);
+        }
         if !ext.is_empty() {
             body.push(ext.len() as u8);
             for e in ext {
@@ -504,6 +514,9 @@ impl Config {
                     if n >= 1 {
                         cfg.vless_sessions = Some(n as u32);
                     }
+                }
+                if kind == EXT_IPV6_OUTBOUND && len == 1 {
+                    cfg.ipv6_outbound = value[0] == 1;
                 }
                 if kind == EXT_OBFS_PASSWORD && len >= crate::obfs::MIN_PSK {
                     if let Ok(p) = std::str::from_utf8(value) {
@@ -1067,6 +1080,30 @@ pub fn cmd_del_obfs(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `config set ipv6 on|off`.
+pub fn cmd_set_ipv6(path: &Path, value: &str) -> Result<()> {
+    let on = match value.trim().to_ascii_lowercase().as_str() {
+        "on" => true,
+        "off" => false,
+        _ => return Err(err!("ipv6 must be on or off")),
+    };
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = load_or_empty(path)?;
+    cfg.ipv6_outbound = on;
+    cfg.store(path)?;
+    println!("ipv6 {}", if on { "on" } else { "off" });
+    Ok(())
+}
+
+pub fn cmd_del_ipv6(path: &Path) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = Config::load(path)?;
+    cfg.ipv6_outbound = false;
+    cfg.store(path)?;
+    println!("ipv6 off（默认）");
+    Ok(())
+}
+
 pub fn cmd_set_hy2_devices(path: &Path, value: &str) -> Result<()> {
     let n = parse_hy2_devices(value)?;
     let _lock = DbLock::acquire(path)?;
@@ -1356,6 +1393,15 @@ pub fn show_text(path: &Path, reveal: bool) -> Result<String> {
             Some(p) => format!("on，密码 {p}"),
         },
         "Hy2 salamander；开启后 UDP 443 只收混淆包",
+    ));
+    rows.push(r3(
+        "IPv6 出站 ipv6",
+        if cfg.ipv6_outbound {
+            "开启".to_string()
+        } else {
+            "关闭（默认）".to_string()
+        },
+        "关闭时不连 IPv6 目标；开启时按本机 IPv6 路由自动判断",
     ));
     out.push_str(&section("服务器与证书", &rows));
 
@@ -1814,6 +1860,37 @@ mod tests {
             .expect("lock released");
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipv6_switch_defaults_off_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("nexus-ipv6-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nexus.db");
+        cmd_set_domain(&path, "example.com").unwrap();
+        assert!(!Config::load(&path).unwrap().ipv6_outbound, "default off");
+        assert!(!Config::default().ipv6_outbound);
+        assert!(show_text(&path, false).unwrap().contains("关闭（默认）"));
+        assert!(cmd_set_ipv6(&path, "maybe").is_err());
+        cmd_set_ipv6(&path, "ON").unwrap();
+        assert!(Config::load(&path).unwrap().ipv6_outbound);
+        let shown = show_text(&path, false).unwrap();
+        assert!(
+            shown.contains("IPv6 出站 ipv6") && shown.contains("开启"),
+            "{shown}"
+        );
+        cmd_set_obfs(&path, "on").unwrap();
+        assert!(
+            Config::load(&path).unwrap().ipv6_outbound,
+            "obfs keeps ipv6"
+        );
+        cmd_set_ipv6(&path, "off").unwrap();
+        assert!(!Config::load(&path).unwrap().ipv6_outbound);
+        cmd_set_ipv6(&path, "on").unwrap();
+        cmd_del_ipv6(&path).unwrap();
+        assert!(!Config::load(&path).unwrap().ipv6_outbound);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -50,6 +50,8 @@ pub struct Shared {
     pub per_conn: usize,
     /// Hy2 salamander obfuscation, when switched on in the database.
     pub obfs: Option<Arc<crate::obfs::Salamander>>,
+    /// `ipv6 on|off` from the database (default off).
+    pub ipv6_outbound: bool,
     pub hs: Arc<Semaphore>,
     /// Concurrent handshakes and decoy pages per source (/64 for IPv6).
     pub per_ip: std::sync::Mutex<HashMap<IpAddr, u32>>,
@@ -98,7 +100,9 @@ pub async fn serve(opts: Opts) -> Result<()> {
         );
     }
     // Does this host have a route to the IPv6 internet? If not, AAAA
-    // addresses are skipped for outbound connections (src/dial.rs).
+    // addresses are skipped for outbound connections (src/dial.rs). The
+    // `ipv6` switch (default off) is read from the database at startup.
+    crate::dial::set_ipv6_config(shared.ipv6_outbound);
     crate::dial::refresh_ipv6_host();
     ::log::info!("{}", crate::dial::ipv6_status_line());
     let refresh = Arc::clone(&shared);
@@ -114,7 +118,7 @@ pub async fn serve(opts: Opts) -> Result<()> {
             }
             // Every 5 minutes (the probe itself runs at most that often).
             if let Some(on) = crate::dial::refresh_ipv6_if_due() {
-                if n > 0 {
+                if n > 0 && crate::dial::ipv6_config_on() {
                     ::log::info!("{}", if on { "ipv6=on" } else { "ipv6=off (no route)" });
                 }
             }
@@ -311,6 +315,7 @@ impl Shared {
             bw: Bandwidth::new(plan.bw_up, plan.bw_down),
             per_conn: plan.per_conn as usize,
             obfs,
+            ipv6_outbound: cfg.ipv6_outbound,
             // Reading a ClientHello needs only a few KiB, so slots are cheap;
             // the per-IP limit keeps one source from holding them all.
             hs: Arc::new(Semaphore::new(HS_SLOTS)),
@@ -987,7 +992,7 @@ async fn allowed_addrs(shared: &Shared, host: &str, port: u16) -> Result<Vec<Soc
     let ordered = crate::dial::order(ok);
     if ordered.is_empty() {
         // Every allowed address was IPv6 and the host has no IPv6 route.
-        return Err(err!("ipv6 unavailable (no route)"));
+        return Err(err!("{}", crate::dial::ipv6_blocked_reason()));
     }
     Ok(ordered
         .into_iter()

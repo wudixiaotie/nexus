@@ -23,6 +23,7 @@ nexus config del limit rtt
 nexus config set timezone +08:00  # day boundary for `nexus stat USER`
 nexus config set hy2-devices 5    # Hy2 clients per user at once (default 5; restart to apply)
 nexus config set obfs on          # Hy2 salamander obfuscation, off by default (see below)
+nexus config set ipv6 off         # outbound IPv6 switch, off by default (see below)
 nexus config set vless-sessions 512  # VLESS sessions per user at once (default 512; restart to apply)
 nexus config check
 nexus config show                 # hides the Reality public key, short id, user UUIDs and passwords; no links
@@ -236,6 +237,18 @@ In NekoBox fill the Hysteria2 profile's obfuscation password with the same value
 How it was checked: the keystream and wire format match vectors printed by the official Hysteria Go code (`extras/obfs/salamander.go`, run with `golang.org/x/crypto/blake2b`) and Python `hashlib.blake2b`; a real sing-box 1.14.8 `hysteria2` outbound with salamander fetched 200 MiB through the daemon byte-for-byte; a wrong password, a client without obfs against an obfs server, and an obfs client against a plain server all fail to connect; with obfs off the same client without obfs works as before.
 
 ## IPv6 on the host
+
+**Outbound IPv6 switch (default off).**
+
+```
+nexus config set ipv6 on     # allow outbound IPv6 (automatic route detection below)
+nexus config set ipv6 off    # never dial global IPv6 (default)
+nexus config del ipv6        # same as off
+```
+
+The default is off: VLESS TCP, Hysteria2 TCP streams and Hysteria2 UDP sessions never connect to a global IPv6 address, whether or not the host has an IPv6 route. A target that only has AAAA records then fails with `ipv6 disabled` (one `conn fail` line). Turn it on with `nexus config set ipv6 on` to get the automatic behavior described next. The setting is stored in the database extension section (absent means off, so older databases read as off), and the daemon reads it at startup, so a change needs a restart (`rc-service nexus restart`), like the other config keys. `nexus config show` has a row `IPv6 出站 ipv6`. The startup log says `ipv6=disabled (config)` when the switch is off; otherwise `ipv6=on` or `ipv6=off (no route)`.
+
+When the switch is on:
 
 At startup nexus checks whether the host can reach the IPv6 internet: a UDP `connect` to a public IPv6 address (`2606:4700:4700::1111`), which only looks up the route and sends no packet. If IPv6 sockets cannot be created, it falls back to `/proc/net/ipv6_route` (a `::/0` route that is not the kernel's reject route). It logs one line, `ipv6=on` or `ipv6=off (no route)`, and checks again every 5 minutes, logging only when the answer changes. While the host has no IPv6 route, AAAA addresses are skipped for outbound connections (VLESS TCP, Hysteria2 TCP streams and UDP sessions), so no attempt fails with `ENETUNREACH` and nothing is logged for it. If a name has only AAAA records, the connection fails with `ipv6 unavailable (no route)`. Link-local IPv6 targets are not skipped.
 

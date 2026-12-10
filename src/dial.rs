@@ -21,7 +21,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -165,10 +165,39 @@ pub fn refresh_ipv6_if_due() -> Option<bool> {
 
 /// The startup log line.
 pub fn ipv6_status_line() -> &'static str {
-    if ipv6_host_ok() {
+    if !ipv6_config_on() {
+        "ipv6=disabled (config)"
+    } else if ipv6_host_ok() {
         "ipv6=on"
     } else {
         "ipv6=off (no route)"
+    }
+}
+
+/// The `ipv6 on|off` switch from the database (default off). While off,
+/// global IPv6 addresses are never dialed, whatever the route probe says.
+static V6_CONFIG_ON: AtomicBool = AtomicBool::new(false);
+
+pub fn set_ipv6_config(on: bool) {
+    V6_CONFIG_ON.store(on, Ordering::Relaxed);
+}
+
+pub fn ipv6_config_on() -> bool {
+    V6_CONFIG_ON.load(Ordering::Relaxed)
+}
+
+/// May global IPv6 be dialed? Only if the switch is on and the host has a
+/// route to the IPv6 internet.
+pub fn ipv6_usable() -> bool {
+    ipv6_config_on() && ipv6_host_ok()
+}
+
+/// The error for a target whose only allowed addresses are IPv6.
+pub fn ipv6_blocked_reason() -> &'static str {
+    if ipv6_config_on() {
+        "ipv6 unavailable (no route)"
+    } else {
+        "ipv6 disabled"
     }
 }
 
@@ -178,7 +207,7 @@ pub fn ipv6_status_line() -> &'static str {
 /// Addresses of a family remembered as unreachable are moved behind the
 /// others.
 pub fn order(ips: Vec<IpAddr>) -> Vec<IpAddr> {
-    let host_v6 = ipv6_host_ok();
+    let host_v6 = ipv6_usable();
     let (mut good, mut bad): (Vec<IpAddr>, Vec<IpAddr>) = ips
         .into_iter()
         .filter(|ip| host_v6 || !ip.is_ipv6() || is_link_local_or_loopback(*ip))
@@ -341,6 +370,8 @@ mod tests {
     fn reset() {
         V4_DOWN_UNTIL.store(0, Ordering::Relaxed);
         V6_DOWN_UNTIL.store(0, Ordering::Relaxed);
+        // The existing tests describe the automatic behavior, i.e. switch on.
+        V6_CONFIG_ON.store(true, Ordering::Relaxed);
     }
 
     fn ip(s: &str) -> IpAddr {
@@ -365,6 +396,31 @@ mod tests {
         assert_eq!(ipv6_status_line(), "ipv6=on");
         assert!(order(ips).contains(&ip("2001:db8::1")));
         reset();
+        V6_HOST.store(0, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn config_switch_off_by_default_skips_global_ipv6_even_with_a_route() {
+        let _g = TEST_LOCK.lock().await;
+        reset();
+        V6_HOST.store(1, Ordering::Relaxed); // host has an IPv6 route
+        set_ipv6_config(false);
+        assert!(!ipv6_usable());
+        assert_eq!(ipv6_status_line(), "ipv6=disabled (config)");
+        assert_eq!(ipv6_blocked_reason(), "ipv6 disabled");
+        let out = order(vec![ip("2001:db8::1"), ip("192.0.2.1")]);
+        assert_eq!(out, vec![ip("192.0.2.1")]);
+        assert!(order(vec![ip("2001:db8::1")]).is_empty());
+        // Switch on: the route probe decides, as in 0.6.2.
+        set_ipv6_config(true);
+        assert!(ipv6_usable());
+        assert_eq!(ipv6_status_line(), "ipv6=on");
+        assert!(order(vec![ip("2001:db8::1"), ip("192.0.2.1")]).contains(&ip("2001:db8::1")));
+        V6_HOST.store(2, Ordering::Relaxed);
+        assert_eq!(ipv6_status_line(), "ipv6=off (no route)");
+        assert_eq!(ipv6_blocked_reason(), "ipv6 unavailable (no route)");
+        reset();
+        V6_CONFIG_ON.store(false, Ordering::Relaxed);
         V6_HOST.store(0, Ordering::Relaxed);
     }
 
