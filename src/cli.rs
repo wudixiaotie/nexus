@@ -27,6 +27,8 @@ pub enum Command {
     Check,
     Show { reveal: bool },
     Stats,
+    Upgrade(crate::upgrade::Options),
+    Version,
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +87,15 @@ impl Opts {
                     acme_directory,
                     cmd: Command::Help(help()),
                 });
+            } else if (a == "--version" || a == "-V") && rest.is_empty() {
+                return Ok(Opts {
+                    db,
+                    log,
+                    listen,
+                    allow_loopback,
+                    acme_directory,
+                    cmd: Command::Version,
+                });
             } else if a.starts_with('-')
                 && (rest.is_empty() || (rest.len() == 1 && rest[0] == "run"))
             {
@@ -137,6 +148,31 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
             return Ok(Command::Help(stats_help()));
         }
         return Err(err!("stats takes no arguments: {}", rest[1..].join(" ")));
+    }
+    if rest[0] == "version" && rest.len() == 1 {
+        return Ok(Command::Version);
+    }
+    if rest[0] == "upgrade" {
+        let mut o = crate::upgrade::Options::default();
+        for a in &rest[1..] {
+            match a.as_str() {
+                "--check" => o.check = true,
+                "--force" => o.force = true,
+                "--no-restart" => o.no_restart = true,
+                "-h" | "--help" | "help" => return Ok(Command::Help(upgrade_help())),
+                other => {
+                    return Err(err!(
+                        "upgrade: unknown option {other}（见 nexus upgrade -h）"
+                    ))
+                }
+            }
+        }
+        if o.check && (o.force || o.no_restart) {
+            return Err(err!(
+                "upgrade: --check 只查询，不能与 --force、--no-restart 同用"
+            ));
+        }
+        return Ok(Command::Upgrade(o));
     }
     if rest[0] != "config" {
         return Err(err!("unknown command {}", rest[0]));
@@ -228,6 +264,8 @@ nexus — VLESS Reality 与 Hysteria2 服务器
   nexus [全局选项] run             前台运行服务器（OpenRC 使用这一条）
   nexus [全局选项] config ...      读写二进制数据库
   nexus [全局选项] stats           在线用户、连接数与 24 小时 / 30 天流量
+  nexus [全局选项] upgrade         升级到 GitHub 上的最新版本（需要 root）
+  nexus version | --version        显示版本
   nexus -h | --help | help         本说明，退出码 0
 
 全局选项
@@ -250,6 +288,38 @@ nexus — VLESS Reality 与 Hysteria2 服务器
 
 配置子命令见：nexus config -h
 流量与在线查询见：nexus stats -h
+升级见：nexus upgrade -h
+"
+    .to_string()
+}
+
+pub fn upgrade_help() -> String {
+    "\
+nexus upgrade — 升级到 GitHub 上的最新发行版
+
+用法
+  nexus [--db PATH] upgrade [--check] [--force] [--no-restart]
+
+  --check       只检查有没有新版本，不下载、不改动，也不需要 root
+  --force       已是最新（或更旧）时也重新安装发行版里的版本
+  --no-restart  只替换程序，不重启服务
+
+过程（需要 root）
+  1. 从 github.com/wudixiaotie/nexus/releases/latest 的跳转读出最新版本号；
+     不比当前版本新就显示“已是最新”并退出
+  2. 下载与本机架构对应的 nexus-linux-amd64 或 nexus-linux-arm64，
+     以及同一发行版里的 SHA256SUMS，校验 SHA-256
+  3. 运行一次新程序确认它能启动且版本号正确
+  4. 旧程序备份为 <程序路径>.bak（通常 /usr/local/bin/nexus.bak），
+     新程序先写到同目录的临时文件，再用 rename 原子替换
+  5. 守护进程在运行时，用 rc-service nexus restart 重启（没有 openrc 服务就
+     提示手动重启）；守护进程没在运行则不去启动它
+  6. 最多等 10 秒，看守护进程是否通过 <db>.sock 报告了新版本；
+     没有就把 .bak 放回原处、再重启旧版本，并以退出码 1 结束
+
+SHA256SUMS 与程序来自同一个发行版：它能发现下载损坏或被截断，
+但防不了发行版本身被替换（保证完整性，不保证来源）；来源靠 HTTPS 连到 github.com。
+升级不会改动数据库里的用户、证书和设置。
 "
     .to_string()
 }
@@ -266,7 +336,7 @@ nexus stats — 谁在线、各有多少连接、各用了多少流量
             状态、在线用户（共几人）
             内存（进程 RSS）、缓冲池：当前值，括号里是上限和占比
             上行速率、下行速率：最近 10 秒的实际速率（Mbps），括号里是设定带宽
-            证书剩余天数，本次启动后最近一次续期尝试的结果和时间
+            证书剩余天数，最近一次续期尝试的结果和时间（失败时多一行原因）
             至少有一个活动的代理连接才算在线
   连接      每个用户是否在线、当前 VLESS 连接数、Hy2 连接数（含 Hy2 UDP
             会话）和来源 IP
@@ -274,8 +344,9 @@ nexus stats — 谁在线、各有多少连接、各用了多少流量
             上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
 
 守护进程没运行时不显示连接表格；守护进程表格只保留状态（未运行）和证书
-两组，上次续期显示“不可用”，
-证书剩余天数从数据库读取；流量只显示已落盘的历史（<db>.traffic，每分钟落盘一次，
+两组。证书剩余天数和上次续期都存在数据库里，运行与否都能查到，重启不会丢；
+只记最近一次尝试，每次覆盖，不累积；新装还没申请过证书时显示“从未续期”。
+流量只显示已落盘的历史（<db>.traffic，每分钟落盘一次，
 退出时再落盘一次，超过 30 天的桶自动丢弃）。
 查询通过 <db>.sock 本地套接字（权限 0600，属于守护进程用户），请用 root 运行。
 不显示密码、UUID 和链接。
@@ -361,6 +432,39 @@ check
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upgrade_and_version_commands_parse() {
+        let args = |s: &str| -> Vec<String> {
+            std::iter::once("nexus")
+                .chain(s.split_whitespace())
+                .map(String::from)
+                .collect()
+        };
+        use crate::upgrade::Options;
+        let o = Opts::parse(&args("upgrade")).unwrap();
+        assert!(matches!(o.cmd, Command::Upgrade(x) if x == Options::default()));
+        let o = Opts::parse(&args("upgrade --force --no-restart")).unwrap();
+        assert!(
+            matches!(o.cmd, Command::Upgrade(x) if x == Options { check: false, force: true, no_restart: true })
+        );
+        let o = Opts::parse(&args("--db /tmp/x.db upgrade --check")).unwrap();
+        assert!(matches!(o.cmd, Command::Upgrade(x) if x.check));
+        assert_eq!(o.db, PathBuf::from("/tmp/x.db"));
+        assert!(Opts::parse(&args("upgrade --check --force")).is_err());
+        assert!(Opts::parse(&args("upgrade --bogus")).is_err());
+        assert!(matches!(
+            Opts::parse(&args("upgrade -h")).unwrap().cmd,
+            Command::Help(t) if t.contains("SHA256SUMS")
+        ));
+        for v in ["version", "--version", "-V"] {
+            assert!(
+                matches!(Opts::parse(&args(v)).unwrap().cmd, Command::Version),
+                "{v}"
+            );
+        }
+        assert!(help().contains("nexus upgrade"));
+    }
+
     use super::*;
 
     fn args(s: &str) -> Vec<String> {

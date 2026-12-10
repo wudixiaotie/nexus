@@ -486,14 +486,7 @@ async fn https(
     Err(last)
 }
 
-async fn https_on(
-    sock: TcpStream,
-    host: &str,
-    method: &str,
-    path: &str,
-    extra: &[(&str, &str)],
-    body: &[u8],
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+fn tls_client(host: &str) -> Result<rustls::ClientConnection> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     add_extra_roots(&mut roots);
@@ -502,7 +495,18 @@ async fn https_on(
         .with_no_client_auth();
     let name =
         rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| err!("sni"))?;
-    let mut conn = rustls::ClientConnection::new(Arc::new(config), name)?;
+    Ok(rustls::ClientConnection::new(Arc::new(config), name)?)
+}
+
+async fn https_on(
+    sock: TcpStream,
+    host: &str,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+    let mut conn = tls_client(host)?;
     let mut sock = sock;
     drive_handshake(&mut conn, &mut sock).await?;
     let mut req = format!(
@@ -520,8 +524,46 @@ async fn https_on(
     if !body.is_empty() {
         write_tls(&mut conn, &mut sock, body).await?;
     }
-    let raw = read_tls_all(&mut conn, &mut sock).await?;
+    let raw = read_tls_all(&mut conn, &mut sock, usize::MAX).await?;
     parse_http(&raw)
+}
+
+/// One HTTPS GET for `nexus upgrade`: no redirects followed (the caller
+/// decides), at most `max_body` bytes of response, `timeout` for the whole
+/// exchange. Returns status, lowercase headers and the decoded body. The
+/// body of a response with a Content-Length that did not arrive in full is
+/// an error, as is a chunked body that does not end.
+pub(crate) async fn https_get(
+    url: &str,
+    max_body: usize,
+    timeout: Duration,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+    let (host, port, path) = parse_https(url)?;
+    let work = async {
+        let sock = TcpStream::connect((host.as_str(), port)).await?;
+        let mut conn = tls_client(&host)?;
+        let mut sock = sock;
+        drive_handshake(&mut conn, &mut sock).await?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: nexus-upgrade\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        );
+        write_tls(&mut conn, &mut sock, req.as_bytes()).await?;
+        // Headers are small; allow for them on top of the body.
+        let raw = read_tls_all(&mut conn, &mut sock, max_body.saturating_add(16 * 1024)).await?;
+        let (status, headers, body) = parse_http(&raw)?;
+        if let Some(n) = header(&headers, "content-length").and_then(|v| v.parse::<usize>().ok()) {
+            if body.len() != n {
+                return Err(err!("response truncated ({} of {n} bytes)", body.len()));
+            }
+        }
+        if body.len() > max_body {
+            return Err(err!("response larger than {max_body} bytes"));
+        }
+        Ok((status, headers, body))
+    };
+    tokio::time::timeout(timeout, work)
+        .await
+        .map_err(|_| err!("request timed out"))?
 }
 
 async fn drive_handshake(conn: &mut rustls::ClientConnection, sock: &mut TcpStream) -> Result<()> {
@@ -564,6 +606,7 @@ async fn write_tls(
 async fn read_tls_all(
     conn: &mut rustls::ClientConnection,
     sock: &mut TcpStream,
+    max: usize,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
@@ -572,21 +615,41 @@ async fn read_tls_all(
         if n == 0 {
             break;
         }
+        // read_tls may take only part of the slice when its buffer is full:
+        // feed the rest after the plaintext is drained.
         let mut read = &buf[..n];
-        conn.read_tls(&mut read)?;
-        let state = conn.process_new_packets()?;
-        if state.plaintext_bytes_to_read() > 0 {
-            let mut plain = vec![0u8; state.plaintext_bytes_to_read()];
-            let n = conn.reader().read(&mut plain)?;
-            out.extend_from_slice(&plain[..n]);
+        while !read.is_empty() {
+            let took = conn.read_tls(&mut read)?;
+            let state = conn.process_new_packets()?;
+            let mut left = state.plaintext_bytes_to_read();
+            while left > 0 {
+                let mut plain = vec![0u8; left.min(64 * 1024)];
+                let got = conn.reader().read(&mut plain)?;
+                if got == 0 {
+                    break;
+                }
+                out.extend_from_slice(&plain[..got]);
+                left -= got;
+                if out.len() > max {
+                    return Err(err!("response larger than {max} bytes"));
+                }
+            }
+            if took == 0 {
+                break;
+            }
         }
     }
     Ok(out)
 }
 
 fn parse_http(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
-    let text = String::from_utf8_lossy(raw);
-    let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| err!("http"))?;
+    // Byte-wise: a binary body must reach the caller untouched.
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| err!("http"))?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let body = &raw[split + 4..];
     let mut lines = head.lines();
     let status_line = lines.next().ok_or_else(|| err!("status"))?;
     let status = status_line
@@ -601,13 +664,42 @@ fn parse_http(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
             headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
         }
     }
-    let body = if let Some(n) = header(&headers, "content-length") {
+    let body = if header(&headers, "transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false)
+    {
+        dechunk(body)?
+    } else if let Some(n) = header(&headers, "content-length") {
         let n = n.parse::<usize>().unwrap_or(body.len());
-        body.as_bytes()[..n.min(body.len())].to_vec()
+        body[..n.min(body.len())].to_vec()
     } else {
-        body.as_bytes().to_vec()
+        body.to_vec()
     };
     Ok((status, headers, body))
+}
+
+/// Decode a `Transfer-Encoding: chunked` body. The terminating zero-size
+/// chunk must be present, so a cut connection is an error, not a short file.
+fn dechunk(mut raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let eol = raw
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| err!("chunked body cut"))?;
+        let line = std::str::from_utf8(&raw[..eol]).map_err(|_| err!("bad chunk size"))?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| err!("bad chunk size"))?;
+        raw = &raw[eol + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if raw.len() < size + 2 || &raw[size..size + 2] != b"\r\n" {
+            return Err(err!("chunked body cut"));
+        }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[size + 2..];
+    }
 }
 
 fn header(headers: &[(String, String)], name: &str) -> Option<String> {
@@ -798,6 +890,32 @@ fn ymdhms(year: i64, rest: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn http_response_parsing_is_binary_safe_and_decodes_chunks() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[0xff, 0x00, 0xfe, b'\r', b'\n']);
+        let (st, h, body) = super::parse_http(&raw).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(super::header(&h, "content-length").as_deref(), Some("5"));
+        assert_eq!(body, [0xff, 0x00, 0xfe, b'\r', b'\n']);
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;x=1\r\npedia\r\n0\r\n\r\n";
+        assert_eq!(super::parse_http(chunked).unwrap().2, b"Wikipedia");
+        // A chunked body that stops early is an error, not a short file.
+        let cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npe";
+        assert!(super::parse_http(cut).is_err());
+        let bad = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n";
+        assert!(super::parse_http(bad).is_err());
+        // A redirect has headers and no body.
+        let r = b"HTTP/1.1 302 Found\r\nLocation: https://x/y\r\n\r\n";
+        let (st, h, body) = super::parse_http(r).unwrap();
+        assert_eq!((st, body.len()), (302, 0));
+        assert_eq!(
+            super::header(&h, "location").as_deref(),
+            Some("https://x/y")
+        );
+    }
+
     use super::*;
 
     #[test]

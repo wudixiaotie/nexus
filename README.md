@@ -6,9 +6,9 @@ One statically linked binary. It serves VLESS + XTLS-Vision + Reality on TCP 443
 
 There is no text config and no SQLite database. All state lives in one custom binary file, `/var/lib/nexus/nexus.db` (override with `--db`). Mode is `0600`. It is not meant to be edited by hand.
 
-The file starts with the magic `NXDB`, a 16-bit format version (`1`), the body length, and the first 16 bytes of `SHA-256` over the body. The body holds the domain, the Reality private key and 8-byte `short_id`, users (UUID plus Hysteria2 password), the ACME account key, the ACME email and directory, the current certificate chain and key, the VPS bandwidth, and any memory overrides. Writes go to a temporary file in the same directory, `fsync`, rename, then `fsync` the directory.
+The file starts with the magic `NXDB`, a 16-bit format version (`1`), the body length, and the first 16 bytes of `SHA-256` over the body. The body holds the domain, the Reality private key and 8-byte `short_id`, users (UUID plus Hysteria2 password), the ACME account key, the ACME email and directory, the current certificate chain and key, the VPS bandwidth, any memory overrides, and the latest ACME attempt (see below). Writes go to a temporary file in the same directory, `fsync`, rename, then `fsync` the directory.
 
-`nexus config` is the only way to change the domain, the Reality key, users, and bandwidth. The running daemon reads the file at startup and writes it only when the ACME account key or the certificate changes. It refuses to start until bandwidth is set.
+`nexus config` is the only way to change the domain, the Reality key, users, and bandwidth. The running daemon reads the file at startup and writes it only when the ACME account key, the certificate, or the latest ACME attempt changes. It refuses to start until bandwidth is set.
 
 ```bash
 nexus --db /var/lib/nexus/nexus.db config set domain example.com
@@ -24,6 +24,8 @@ nexus config check
 nexus config show                 # hides the Reality public key, short id, user UUIDs and passwords; no links
 nexus config show --reveal        # shows those (never the Reality private key, never client links)
 nexus stats                       # who is online, connections per protocol, 24 h / 30 d traffic per user
+nexus upgrade                     # replace this binary with the latest GitHub release (root)
+nexus version
 nexus                             # prints this help, exit 0
 nexus run                         # runs the server in the foreground (OpenRC uses this)
 nexus -h
@@ -74,7 +76,7 @@ Client-initiated QUIC unidirectional streams are limited to three: the HTTP/3 co
 
 Access log and per-user accounting. Every proxied connection writes two INFO lines to the log: `conn open proto=vless|hy2|hy2-udp user=NAME src=IP:PORT dst=HOST:PORT` when the outbound connection is up (the target is the domain the client sent, or the IP), and `conn close ... dur=SECONDS up=BYTES down=BYTES` when it ends. A Hysteria2 UDP tunnel logs once per session, not per datagram. A target that could not be reached logs `conn fail ... err=...`. The log therefore records which sites each user visits; it is rotated like before (32 MiB, one old generation).
 
-Payload bytes (up = client to server, down = server to client) are counted per user in atomic counters, rolled into hourly buckets once a minute, and written to `<db>.traffic` (same style as the database: magic, checksum, atomic rename) only when something changed, and again on SIGTERM/SIGINT. Buckets older than 30 days are dropped. A crash loses at most the last minute. The same process answers `nexus stats` on a mode-0600 unix socket `<db>.sock` in the data directory, so the CLI has to run as root (or the daemon's user). `nexus stats` shows, per user: online yes/no (at least one active proxied connection), VLESS connection count, Hysteria2 connection count (TCP streams plus UDP sessions), source IPs, and up/down/total for the last 24 hours and 30 days, from hourly buckets (24 h is the last 24 hour-buckets, the current one included). Without the daemon it prints the saved history and says the daemon is not running. It never prints passwords, UUIDs or links. The output is three box-drawing tables (daemon status, connections, traffic); with the daemon stopped the connections table is left out. The daemon table also has a short resource summary: process RSS against the memory ceiling (`limit ceiling`, default 200 MiB) and the buffer-pool ledger used/budget; the payload rate up/down over the last 10 seconds (sampled once a second by the daemon) against the configured bandwidth; and the certificate's remaining days plus the result and UTC time of the last ACME issuance attempt since the daemon started. Limits are written in full-width parentheses as （上限 …）, with the percentage used for memory and the buffer pool, and rates use Mbps, so no `/` appears. With the daemon stopped, the daemon table keeps only the 状态 and 证书 groups; 上次续期 shows 不可用, and the certificate expiry comes from the database:
+Payload bytes (up = client to server, down = server to client) are counted per user in atomic counters, rolled into hourly buckets once a minute, and written to `<db>.traffic` (same style as the database: magic, checksum, atomic rename) only when something changed, and again on SIGTERM/SIGINT. Buckets older than 30 days are dropped. A crash loses at most the last minute. The same process answers `nexus stats` on a mode-0600 unix socket `<db>.sock` in the data directory, so the CLI has to run as root (or the daemon's user). `nexus stats` shows, per user: online yes/no (at least one active proxied connection), VLESS connection count, Hysteria2 connection count (TCP streams plus UDP sessions), source IPs, and up/down/total for the last 24 hours and 30 days, from hourly buckets (24 h is the last 24 hour-buckets, the current one included). Without the daemon it prints the saved history and says the daemon is not running. It never prints passwords, UUIDs or links. The output is three box-drawing tables (daemon status, connections, traffic); with the daemon stopped the connections table is left out. The daemon table also has a short resource summary: process RSS against the memory ceiling (`limit ceiling`, default 200 MiB) and the buffer-pool ledger used/budget; the payload rate up/down over the last 10 seconds (sampled once a second by the daemon) against the configured bandwidth; and the certificate's remaining days plus the result and UTC time of the latest ACME attempt (a failed attempt adds a 失败原因 row with the short error). Limits are written in full-width parentheses as （上限 …）, with the percentage used for memory and the buffer pool, and rates use Mbps, so no `/` appears. With the daemon stopped, the daemon table keeps only the 状态 and 证书 groups. Both certificate rows come from the database, so they read the same whether or not the daemon runs. 上次续期 reads 从未续期 only on a fresh install that has no certificate and no attempt on record:
 
 ```
 守护进程
@@ -116,12 +118,12 @@ Daemon stopped (first table only):
 
 ```
 守护进程
-┌──────────┬────────────┐
-│ 状态     │ 未运行     │
-├──────────┼────────────┤
-│ 证书     │ 还剩 61 天 │
-│ 上次续期 │ 不可用     │
-└──────────┴────────────┘
+┌──────────┬────────────────────────────┐
+│ 状态     │ 未运行                     │
+├──────────┼────────────────────────────┤
+│ 证书     │ 还剩 61 天                 │
+│ 上次续期 │ 成功，2026-12-01 03:12 UTC │
+└──────────┴────────────────────────────┘
 
 流量
 ┌─────────┬────────────────────────────────┬────────────────────────────────┐
@@ -137,6 +139,41 @@ Daemon stopped (first table only):
 
 
 Outbound connections are refused when the address is local, special-purpose, or one of the addresses the configured domain currently resolves to. That set is refreshed every 10 seconds, the same cap as the DNS cache. A NAT guest cannot see its public ingress address, so the domain's answers are what get blocked.
+
+### The latest ACME attempt
+
+The daemon stores one record in the database: the time of the latest certificate order, whether it worked, and for a failure a short error (at most 120 bytes, one line). It is flag `0x80` in the body. A success is written in the same atomic store as the new certificate; a failure is written with its own load, change, store under the database lock (failures are at most one per ACME backoff step, so writes are rare). Every attempt overwrites the record, so repeated failures never grow the file. `nexus config` loads and stores the whole body under the same lock, so a config edit keeps the record, and a record write keeps config edits made meanwhile. `nexus stats` reads the record from the file, so a restart or a stopped daemon does not lose it. A database from before the record existed still reads: if it holds a certificate, the certificate's issue time is shown as the last (successful) attempt. A database that has the record cannot be opened by an older nexus (it stops at "trailing bytes"), so go back to an older binary only before the first attempt is recorded, or restore a database backup.
+
+## Hysteria2 password backoff
+
+A failed `/auth` (wrong Hysteria2 password) blocks the source for 10 s, a second failure for 20 s, then 40 s, 80 s and so on, doubling with no upper limit (the exponent stops growing at 30, about 340 years, so the arithmetic cannot overflow). The source is the IPv4 address or the IPv6 /64. While a source is blocked, every `/auth` from it gets the same decoy page as an unknown path, even with the correct password, and a blocked attempt is not counted as another failure. A correct password from an unblocked source clears its count. After 24 hours with no failure past the end of the current block, the source is forgotten and the next failure is 10 s again. The state is in memory only: restarting the daemon clears every block. The table holds at most 4096 sources; when it is full, forgotten sources are dropped first, then the one whose block ends soonest, so a flood of new addresses cannot grow memory or evict a source that is blocked for long.
+
+## Upgrade
+
+```bash
+nexus upgrade                 # as root: download, verify, replace, restart
+nexus upgrade --check         # only report whether a newer release exists
+nexus upgrade --force         # reinstall the latest release even if not newer
+nexus upgrade --no-restart    # replace the binary, leave the service alone
+```
+
+The latest tag comes from the redirect of `https://github.com/wudixiaotie/nexus/releases/latest` (no API, no rate limit). `nexus upgrade` downloads `nexus-linux-amd64` or `nexus-linux-arm64` (by CPU) and `SHA256SUMS` from that release over HTTPS with the built-in rustls client, checks the SHA-256, runs the new binary once (`nexus version` must print the release's version), copies the old binary to `<path>.bak` (normally `/usr/local/bin/nexus.bak`), and renames the new file over the old one from a temporary file in the same directory. The version comparison is plain `major.minor.patch`; if the release is not newer it prints 已是最新 and stops.
+
+When the daemon is running it is restarted with `rc-service nexus restart` (when the openrc service exists; otherwise the command says to restart it yourself). A stopped daemon is left stopped. Then it waits up to 10 seconds for the daemon to answer on `<db>.sock` with the new version. If it does not, the `.bak` binary is put back, the service is restarted again, and the command exits with 1. It needs root and prints the steps in Chinese:
+
+```
+当前版本  v0.3.0
+最新版本  v0.3.1
+已下载    nexus-linux-amd64（3.6 MiB）
+SHA256    校验通过
+已替换    /usr/local/bin/nexus（旧版本备份为 /usr/local/bin/nexus.bak）
+已重启    rc-service nexus restart
+守护进程  已在运行 v0.3.1
+```
+
+`SHA256SUMS` is a file in the same release as the binary. It catches a corrupted or truncated download, but whoever could replace the binary in the release could replace the checksum file too: it protects integrity, not authenticity. Authenticity rests on the HTTPS connection to github.com and on the release being the owner's. The running binary compares the `version` in `Cargo.toml` with the release tag, so bump `Cargo.toml` (and `Cargo.lock`) before tagging a release.
+
+For testing only, `NEXUS_UPGRADE_BASE` replaces the releases URL (with `NEXUS_ACME_ROOT` for a private CA), `NEXUS_UPGRADE_RESTART` replaces the restart command, and `NEXUS_UPGRADE_ALLOW_NONROOT` skips the root check.
 
 ## Key exchange
 

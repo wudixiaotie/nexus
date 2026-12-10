@@ -32,6 +32,7 @@ pub mod server;
 pub mod stats;
 pub mod timer;
 pub mod tls;
+pub mod upgrade;
 pub mod util;
 pub mod vision;
 pub mod vless;

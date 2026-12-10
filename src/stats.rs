@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::config::AcmeAttempt;
+
 use crate::{crypto, Result};
 
 const MAGIC: &[u8; 4] = b"NXTR";
@@ -435,8 +437,6 @@ pub struct ResourceSources {
     pub bw_down: u64,
     /// Certificate expiry (unix seconds), shared with the ACME loop.
     pub cert_not_after: Arc<Mutex<Option<u64>>>,
-    /// Last ACME attempt since start, shared with the ACME loop.
-    pub acme: Arc<Mutex<Option<AcmeAttempt>>>,
 }
 
 /// Samples of the monotonic totals, one every [`RATE_STEP`], covering
@@ -501,6 +501,7 @@ impl Stats {
             .ok()
             .and_then(|t| crate::limit::parse_vmrss(&t));
         let mut r = Resources {
+            version: env!("CARGO_PKG_VERSION").to_string(),
             rss,
             rate_up,
             rate_down,
@@ -513,7 +514,6 @@ impl Stats {
             r.bw_up = src.bw_up;
             r.bw_down = src.bw_down;
             r.cert_not_after = *src.cert_not_after.lock().unwrap_or_else(|p| p.into_inner());
-            r.acme = *src.acme.lock().unwrap_or_else(|p| p.into_inner());
         }
         r
     }
@@ -669,12 +669,8 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
 pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
     let mut s = String::from("NEXUS-STATS 1\n");
     let opt = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
-    let (acme_at, acme_ok) = match res.acme {
-        Some(a) => (a.at.to_string(), (a.ok as u8).to_string()),
-        None => ("-".to_string(), "-".to_string()),
-    };
     s.push_str(&format!(
-        "R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        "R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         opt(res.rss),
         res.ceiling,
         res.pool_used,
@@ -684,9 +680,10 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
         res.bw_up,
         res.bw_down,
         opt(res.cert_not_after),
-        acme_at,
-        acme_ok
     ));
+    if !res.version.is_empty() {
+        s.push_str(&format!("V\t{}\n", res.version));
+    }
     for r in rows {
         let ips = if r.ips.is_empty() {
             "-".to_string()
@@ -722,13 +719,10 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                 num(s).map(Some)
             }
         };
-        if f.len() == 12 && f[0] == "R" {
-            let acme = match (opt(f[10])?, f[11]) {
-                (Some(at), ok @ ("0" | "1")) => Some(AcmeAttempt { at, ok: ok == "1" }),
-                (None, "-") => None,
-                _ => return Err(err!("bad acme entry in stats")),
-            };
+        // Extra trailing fields (a v0.2.x daemon sent two more) are ignored.
+        if f.len() >= 10 && f[0] == "R" {
             res = Some(Resources {
+                version: res.map(|r: Resources| r.version).unwrap_or_default(),
                 rss: opt(f[1])?,
                 ceiling: num(f[2])?,
                 pool_used: num(f[3])?,
@@ -738,8 +732,20 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                 bw_up: num(f[7])?,
                 bw_down: num(f[8])?,
                 cert_not_after: opt(f[9])?,
-                acme,
             });
+            continue;
+        }
+        if f.len() == 2 && f[0] == "V" {
+            let version = f[1].to_string();
+            match &mut res {
+                Some(r) => r.version = version,
+                None => {
+                    res = Some(Resources {
+                        version,
+                        ..Resources::default()
+                    })
+                }
+            }
             continue;
         }
         if f.len() != 10 || f[0] != "U" {
@@ -868,14 +874,12 @@ fn total(p: Pair) -> u64 {
 
 pub fn cmd_stats(db: &Path) -> Result<()> {
     let live = query_daemon(db)?;
+    let cert = CertView::load(db);
     match live {
-        Some((rows, res)) => print!("{}", render(&rows, true, res.as_ref(), None)),
+        Some((rows, res)) => print!("{}", render(&rows, true, res.as_ref(), &cert)),
         None => {
             let rows = offline_rows(db)?;
-            let cert = crate::config::Config::load(db)
-                .ok()
-                .and_then(|c| c.cert_not_after);
-            print!("{}", render(&rows, false, None, cert));
+            print!("{}", render(&rows, false, None, &cert));
         }
     }
     Ok(())
@@ -1109,14 +1113,39 @@ pub struct Resources {
     pub bw_up: u64,
     pub bw_down: u64,
     pub cert_not_after: Option<u64>,
-    /// Last ACME issuance attempt since the daemon started.
-    pub acme: Option<AcmeAttempt>,
+    /// The daemon's version (`V` line); empty from a daemon that predates it.
+    pub version: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AcmeAttempt {
-    pub at: u64,
-    pub ok: bool,
+/// What `nexus stats` shows about the certificate, read from the database
+/// whether or not the daemon runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CertView {
+    pub not_after: Option<u64>,
+    /// The latest renewal attempt; `None` only when nothing was ever issued.
+    pub last: Option<AcmeAttempt>,
+}
+
+impl CertView {
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        // A database written before attempts were recorded still holds the
+        // certificate of the last successful order: that order is the attempt.
+        let last = cfg.acme_last.clone().or_else(|| {
+            cfg.cert_not_before
+                .filter(|_| !cfg.certs.is_empty())
+                .map(AcmeAttempt::success)
+        });
+        CertView {
+            not_after: cfg.cert_not_after,
+            last,
+        }
+    }
+
+    pub fn load(db: &Path) -> Self {
+        crate::config::Config::load(db)
+            .map(|c| Self::from_config(&c))
+            .unwrap_or_default()
+    }
 }
 
 /// The first section: daemon state and the resource summary.
@@ -1125,10 +1154,9 @@ fn status_table(
     rows: &[UserRow],
     daemon: bool,
     live: Option<&Resources>,
-    cert_db: Option<u64>,
+    cert: &CertView,
 ) -> String {
     let now = crate::util::now_unix();
-    let na = "不可用".to_string();
     // Groups of (label, value) rows; a separator line goes between groups.
     let mut groups: Vec<Vec<(&str, String)>> = Vec::new();
 
@@ -1173,26 +1201,35 @@ fn status_table(
         ]);
     }
 
-    let (not_after, last) = match live {
-        Some(r) => (
-            r.cert_not_after,
-            match &r.acme {
-                Some(a) => format!(
-                    "{}，{}",
-                    if a.ok { "成功" } else { "失败" },
-                    crate::config::utc_minute(a.at)
-                ),
-                None => "本次启动后未续期".to_string(),
-            },
-        ),
-        None => (cert_db, na),
-    };
+    // The expiry the daemon serves wins over the database (they only differ
+    // for an instant around a renewal); the attempt record is always the DB's.
+    let not_after = live.map(|r| r.cert_not_after).unwrap_or(cert.not_after);
     let expiry = match not_after {
         Some(a) if a > now => format!("还剩 {} 天", (a - now) / 86400),
         Some(_) => "已过期".to_string(),
         None => "未申请".to_string(),
     };
-    groups.push(vec![("证书", expiry), ("上次续期", last)]);
+    let mut g = vec![("证书", expiry)];
+    match &cert.last {
+        Some(a) if a.ok => g.push((
+            "上次续期",
+            format!("成功，{}", crate::config::utc_minute(a.at)),
+        )),
+        Some(a) => {
+            g.push((
+                "上次续期",
+                format!("失败，{}", crate::config::utc_minute(a.at)),
+            ));
+            let why = if a.error.is_empty() {
+                "未知"
+            } else {
+                a.error.as_str()
+            };
+            g.push(("失败原因", why.to_string()));
+        }
+        None => g.push(("上次续期", "从未续期".to_string())),
+    }
+    groups.push(g);
 
     let lw = groups
         .iter()
@@ -1418,13 +1455,8 @@ fn traffic_table(rows: &[UserRow]) -> String {
     .render()
 }
 
-pub fn render(
-    rows: &[UserRow],
-    daemon: bool,
-    live: Option<&Resources>,
-    cert_db: Option<u64>,
-) -> String {
-    let mut out = status_table(rows, daemon, live, cert_db);
+pub fn render(rows: &[UserRow], daemon: bool, live: Option<&Resources>, cert: &CertView) -> String {
+    let mut out = status_table(rows, daemon, live, cert);
     if daemon {
         out.push_str("\n连接\n");
         out.push_str(&conn_table(rows));
@@ -1731,10 +1763,16 @@ mod tests {
             bw_up: 37_500_000,
             bw_down: 37_500_000,
             cert_not_after: Some(crate::util::now_unix() + 61 * 86400 + 3600),
-            acme: Some(AcmeAttempt {
-                at: 1_796_094_720, // 2026-12-01 03:12 UTC
-                ok: true,
-            }),
+            version: "0.3.0".to_string(),
+        }
+    }
+
+    /// The database side of the certificate rows: 61 days left, last order
+    /// succeeded on 2026-12-01 03:12 UTC.
+    fn example_cert() -> CertView {
+        CertView {
+            not_after: example_resources().cert_not_after,
+            last: Some(AcmeAttempt::success(1_796_094_720)),
         }
     }
 
@@ -1776,27 +1814,34 @@ mod tests {
   上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
 ";
         assert_eq!(
-            render(&user_example(), true, Some(&example_resources()), None),
+            render(
+                &user_example(),
+                true,
+                Some(&example_resources()),
+                &example_cert()
+            ),
             running
         );
         let stopped = "\
 守护进程
-┌──────────┬────────────┐
-│ 状态     │ 未运行     │
-├──────────┼────────────┤
-│ 证书     │ 还剩 61 天 │
-│ 上次续期 │ 不可用     │
-└──────────┴────────────┘
+┌──────────┬────────────────────────────┐
+│ 状态     │ 未运行                     │
+├──────────┼────────────────────────────┤
+│ 证书     │ 还剩 61 天                 │
+│ 上次续期 │ 成功，2026-12-01 03:12 UTC │
+└──────────┴────────────────────────────┘
 "
         .to_string()
             + &running[running.find("\n流量\n").unwrap()..];
-        let na = example_resources().cert_not_after;
-        assert_eq!(render(&user_example(), false, None, na), stopped);
+        assert_eq!(
+            render(&user_example(), false, None, &example_cert()),
+            stopped
+        );
     }
 
     #[test]
     fn render_online_view() {
-        let t = render(&sample(), true, None, None);
+        let t = render(&sample(), true, None, &CertView::default());
         assert!(t.starts_with("守护进程\n┌"), "{t}");
         assert!(
             t.contains("│ 状态     │ 运行中") && t.contains("│ 在线用户 │ 1 人（共 2 人）"),
@@ -1821,12 +1866,12 @@ mod tests {
 
     #[test]
     fn render_without_daemon_says_so_and_has_no_live_columns() {
-        let t = render(&sample(), false, None, None);
+        let t = render(&sample(), false, None, &CertView::default());
         assert!(t.contains("│ 状态     │ 未运行"), "{t}");
         assert!(!t.contains("│ 内存") && !t.contains("速率"), "{t}");
         assert!(!t.contains("来源 IP") && !t.contains("连接\n"));
         assert!(t.contains("40.0 GiB"));
-        let none = render(&[], true, None, None);
+        let none = render(&[], true, None, &CertView::default());
         assert_eq!(none.matches("│ 还没有用户").count(), 2, "{none}");
         assert_boxes_rectangular(&none);
     }
@@ -1844,7 +1889,7 @@ mod tests {
             ("1.2.3.4".parse().unwrap(), 1),
             ("198.51.100.6".parse().unwrap(), 2),
         ];
-        let t = render(&rows, true, None, None);
+        let t = render(&rows, true, None, &CertView::default());
         let conn: Vec<&str> = t
             .lines()
             .skip_while(|l| *l != "连接")
@@ -1862,7 +1907,7 @@ mod tests {
         // the table may then exceed 80 columns rather than cut anything.
         rows[1].current = false;
         rows[1].name = "a-very-long-user-name-32-chars-x".into();
-        let t = render(&rows, true, None, None);
+        let t = render(&rows, true, None, &CertView::default());
         assert!(
             t.contains("a-very-long-user-name-32-chars-x（已删除）"),
             "{t}"
@@ -1878,38 +1923,59 @@ mod tests {
     fn render_aligns_columns_with_cjk_names() {
         let mut rows = sample();
         rows[1].current = false; // "bob（已删除）"
-        let t = render(&rows, true, None, None);
+        let t = render(&rows, true, None, &CertView::default());
         assert!(t.contains("│ bob（已删除）"), "{t}");
         assert_boxes_rectangular(&t);
     }
 
     #[test]
     fn daemon_table_renewal_cases_and_alignment() {
-        let head = |t: String| t[..t.find("\n\n").unwrap()].to_string();
-        // No renewal since the daemon started.
-        let mut r = example_resources();
-        r.acme = None;
-        let t = head(render(&user_example(), true, Some(&r), None));
-        assert!(t.contains("│ 上次续期 │ 本次启动后未续期"), "{t}");
-        // Failed renewal.
-        let mut r = example_resources();
-        r.acme = Some(AcmeAttempt {
-            at: 1_796_094_720,
-            ok: false,
-        });
-        let t = head(render(&user_example(), true, Some(&r), None));
-        assert!(t.contains("│ 上次续期 │ 失败，2026-12-01 03:12 UTC"), "{t}");
-        // No certificate yet, and an expired one.
-        let mut r = example_resources();
-        r.cert_not_after = None;
-        let t = head(render(&user_example(), true, Some(&r), None));
+        let head =
+            |t: String| t[..t.find("\n连接\n").unwrap_or(t.find("\n流量\n").unwrap())].to_string();
+        let r = example_resources();
+        // A fresh install: no certificate and no attempt.
+        let mut fresh = r.clone();
+        fresh.cert_not_after = None;
+        let t = head(render(
+            &user_example(),
+            true,
+            Some(&fresh),
+            &CertView::default(),
+        ));
         assert!(t.contains("│ 证书     │ 未申请"), "{t}");
-        let t = head(render(&user_example(), false, None, Some(1)));
+        assert!(t.contains("│ 上次续期 │ 从未续期"), "{t}");
+        assert!(!t.contains("本次启动后") && !t.contains("不可用"), "{t}");
+        // Failed renewal: the time, then the reason on its own row.
+        let failed = CertView {
+            last: Some(AcmeAttempt::failure(1_796_094_720, "acme order timeout")),
+            ..example_cert()
+        };
+        let t = head(render(&user_example(), true, Some(&r), &failed));
+        assert!(t.contains("│ 上次续期 │ 失败，2026-12-01 03:12 UTC"), "{t}");
+        assert!(t.contains("│ 失败原因 │ acme order timeout"), "{t}");
+        // The same record shows with the daemon stopped.
+        let t = head(render(&user_example(), false, None, &failed));
+        assert!(t.contains("│ 上次续期 │ 失败，2026-12-01 03:12 UTC"), "{t}");
+        assert!(t.contains("│ 失败原因 │ acme order timeout"), "{t}");
+        // Success has no reason row.
+        let t = head(render(&user_example(), false, None, &example_cert()));
+        assert!(t.contains("│ 上次续期 │ 成功，2026-12-01 03:12 UTC"), "{t}");
+        assert!(!t.contains("失败原因"), "{t}");
+        // An expired certificate.
+        let expired = CertView {
+            not_after: Some(1),
+            last: None,
+        };
+        let t = head(render(&user_example(), false, None, &expired));
         assert!(t.contains("│ 证书     │ 已过期"), "{t}");
         // Every line of the daemon box has its vertical bars at the same
         // display columns (CJK and full-width parentheses count double).
-        for (daemon, live) in [(true, Some(example_resources())), (false, None)] {
-            let t = head(render(&user_example(), daemon, live.as_ref(), None));
+        for (daemon, live, cert) in [
+            (true, Some(example_resources()), example_cert()),
+            (false, None, example_cert()),
+            (false, None, failed.clone()),
+        ] {
+            let t = head(render(&user_example(), daemon, live.as_ref(), &cert));
             let mut cols: Option<Vec<usize>> = None;
             for l in t.lines().skip(1) {
                 let mut pos = Vec::new();
@@ -1953,12 +2019,44 @@ mod tests {
         let text = encode_reply(&sample(), &r);
         assert_eq!(parse_reply(&text).unwrap(), (sample(), Some(r)));
         let mut failed = example_resources();
-        failed.acme = Some(AcmeAttempt { at: 5, ok: false });
         failed.rss = None;
         failed.cert_not_after = None;
         let text = encode_reply(&[], &failed);
         assert_eq!(parse_reply(&text).unwrap().1, Some(failed));
         assert!(parse_reply("NEXUS-STATS 1\nR\t1\t2\n").is_err());
+        // A v0.2.x daemon sends two more fields and no version: still read.
+        let old = "NEXUS-STATS 1\nR\t5\t6\t7\t8\t9\t10\t11\t12\t13\t1796094720\t1\n";
+        let res = parse_reply(old).unwrap().1.unwrap();
+        assert_eq!(
+            (res.rss, res.cert_not_after, res.version.as_str()),
+            (Some(5), Some(13), "")
+        );
+        assert!(parse_reply("NEXUS-STATS 1\nV\t0.3.0\n")
+            .unwrap()
+            .1
+            .is_some());
+    }
+
+    #[test]
+    fn cert_view_reads_the_database_record_or_infers_it() {
+        let mut cfg = crate::config::Config::default();
+        assert_eq!(CertView::from_config(&cfg), CertView::default());
+        // An older database: a certificate but no attempt record. The
+        // certificate's issue time is the last successful attempt.
+        cfg.certs = vec![vec![1, 2, 3]];
+        cfg.cert_not_before = Some(1000);
+        cfg.cert_not_after = Some(9000);
+        let v = CertView::from_config(&cfg);
+        assert_eq!(v.not_after, Some(9000));
+        assert_eq!(v.last, Some(AcmeAttempt::success(1000)));
+        // A recorded failure wins, and survives with no certificate at all.
+        cfg.acme_last = Some(AcmeAttempt::failure(2000, "rate limited"));
+        assert_eq!(CertView::from_config(&cfg).last, cfg.acme_last);
+        let bare = crate::config::Config {
+            acme_last: cfg.acme_last.clone(),
+            ..Default::default()
+        };
+        assert_eq!(CertView::from_config(&bare).last, cfg.acme_last);
     }
 
     #[test]

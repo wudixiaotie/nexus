@@ -73,7 +73,6 @@ pub struct Shared {
     pub udp_addr: SocketAddr,
     /// Copies for `nexus stats` (certificate expiry, last ACME attempt).
     cert_not_after: Arc<std::sync::Mutex<Option<u64>>>,
-    acme_last: Arc<std::sync::Mutex<Option<stats::AcmeAttempt>>>,
     /// Per-user byte counters, live connection counts, hourly history.
     pub stats: Arc<Stats>,
     plan_line: String,
@@ -247,21 +246,18 @@ impl Shared {
         let names: Vec<String> = cfg.users.iter().map(|u| u.name.clone()).collect();
         let stats = Arc::new(Stats::load(stats::traffic_path(&opts.db), &names));
         let cert_not_after = Arc::new(std::sync::Mutex::new(cfg.cert_not_after));
-        let acme_last = Arc::new(std::sync::Mutex::new(None));
         stats.set_sources(stats::ResourceSources {
             pool: Arc::clone(&vless_pool),
             ceiling: plan.ceiling,
             bw_up: plan.bw_up,
             bw_down: plan.bw_down,
             cert_not_after: Arc::clone(&cert_not_after),
-            acme: Arc::clone(&acme_last),
         });
         Ok(Shared {
             db_path: opts.db,
             listen: opts.listen,
             udp_addr: opts.listen,
             cert_not_after,
-            acme_last,
             domain: cfg.domain,
             reality_sk,
             short_id,
@@ -391,11 +387,10 @@ async fn acme_loop(shared: Arc<Shared>, udp_addr: SocketAddr) {
         if due {
             let _guard = shared.acme_lock.lock().await;
             let result = run_issue(&shared).await;
-            *shared.acme_last.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(stats::AcmeAttempt {
-                    at: util::now_unix(),
-                    ok: result.is_ok(),
-                });
+            // Success is recorded by run_issue together with the certificate.
+            if let Err(e) = &result {
+                record_acme_failure(&shared.db_path, &e.to_string());
+            }
             match result {
                 Ok(()) => {
                     failures = 0;
@@ -411,6 +406,15 @@ async fn acme_loop(shared: Arc<Shared>, udp_addr: SocketAddr) {
             }
         }
         tokio::time::sleep(crate::timer::acme_check_interval()).await;
+    }
+}
+
+/// Overwrite the stored "latest renewal attempt" with a failure (see
+/// [`crate::config::record_acme_attempt`]). A write error is logged, never fatal.
+fn record_acme_failure(db: &std::path::Path, error: &str) {
+    let attempt = crate::config::AcmeAttempt::failure(util::now_unix(), error);
+    if let Err(e) = crate::config::record_acme_attempt(db, attempt) {
+        ::log::warn!("acme: could not record the failed attempt: {e}");
     }
 }
 
@@ -448,6 +452,7 @@ async fn run_issue(shared: &Shared) -> Result<()> {
     cfg.cert_key_pkcs8 = Some(issued.cert_key_pkcs8.clone());
     cfg.cert_not_before = Some(issued.not_before);
     cfg.cert_not_after = Some(issued.not_after);
+    cfg.acme_last = Some(crate::config::AcmeAttempt::success(util::now_unix()));
     cfg.store(&shared.db_path)?;
     drop(_lock);
     let snap = Arc::new(CertSnap::new(issued.cert_key_pkcs8, issued.chain));
@@ -504,16 +509,39 @@ impl Drop for IpSlot {
     }
 }
 
-/// IPv4 address, or the /64 of an IPv6 address (one subscriber's prefix).
-/// Per-source backoff after failed Hy2 passwords: 2^n × 250 ms, at most
-/// 60 s. While a source is backing off its /auth is answered with the decoy
-/// page without looking at the password, so guessing gains nothing.
+/// Per-source backoff after failed Hy2 passwords, keyed by IPv4 address or
+/// IPv6 /64 (one subscriber's prefix).
+///
+/// The n-th failure blocks the source for 10 s × 2^(n-1): 10 s, 20 s, 40 s,
+/// 80 s, ... There is no cap. The exponent is clamped at
+/// [`AUTH_BACKOFF_MAX_SHIFT`] (about 340 years), so the arithmetic cannot
+/// overflow and a source that keeps failing is blocked effectively forever.
+/// While a source is blocked its /auth is answered with the decoy page
+/// without looking at the password, so guessing gains nothing, and a blocked
+/// attempt does not count as another failure.
+///
+/// The count is cleared on a successful login, and when
+/// [`AUTH_BACKOFF_FORGET`] (24 h) passes after the current block expired
+/// without a new failure. State is in memory only: restarting the daemon
+/// clears every block. The table is bounded: at [`AUTH_BACKOFF_MAX_IPS`]
+/// entries the forgettable ones go first, then the source whose block ends
+/// soonest.
 #[derive(Default)]
 pub struct AuthBackoff {
     map: HashMap<IpAddr, (u32, std::time::Instant)>,
 }
 
 const AUTH_BACKOFF_MAX_IPS: usize = 4096;
+const AUTH_BACKOFF_BASE: Duration = Duration::from_secs(10);
+const AUTH_BACKOFF_MAX_SHIFT: u32 = 30;
+const AUTH_BACKOFF_FORGET: Duration = Duration::from_secs(24 * 3600);
+
+/// `t + d`, saturating at ten years from `t` instead of panicking.
+fn instant_add(t: std::time::Instant, d: Duration) -> std::time::Instant {
+    t.checked_add(d)
+        .or_else(|| t.checked_add(Duration::from_secs(10 * 365 * 86400)))
+        .unwrap_or(t)
+}
 
 impl AuthBackoff {
     pub fn blocked(&self, ip: IpAddr, now: std::time::Instant) -> bool {
@@ -523,21 +551,41 @@ impl AuthBackoff {
             .unwrap_or(false)
     }
 
+    /// Past the end of its block by the quiet period: the count is stale.
+    fn forgettable(e: &(u32, std::time::Instant), now: std::time::Instant) -> bool {
+        e.1.checked_add(AUTH_BACKOFF_FORGET)
+            .map(|t| now >= t)
+            .unwrap_or(false)
+    }
+
     pub fn fail(&mut self, ip: IpAddr, now: std::time::Instant) {
-        if self.map.len() >= AUTH_BACKOFF_MAX_IPS {
-            self.map.retain(|_, e| now < e.1 + Duration::from_secs(60));
+        let key = ip_key(ip);
+        if !self.map.contains_key(&key) && self.map.len() >= AUTH_BACKOFF_MAX_IPS {
+            self.map.retain(|_, e| !Self::forgettable(e, now));
             if self.map.len() >= AUTH_BACKOFF_MAX_IPS {
-                return;
+                // Nothing is forgettable: make room by dropping the source
+                // whose block ends first (least recently failed).
+                if let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| *k) {
+                    self.map.remove(&oldest);
+                }
             }
         }
-        let e = self.map.entry(ip_key(ip)).or_insert((0, now));
+        let e = self.map.entry(key).or_insert((0, now));
+        if Self::forgettable(e, now) {
+            e.0 = 0;
+        }
         e.0 = e.0.saturating_add(1);
-        let wait = Duration::from_millis(250u64 << e.0.min(8)).min(Duration::from_secs(60));
-        e.1 = now + wait;
+        let shift = (e.0 - 1).min(AUTH_BACKOFF_MAX_SHIFT);
+        e.1 = instant_add(now, AUTH_BACKOFF_BASE * (1u32 << shift));
     }
 
     pub fn ok(&mut self, ip: IpAddr) {
         self.map.remove(&ip_key(ip));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
     }
 }
 
@@ -1851,24 +1899,95 @@ mod tests {
     }
 
     #[test]
-    fn auth_backoff_grows_and_clears() {
+    fn auth_backoff_doubles_from_ten_seconds_without_a_cap() {
         let mut b = AuthBackoff::default();
         let ip: IpAddr = "203.0.113.5".parse().unwrap();
         let t0 = std::time::Instant::now();
         assert!(!b.blocked(ip, t0));
-        b.fail(ip, t0);
-        assert!(b.blocked(ip, t0));
-        assert!(!b.blocked(ip, t0 + Duration::from_millis(600)));
-        for _ in 0..20 {
+        // 10 s, 20 s, 40 s, ... doubling per failure, far past 5 minutes.
+        let mut want = Duration::from_secs(10);
+        for _ in 0..12 {
+            b.fail(ip, t0);
+            assert!(
+                b.blocked(ip, t0 + want - Duration::from_millis(1)),
+                "{want:?}"
+            );
+            assert!(!b.blocked(ip, t0 + want), "{want:?}");
+            want *= 2;
+        }
+        assert!(want > Duration::from_secs(3600), "no 5-minute cap");
+        // Hundreds of failures cannot overflow: still blocked, no panic.
+        for _ in 0..500 {
             b.fail(ip, t0);
         }
-        assert!(b.blocked(ip, t0 + Duration::from_secs(59)));
-        assert!(
-            !b.blocked(ip, t0 + Duration::from_secs(61)),
-            "capped at 60 s"
-        );
+        assert!(b.blocked(ip, t0 + Duration::from_secs(365 * 86400)));
+        // A successful login clears it.
         b.ok(ip);
         assert!(!b.blocked(ip, t0));
+        b.fail(ip, t0);
+        assert!(b.blocked(ip, t0 + Duration::from_secs(9)));
+        assert!(!b.blocked(ip, t0 + Duration::from_secs(10)), "starts over");
+    }
+
+    #[test]
+    fn auth_backoff_forgets_after_a_day_of_quiet() {
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        let t0 = std::time::Instant::now();
+        let day = Duration::from_secs(24 * 3600);
+        let mut b = AuthBackoff::default();
+        for _ in 0..5 {
+            b.fail(ip, t0); // 5th failure: blocked 160 s
+        }
+        let end = t0 + Duration::from_secs(160);
+        // Failing again a minute after the block ends keeps counting.
+        b.fail(ip, end + Duration::from_secs(60));
+        let end2 = end + Duration::from_secs(60) + Duration::from_secs(320);
+        assert!(b.blocked(ip, end2 - Duration::from_secs(1)));
+        // 24 h after that block expires with no failure: the count is gone.
+        b.fail(ip, end2 + day);
+        let t = end2 + day;
+        assert!(b.blocked(ip, t + Duration::from_secs(9)));
+        assert!(!b.blocked(ip, t + Duration::from_secs(10)), "back to 10 s");
+        // One second short of the day it is still remembered (20 s next).
+        let mut b = AuthBackoff::default();
+        b.fail(ip, t0);
+        let t = t0 + Duration::from_secs(10) + day - Duration::from_secs(1);
+        b.fail(ip, t);
+        assert!(b.blocked(ip, t + Duration::from_secs(19)));
+    }
+
+    #[test]
+    fn auth_backoff_ipv6_prefix_and_mapped_v4_share_a_key() {
+        let t0 = std::time::Instant::now();
+        let mut b = AuthBackoff::default();
+        b.fail("2001:db8:1:2::1".parse().unwrap(), t0);
+        assert!(b.blocked("2001:db8:1:2:ffff::9".parse().unwrap(), t0));
+        assert!(!b.blocked("2001:db8:1:3::1".parse().unwrap(), t0));
+        b.fail("::ffff:192.0.2.9".parse().unwrap(), t0);
+        assert!(b.blocked("192.0.2.9".parse().unwrap(), t0));
+    }
+
+    #[test]
+    fn auth_backoff_table_stays_bounded() {
+        let t0 = std::time::Instant::now();
+        let mut b = AuthBackoff::default();
+        // Many sources failing at once: the table never grows past the cap,
+        // and the newest source is still tracked.
+        for i in 0..(AUTH_BACKOFF_MAX_IPS as u32 * 2) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            b.fail(ip, t0 + Duration::from_millis(i as u64));
+            assert!(b.len() <= AUTH_BACKOFF_MAX_IPS);
+            assert!(b.blocked(ip, t0 + Duration::from_millis(i as u64)));
+        }
+        assert_eq!(b.len(), AUTH_BACKOFF_MAX_IPS);
+        // Entries that are long forgotten are swept when the table is full.
+        let late = t0 + Duration::from_secs(2 * 24 * 3600);
+        b.fail("198.51.100.1".parse().unwrap(), late);
+        assert_eq!(b.len(), 1);
+    }
+
+    #[test]
+    fn ct_eq_basics() {
         assert!(ct_eq(b"pass", b"pass") && !ct_eq(b"pass", b"pasS") && !ct_eq(b"pass", b"pas"));
     }
 }

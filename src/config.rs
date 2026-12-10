@@ -14,7 +14,14 @@
 //! ```
 //! Body: domain, optional Reality key and short_id, users, optional ACME
 //! account key, certificate chain, certificate key, optional validity window,
-//! optional bandwidth (up and down, bytes/s), optional memory overrides.
+//! optional bandwidth (up and down, bytes/s), optional memory overrides,
+//! optional ACME email and directory, optional last ACME attempt (flag 0x80:
+//! unix time, ok byte, short error text). A database written before the last
+//! attempt existed simply has no flag 0x80 and reads as "never".
+//!
+//! Every writer (CLI and daemon) loads the whole struct, changes its own
+//! fields and stores it under the database lock, so the attempt record
+//! survives `nexus config` edits.
 //!
 //! Writes are atomic: temp file in the same directory, fsync, rename, fsync
 //! the directory. Mode is 0600.
@@ -78,6 +85,53 @@ pub struct Config {
     pub acme_email: Option<String>,
     /// ACME directory URL. Empty means the daemon flag or the Let's Encrypt default.
     pub acme_directory: Option<String>,
+    /// Outcome of the last certificate order the daemon tried.
+    pub acme_last: Option<AcmeAttempt>,
+}
+
+/// One ACME order attempt: when, whether it produced a certificate, and a
+/// short error text when it did not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcmeAttempt {
+    pub at: u64,
+    pub ok: bool,
+    pub error: String,
+}
+
+/// Longest error text kept in the database, in bytes.
+pub const ACME_ERROR_MAX: usize = 120;
+
+impl AcmeAttempt {
+    pub fn success(at: u64) -> Self {
+        AcmeAttempt {
+            at,
+            ok: true,
+            error: String::new(),
+        }
+    }
+
+    /// `error` is flattened to one line and cut at [`ACME_ERROR_MAX`] bytes
+    /// on a character boundary.
+    pub fn failure(at: u64, error: &str) -> Self {
+        let mut text: String = error
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if text.len() > ACME_ERROR_MAX {
+            let mut cut = ACME_ERROR_MAX;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+        }
+        AcmeAttempt {
+            at,
+            ok: false,
+            error: text,
+        }
+    }
 }
 
 impl Default for Config {
@@ -95,6 +149,7 @@ impl Default for Config {
             limits: Limits::default(),
             acme_email: None,
             acme_directory: None,
+            acme_last: None,
         }
     }
 }
@@ -174,6 +229,9 @@ impl Config {
         if self.acme_email.is_some() || self.acme_directory.is_some() {
             flags |= 0x40;
         }
+        if self.acme_last.is_some() {
+            flags |= 0x80;
+        }
         body.push(flags);
         if let Some(sk) = &self.reality_sk {
             body.extend_from_slice(sk);
@@ -227,6 +285,11 @@ impl Config {
         if flags & 0x40 != 0 {
             put_str(&mut body, self.acme_email.as_deref().unwrap_or(""))?;
             put_str(&mut body, self.acme_directory.as_deref().unwrap_or(""))?;
+        }
+        if let Some(a) = &self.acme_last {
+            body.extend_from_slice(&a.at.to_be_bytes());
+            body.push(a.ok as u8);
+            put_str(&mut body, &a.error)?;
         }
         Ok(body)
     }
@@ -290,6 +353,12 @@ impl Config {
             if !directory.is_empty() {
                 cfg.acme_directory = Some(directory);
             }
+        }
+        if flags & 0x80 != 0 {
+            let at = take_u64(&mut body)?;
+            let ok = take_u8(&mut body)? != 0;
+            let error = take_str(&mut body)?;
+            cfg.acme_last = Some(AcmeAttempt { at, ok, error });
         }
         if !body.is_empty() {
             return Err(err!("database trailing bytes"));
@@ -604,6 +673,18 @@ fn tmp_path(path: &Path) -> PathBuf {
         hex_encode(&util::random::<6>())
     ));
     path.with_file_name(name)
+}
+
+/// Replace the stored "latest ACME attempt". One record, overwritten each
+/// time, so a failing domain never grows the database. The load and store
+/// happen under the database lock, so a concurrent `nexus config` edit is
+/// kept, and every `nexus config` edit keeps this record because it also
+/// loads and stores the whole struct.
+pub fn record_acme_attempt(path: &Path, attempt: AcmeAttempt) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = Config::load(path)?;
+    cfg.acme_last = Some(attempt);
+    cfg.store(path)
 }
 
 pub fn cmd_set_domain(path: &Path, domain: &str) -> Result<()> {
@@ -1156,6 +1237,65 @@ fn load_or_empty(path: &Path) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acme_attempt_is_one_record_that_config_edits_keep() {
+        let dir = std::env::temp_dir().join(format!("nexus-acme-rec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nexus.db");
+        cmd_set_domain(&path, "example.com").unwrap();
+        assert_eq!(Config::load(&path).unwrap().acme_last, None);
+        record_acme_attempt(&path, AcmeAttempt::failure(100, "first\nfailure")).unwrap();
+        let a = Config::load(&path).unwrap().acme_last.unwrap();
+        assert_eq!(
+            (a.at, a.ok, a.error.as_str()),
+            (100, false, "first failure")
+        );
+        // A config edit (load, change, store) keeps the record.
+        cmd_gen_user(&path, "alice", false).unwrap();
+        cmd_set_bandwidth(&path, "100mbit", "100mbit").unwrap();
+        assert_eq!(Config::load(&path).unwrap().acme_last.unwrap().at, 100);
+        // Later attempts replace it: the file does not grow with failures.
+        record_acme_attempt(&path, AcmeAttempt::failure(200, "x".repeat(5000).as_str())).unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        for t in 300..320 {
+            record_acme_attempt(&path, AcmeAttempt::failure(t, &"x".repeat(5000))).unwrap();
+        }
+        assert_eq!(fs::metadata(&path).unwrap().len(), size);
+        let a = Config::load(&path).unwrap().acme_last.unwrap();
+        assert_eq!((a.at, a.ok, a.error.len()), (319, false, ACME_ERROR_MAX));
+        record_acme_attempt(&path, AcmeAttempt::success(400)).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().acme_last,
+            Some(AcmeAttempt::success(400))
+        );
+        assert_eq!(Config::load(&path).unwrap().users.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acme_error_text_is_cut_on_a_char_boundary() {
+        let a = AcmeAttempt::failure(1, &"证".repeat(100));
+        assert!(a.error.len() <= ACME_ERROR_MAX && a.error.chars().all(|c| c == '证'));
+        assert_eq!(AcmeAttempt::failure(1, "  a\tb\r\nc  ").error, "a b  c");
+    }
+
+    #[test]
+    fn database_without_an_attempt_reads_back_and_has_no_flag() {
+        let mut cfg = Config::default();
+        cfg.domain = "example.com".into();
+        let body = cfg.encode_body().unwrap();
+        let flags_at = 1 + cfg.domain.len();
+        assert_eq!(body[flags_at] & 0x80, 0, "no attempt, no flag 0x80");
+        assert_eq!(Config::decode_body(&body).unwrap().acme_last, None);
+        cfg.acme_last = Some(AcmeAttempt::failure(7, "boom"));
+        let body = cfg.encode_body().unwrap();
+        assert_eq!(body[flags_at] & 0x80, 0x80);
+        assert_eq!(Config::decode_body(&body).unwrap().acme_last, cfg.acme_last);
+        // A truncated record is rejected, not half-read.
+        assert!(Config::decode_body(&body[..body.len() - 2]).is_err());
+    }
 
     #[test]
     fn roundtrip_and_mode() {
