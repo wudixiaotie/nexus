@@ -74,7 +74,7 @@ pub struct Shared {
     pub acme_lock: Mutex<()>,
     pub udp_started: AtomicBool,
     pub udp_addr: SocketAddr,
-    /// Copies for `nexus stats` (certificate expiry, last ACME attempt).
+    /// Copies for `nexus stat` (certificate expiry, last ACME attempt).
     cert_not_after: Arc<std::sync::Mutex<Option<u64>>>,
     /// Per-user byte counters, live connection counts, hourly history.
     pub stats: Arc<Stats>,
@@ -175,7 +175,7 @@ pub async fn serve(opts: Opts) -> Result<()> {
 }
 
 /// Minute flush of the traffic buckets, the control socket for
-/// `nexus stats`, and a final flush on SIGTERM / SIGINT.
+/// `nexus stat`, and a final flush on SIGTERM / SIGINT.
 fn spawn_stats_tasks(shared: &Arc<Shared>) {
     let st = Arc::clone(&shared.stats);
     tokio::spawn(async move {
@@ -190,7 +190,7 @@ fn spawn_stats_tasks(shared: &Arc<Shared>) {
             }
         }
     });
-    // Real-time rate for `nexus stats`: one sample per second.
+    // Real-time rate for `nexus stat`: one sample per second.
     let st = Arc::clone(&shared.stats);
     tokio::spawn(async move {
         let mut t = tokio::time::interval(stats::RATE_STEP);

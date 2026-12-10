@@ -1,5 +1,5 @@
 //! Per-user accounting: access log lines, live connection counts, hourly
-//! traffic buckets, and the local control socket `nexus stats` asks.
+//! traffic buckets, and the local control socket `nexus stat` asks.
 //!
 //! Hot path cost is one relaxed atomic add per read or write. Everything
 //! else (connection open and close, the minute flush, a stats query) is rare.
@@ -398,7 +398,7 @@ fn clean(s: &str) -> String {
 // ---------------------------------------------------------------------------
 // Stats: meters plus history plus the file.
 
-/// One user as `nexus stats` shows it.
+/// One user as `nexus stat` shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserRow {
     pub name: String,
@@ -873,7 +873,7 @@ pub async fn serve_control(stats: Arc<Stats>, path: PathBuf) {
         Ok(l) => l,
         Err(e) => {
             ::log::warn!(
-                "control socket {}: {e}; `nexus stats` cannot see live state",
+                "control socket {}: {e}; `nexus stat` cannot see live state",
                 path.display()
             );
             return;
@@ -941,7 +941,7 @@ pub fn query_daemon(db: &Path) -> Result<Option<(Vec<UserRow>, Option<Resources>
 }
 
 // ---------------------------------------------------------------------------
-// `nexus stats`.
+// `nexus stat`.
 
 pub fn human(n: u64) -> String {
     const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -1209,7 +1209,7 @@ pub struct Resources {
     pub caps: Option<(CapUse, CapUse)>,
 }
 
-/// What `nexus stats` shows about the certificate, read from the database
+/// What `nexus stat` shows about the certificate, read from the database
 /// whether or not the daemon runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CertView {
@@ -1427,7 +1427,6 @@ fn conn_table(rows: &[UserRow]) -> String {
         .map(|r| r.ips.iter().map(|(a, n)| format!("{a}×{n}")).collect())
         .collect();
     let nw = col_width(&["用户"], &names);
-    let ow = dw("在线");
     let vw = col_width(&["VLESS"], &vless);
     let hw = col_width(&["Hy2"], &hy2);
     let flat: Vec<String> = ips.iter().flatten().cloned().collect();
@@ -1447,7 +1446,7 @@ fn conn_table(rows: &[UserRow]) -> String {
     // Fit 80 columns if wrapping the IP list can do it; otherwise grow.
     // Width of the table without the IP column, plus the IP column's own
     // padding and right border.
-    let fixed = table_width(&[nw, ow, vw, hw]) + 3;
+    let fixed = table_width(&[nw, vw, hw]) + 3;
     let budget = TERM_COLS.saturating_sub(fixed);
     let iw = if one_line <= budget {
         one_line
@@ -1462,13 +1461,12 @@ fn conn_table(rows: &[UserRow]) -> String {
         .max()
         .unwrap_or(0);
     let iw = used.max(dw("来源 IP"));
-    let w = vec![nw, ow, vw, hw, iw];
+    let w = vec![nw, vw, hw, iw];
     let n = w.len();
     let mut body = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         body.push(vec![
             Cell::new(&names[i], Align::Left),
-            Cell::new(if r.online() { "是" } else { "否" }, Align::Center),
             Cell::new(&vless[i], Align::Right),
             Cell::new(&hy2[i], Align::Right),
             Cell {
@@ -1483,7 +1481,6 @@ fn conn_table(rows: &[UserRow]) -> String {
     }
     let header = vec![
         Cell::new("用户", Align::Left),
-        Cell::new("在线", Align::Center),
         Cell::new("VLESS", Align::Right),
         Cell::new("Hy2", Align::Right),
         Cell::new("来源 IP", Align::Left),
@@ -1927,12 +1924,12 @@ mod tests {
 └────────────┴───────────────────────────────────────┘
 
 连接
-┌─────────┬──────┬───────┬─────┬──────────────────┐
-│ 用户    │ 在线 │ VLESS │ Hy2 │ 来源 IP          │
-├─────────┼──────┼───────┼─────┼──────────────────┤
-│ alice │  是  │     0 │  12 │ 198.51.100.10×12 │
-│ bob   │  否  │     0 │   0 │                  │
-└─────────┴──────┴───────┴─────┴──────────────────┘
+┌─────────┬───────┬─────┬──────────────────┐
+│ 用户    │ VLESS │ Hy2 │ 来源 IP          │
+├─────────┼───────┼─────┼──────────────────┤
+│ alice │     0 │  12 │ 198.51.100.10×12 │
+│ bob   │     0 │   0 │                  │
+└─────────┴───────┴─────┴──────────────────┘
 
 流量
 ┌─────────┬────────────────────────────────┬────────────────────────────────┐
@@ -1983,11 +1980,10 @@ mod tests {
         assert!(t.contains("300.0 MiB") && t.contains("40.0 GiB") && t.contains("42.0 GiB"));
         assert!(t.contains("过去 24 小时") && t.contains("过去 30 天"));
         assert!(!t.contains("整点"), "{t}");
-        let alice = t.lines().find(|l| l.contains("203.0.113.5")).unwrap();
-        assert!(alice.contains("是"), "{alice}");
+        assert!(!t.contains("在线 │") && !t.contains("│  是  │"), "{t}");
         let bob = t
             .lines()
-            .find(|l| l.starts_with("│ bob ") && l.contains("否"))
+            .find(|l| l.starts_with("│ bob ") && l.contains("│"))
             .unwrap();
         assert!(bob.trim_end().ends_with("0 │               │"), "{bob}");
         for secret in ["vless://", "hy2://", "password", "uuid"] {

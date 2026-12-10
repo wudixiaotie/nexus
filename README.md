@@ -23,7 +23,7 @@ nexus config del limit rtt
 nexus config check
 nexus config show                 # hides the Reality public key, short id, user UUIDs and passwords; no links
 nexus config show --reveal        # shows those (never the Reality private key, never client links)
-nexus stats                       # who is online, connections per protocol, 24 h / 30 d traffic per user
+nexus stat                        # who is online, connections per protocol, 24 h / 30 d traffic per user
 nexus upgrade                     # replace this binary with the latest GitHub release (root)
 nexus version
 nexus                             # prints this help, exit 0
@@ -76,7 +76,7 @@ Client-initiated QUIC unidirectional streams are limited to three: the HTTP/3 co
 
 Access log and per-user accounting. Every proxied connection writes two INFO lines to the log: `conn open proto=vless|hy2|hy2-udp user=NAME src=IP:PORT dst=HOST:PORT` when the outbound connection is up (the target is the domain the client sent, or the IP), and `conn close ... dur=SECONDS up=BYTES down=BYTES` when it ends. A Hysteria2 UDP tunnel logs once per session, not per datagram. A target that could not be reached logs `conn fail ... err=...`. The log therefore records which sites each user visits; it is rotated like before (32 MiB, one old generation).
 
-Payload bytes (up = client to server, down = server to client) are counted per user in atomic counters, rolled into hourly buckets once a minute, and written to `<db>.traffic` (same style as the database: magic, checksum, atomic rename) only when something changed, and again on SIGTERM/SIGINT. Buckets older than 30 days are dropped. A crash loses at most the last minute. The same process answers `nexus stats` on a mode-0600 unix socket `<db>.sock` in the data directory, so the CLI has to run as root (or the daemon's user). `nexus stats` shows, per user: online yes/no (at least one active proxied connection), VLESS connection count, Hysteria2 connection count (TCP streams plus UDP sessions), source IPs, and up/down/total for the last 24 hours and 30 days, from hourly buckets (24 h is the last 24 hour-buckets, the current one included). Without the daemon it prints the saved history and says the daemon is not running. It never prints passwords, UUIDs or links. The output is three box-drawing tables (daemon status, connections, traffic); with the daemon stopped the connections table is left out. The daemon table also has a short resource summary: process RSS against the memory ceiling (`limit ceiling`, default 200 MiB) and the buffer-pool ledger used/budget; the payload rate up/down over the last 10 seconds (sampled once a second by the daemon) against the configured bandwidth; the session caps (see below); and the certificate's remaining days plus the result and UTC time of the latest ACME attempt (a failed attempt adds a 失败原因 row with the short error). Limits are written in full-width parentheses as （上限 …）, with the percentage used for memory and the buffer pool, and rates use Mbps, so no `/` appears. With the daemon stopped, the daemon table keeps only the 状态 and 证书 groups. Both certificate rows come from the database, so they read the same whether or not the daemon runs. 上次续期 reads 从未续期 only on a fresh install that has no certificate and no attempt on record:
+Payload bytes (up = client to server, down = server to client) are counted per user in atomic counters, rolled into hourly buckets once a minute, and written to `<db>.traffic` (same style as the database: magic, checksum, atomic rename) only when something changed, and again on SIGTERM/SIGINT. Buckets older than 30 days are dropped. A crash loses at most the last minute. The same process answers `nexus stat` on a mode-0600 unix socket `<db>.sock` in the data directory, so the CLI has to run as root (or the daemon's user). `nexus stat` shows, per user: VLESS connection count, Hysteria2 connection count (TCP streams plus UDP sessions), source IPs, and up/down/total for the last 24 hours and 30 days, from hourly buckets (24 h is the last 24 hour-buckets, the current one included). Without the daemon it prints the saved history and says the daemon is not running. A user with zero VLESS and Hy2 connections is offline; the daemon table counts online users (at least one active proxied connection). It never prints passwords, UUIDs or links. The output is three box-drawing tables (daemon status, connections, traffic); with the daemon stopped the connections table is left out. The daemon table also has a short resource summary: process RSS against the memory ceiling (`limit ceiling`, default 200 MiB) and the buffer-pool ledger used/budget; the payload rate up/down over the last 10 seconds (sampled once a second by the daemon) against the configured bandwidth; the session caps (see below); and the certificate's remaining days plus the result and UTC time of the latest ACME attempt (a failed attempt adds a 失败原因 row with the short error). Limits are written in full-width parentheses as （上限 …）, with the percentage used for memory and the buffer pool, and rates use Mbps, so no `/` appears. With the daemon stopped, the daemon table keeps only the 状态 and 证书 groups. Both certificate rows come from the database, so they read the same whether or not the daemon runs. 上次续期 reads 从未续期 only on a fresh install that has no certificate and no attempt on record:
 
 ```
 守护进程
@@ -99,12 +99,12 @@ Payload bytes (up = client to server, down = server to client) are counted per u
 └────────────┴───────────────────────────────────────┘
 
 连接
-┌─────────┬──────┬───────┬─────┬──────────────────┐
-│ 用户    │ 在线 │ VLESS │ Hy2 │ 来源 IP          │
-├─────────┼──────┼───────┼─────┼──────────────────┤
-│ alice │  是  │     0 │  12 │ 198.51.100.10×12 │
-│ bob   │  否  │     0 │   0 │                  │
-└─────────┴──────┴───────┴─────┴──────────────────┘
+┌─────────┬───────┬─────┬──────────────────┐
+│ 用户    │ VLESS │ Hy2 │ 来源 IP          │
+├─────────┼───────┼─────┼──────────────────┤
+│ alice │     0 │  12 │ 198.51.100.10×12 │
+│ bob   │     0 │   0 │                  │
+└─────────┴───────┴─────┴──────────────────┘
 
 流量
 ┌─────────┬────────────────────────────────┬────────────────────────────────┐
@@ -144,7 +144,7 @@ Daemon stopped (first table only):
 
 Outbound connections are refused when the address is local, special-purpose, or one of the addresses the configured domain currently resolves to. That set is refreshed every 10 seconds, the same cap as the DNS cache. A NAT guest cannot see its public ingress address, so the domain's answers are what get blocked.
 
-### Session caps in `nexus stats`
+### Session caps in `nexus stat`
 
 The memory plan (`src/limit.rs`) sizes two global caps from the memory left after the buffer pool (or from `limit sessions`): `vless_sessions` and `hy2_sessions`. Both are semaphores the daemon holds for the life of a session.
 
@@ -156,7 +156,7 @@ The VLESS and Hy2 client rows show the current count, the cap, the share used an
 
 ### The latest ACME attempt
 
-The daemon stores one record in the database: the time of the latest certificate order, whether it worked, and for a failure a short error (at most 120 bytes, one line). It is flag `0x80` in the body. A success is written in the same atomic store as the new certificate; a failure is written with its own load, change, store under the database lock (failures are at most one per ACME backoff step, so writes are rare). Every attempt overwrites the record, so repeated failures never grow the file. `nexus config` loads and stores the whole body under the same lock, so a config edit keeps the record, and a record write keeps config edits made meanwhile. `nexus stats` reads the record from the file, so a restart or a stopped daemon does not lose it. A database from before the record existed still reads: if it holds a certificate, the certificate's issue time is shown as the last (successful) attempt. A database that has the record cannot be opened by an older nexus (it stops at "trailing bytes"), so go back to an older binary only before the first attempt is recorded, or restore a database backup.
+The daemon stores one record in the database: the time of the latest certificate order, whether it worked, and for a failure a short error (at most 120 bytes, one line). It is flag `0x80` in the body. A success is written in the same atomic store as the new certificate; a failure is written with its own load, change, store under the database lock (failures are at most one per ACME backoff step, so writes are rare). Every attempt overwrites the record, so repeated failures never grow the file. `nexus config` loads and stores the whole body under the same lock, so a config edit keeps the record, and a record write keeps config edits made meanwhile. `nexus stat` reads the record from the file, so a restart or a stopped daemon does not lose it. A database from before the record existed still reads: if it holds a certificate, the certificate's issue time is shown as the last (successful) attempt. A database that has the record cannot be opened by an older nexus (it stops at "trailing bytes"), so go back to an older binary only before the first attempt is recorded, or restore a database backup.
 
 ## Hysteria2 password backoff
 

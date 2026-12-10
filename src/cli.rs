@@ -140,14 +140,14 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
     if rest[0] == "help" {
         return Ok(Command::Help(help()));
     }
-    if rest[0] == "stats" {
+    if rest[0] == "stat" {
         if rest.len() == 1 {
             return Ok(Command::Stats);
         }
         if rest.len() == 2 && matches!(rest[1].as_str(), "-h" | "--help" | "help") {
             return Ok(Command::Help(stats_help()));
         }
-        return Err(err!("stats takes no arguments: {}", rest[1..].join(" ")));
+        return Err(err!("stat takes no arguments: {}", rest[1..].join(" ")));
     }
     if rest[0] == "version" && rest.len() == 1 {
         return Ok(Command::Version);
@@ -263,7 +263,7 @@ nexus — VLESS Reality 与 Hysteria2 服务器
   nexus                            显示本说明，退出码 0
   nexus [全局选项] run             前台运行服务器（OpenRC 使用这一条）
   nexus [全局选项] config ...      读写二进制数据库
-  nexus [全局选项] stats           在线用户、连接数与 24 小时 / 30 天流量
+  nexus [全局选项] stat            在线用户、连接数与 24 小时 / 30 天流量
   nexus [全局选项] upgrade         升级到 GitHub 上的最新版本（需要 root）
   nexus version | --version        显示版本
   nexus -h | --help | help         本说明，退出码 0
@@ -287,7 +287,7 @@ nexus — VLESS Reality 与 Hysteria2 服务器
 整数单位是字节/秒；kbit mbit gbit（以及 kbps mbps gbps）是十进制比特/秒。
 
 配置子命令见：nexus config -h
-流量与在线查询见：nexus stats -h
+流量与在线查询见：nexus stat -h
 升级见：nexus upgrade -h
 "
     .to_string()
@@ -326,10 +326,10 @@ SHA256SUMS 与程序来自同一个发行版：它能发现下载损坏或被截
 
 pub fn stats_help() -> String {
     "\
-nexus stats — 谁在线、各有多少连接、各用了多少流量
+nexus stat — 谁在线、各有多少连接、各用了多少流量
 
 用法
-  nexus [--db PATH] stats
+  nexus [--db PATH] stat
 
 显示（三个表格）
   守护进程  每行一项，用横线分组：
@@ -342,7 +342,7 @@ nexus stats — 谁在线、各有多少连接、各用了多少流量
             上行速率、下行速率：最近 10 秒的实际速率（Mbps），括号里是设定带宽
             证书剩余天数，最近一次续期尝试的结果和时间（失败时多一行原因）
             至少有一个活动的代理连接才算在线
-  连接      每个用户是否在线、当前 VLESS 连接数、Hy2 连接数（含 Hy2 UDP
+  连接      每个用户当前的 VLESS 连接数、Hy2 连接数（含 Hy2 UDP
             会话）和来源 IP
   流量      每个用户过去 24 小时、过去 30 天的上行、下行、合计。
             上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
@@ -495,10 +495,14 @@ mod tests {
         assert!(matches!(o.cmd, Command::Show { reveal: true }));
         let o = Opts::parse(&args("config del limit rtt")).unwrap();
         assert!(matches!(o.cmd, Command::DelLimit(k) if k == "rtt"));
-        let o = Opts::parse(&args("stats")).unwrap();
+        for old in ["stats", "status"] {
+            let e = Opts::parse(&args(old)).unwrap_err().to_string();
+            assert!(e.contains("unknown command"), "{e}");
+        }
+        let o = Opts::parse(&args("stat")).unwrap();
         assert!(matches!(o.cmd, Command::Stats));
-        assert!(Opts::parse(&args("stats extra")).is_err());
-        let o = Opts::parse(&args("stats -h")).unwrap();
+        assert!(Opts::parse(&args("stat extra")).is_err());
+        let o = Opts::parse(&args("stat -h")).unwrap();
         assert!(matches!(o.cmd, Command::Help(t) if t.contains("conn open")));
         let o = Opts::parse(&args("config -h")).unwrap();
         assert!(matches!(o.cmd, Command::Help(t) if t.contains("acme-email")));
