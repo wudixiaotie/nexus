@@ -26,7 +26,7 @@ use crate::pool::{Class, Pool};
 use crate::quic::{self, CertSnap, Egress, Ingress, QuicSession};
 use crate::reality::{self, Identity, Replay};
 use crate::stats::{self, Conn, Proto, Stats, UserMeter};
-use crate::timer::{CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT};
+use crate::timer::{HANDSHAKE_TIMEOUT, IDLE_TIMEOUT};
 use crate::tls::clienthello::{self, ClientHello};
 use crate::tls::handshake::{self, ServerIdentity};
 use crate::tls::record::{read_handshake_message, TlsRead, TlsWrite};
@@ -940,23 +940,34 @@ async fn vless_session(
 }
 
 async fn connect_out(shared: &Shared, host: &str, port: u16) -> Result<TcpStream> {
+    let addrs = allowed_addrs(shared, host, port).await?;
+    // Happy Eyeballs over every allowed address (src/dial.rs): one shared
+    // deadline of CONNECT_TIMEOUT, one error (the last attempt's) on failure.
+    let s = crate::dial::connect_tcp(&addrs).await?;
+    let _ = s.set_nodelay(true);
+    Ok(s)
+}
+
+/// Resolve `host` and keep the addresses the outbound guard allows, ordered
+/// for Happy Eyeballs. Errors when nothing is left.
+async fn allowed_addrs(shared: &Shared, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     let ips = shared.dns.lookup(host).await?;
     let mut last = err!("no address");
+    let mut ok = Vec::with_capacity(ips.len());
     for ip in ips {
-        if !shared.guard.allowed(ip) {
+        if shared.guard.allowed(ip) {
+            ok.push(ip);
+        } else {
             last = err!("blocked {ip}");
-            continue;
-        }
-        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((ip, port))).await {
-            Ok(Ok(s)) => {
-                let _ = s.set_nodelay(true);
-                return Ok(s);
-            }
-            Ok(Err(e)) => last = e.into(),
-            Err(_) => last = err!("connect timeout"),
         }
     }
-    Err(last)
+    if ok.is_empty() {
+        return Err(last);
+    }
+    Ok(crate::dial::order(ok)
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
 }
 
 async fn relay(
@@ -1393,13 +1404,10 @@ impl Hy2Udp {
             .user()
             .ok_or_else(|| err!("udp session without user"))?;
         let (host, port) = crate::hy2::split_host_port(addr)?;
-        let ips = self.shared.dns.lookup(host).await?;
+        let addrs = allowed_addrs(&self.shared, host, port).await?;
         let mut last = err!("udp no address");
-        for ip in ips {
-            if !self.shared.guard.allowed(ip) {
-                last = err!("blocked {ip}");
-                continue;
-            }
+        for target in addrs {
+            let ip = target.ip();
             let bind = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
             let sock = match tokio::net::UdpSocket::bind(bind).await {
                 Ok(s) => s,
@@ -1408,10 +1416,16 @@ impl Hy2Udp {
                     continue;
                 }
             };
-            if let Err(e) = sock.connect((ip, port)).await {
+            // A connected UDP socket picks its route now, so a family with no
+            // route (ENETUNREACH) fails here and the next address is tried.
+            if let Err(e) = sock.connect(target).await {
+                if crate::dial::is_unreachable(&e) {
+                    crate::dial::mark_unreachable(ip);
+                }
                 last = e.into();
                 continue;
             }
+            crate::dial::mark_reachable(ip);
             let sock = Arc::new(sock);
             let reader = Arc::clone(&sock);
             let egress = self.egress.clone();
