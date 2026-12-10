@@ -58,8 +58,11 @@ pub struct Shared {
     /// Blocks for decoy-page exchanges, apart from the VLESS pool (C6), so
     /// probes cannot eat into proxy memory: FALLBACK_SLOTS x 4 blocks.
     pub fallback_pool: Arc<Pool>,
-    pub vless: Arc<Semaphore>,
-    pub hy2: Arc<Semaphore>,
+    /// VLESS sessions (one per authenticated Reality TCP connection).
+    pub vless: Arc<stats::SessionCap>,
+    /// Hy2 clients (one per authenticated QUIC connection; its streams and
+    /// UDP sessions are capped per connection by MAX_BIDI and HY2_UDP_MAX).
+    pub hy2: Arc<stats::SessionCap>,
     pub allow_loopback: bool,
     pub acme_directory: String,
     pub acme_email: String,
@@ -246,7 +249,11 @@ impl Shared {
         let names: Vec<String> = cfg.users.iter().map(|u| u.name.clone()).collect();
         let stats = Arc::new(Stats::load(stats::traffic_path(&opts.db), &names));
         let cert_not_after = Arc::new(std::sync::Mutex::new(cfg.cert_not_after));
+        let vless = Arc::new(stats::SessionCap::new(plan.vless_sessions));
+        let hy2 = Arc::new(stats::SessionCap::new(plan.hy2_sessions));
         stats.set_sources(stats::ResourceSources {
+            vless: Arc::clone(&vless),
+            hy2: Arc::clone(&hy2),
             pool: Arc::clone(&vless_pool),
             ceiling: plan.ceiling,
             bw_up: plan.bw_up,
@@ -275,8 +282,8 @@ impl Shared {
             auth_fail: std::sync::Mutex::new(AuthBackoff::default()),
             fallback: Arc::new(Semaphore::new(FALLBACK_SLOTS)),
             fallback_pool: Pool::new(FALLBACK_SLOTS * 4 * 16 * 1024),
-            vless: Arc::new(Semaphore::new(plan.vless_sessions as usize)),
-            hy2: Arc::new(Semaphore::new(plan.hy2_sessions as usize)),
+            vless,
+            hy2,
             allow_loopback: opts.allow_loopback,
             acme_directory: cfg.acme_directory.clone().unwrap_or(opts.acme_directory),
             acme_email: cfg.acme_email.clone().unwrap_or_default(),
@@ -664,7 +671,7 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
         if fresh {
             drop(permit);
             drop(ip_slot);
-            let Ok(vpermit) = shared.vless.clone().try_acquire_owned() else {
+            let Some(vpermit) = shared.vless.try_acquire() else {
                 return Ok(());
             };
             let cert = shared.reality.cert_for(&auth_key);
@@ -1265,7 +1272,7 @@ struct UdpSession {
 
 const HY2_UDP_IDLE: Duration = Duration::from_secs(60);
 /// UDP sessions one Hy2 connection may hold open at once.
-const HY2_UDP_MAX: usize = 256;
+const HY2_UDP_MAX: usize = stats::HY2_UDP_PER_CLIENT;
 
 impl Hy2Udp {
     fn new(
@@ -1610,8 +1617,8 @@ async fn hy2_bidi(
         }
     }
     if ok {
-        match shared.hy2.clone().try_acquire_owned() {
-            Ok(p) => {
+        match shared.hy2.try_acquire() {
+            Some(p) => {
                 // One permit per QUIC connection, held until this session
                 // task drops the Arc that owns it. Subsequent /auth retries
                 // on the same connection see the flag already set.
@@ -1646,7 +1653,7 @@ async fn hy2_bidi(
                     .await
                     .ok();
             }
-            Err(_) => {
+            None => {
                 if authed.load(Ordering::Acquire) {
                     let id = stream.id;
                     let cc_rx = shared.bw.up_share_for_new().to_string();

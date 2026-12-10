@@ -437,6 +437,66 @@ pub struct ResourceSources {
     pub bw_down: u64,
     /// Certificate expiry (unix seconds), shared with the ACME loop.
     pub cert_not_after: Arc<Mutex<Option<u64>>>,
+    /// Global session caps: VLESS TCP sessions, authenticated Hy2 QUIC
+    /// connections.
+    pub vless: Arc<SessionCap>,
+    pub hy2: Arc<SessionCap>,
+}
+
+/// A global session cap (a semaphore) that also remembers the highest number
+/// of permits held at once since the daemon started.
+pub struct SessionCap {
+    sem: Arc<tokio::sync::Semaphore>,
+    max: u32,
+    peak: AtomicU32,
+}
+
+impl SessionCap {
+    pub fn new(max: u32) -> Self {
+        SessionCap {
+            sem: Arc::new(tokio::sync::Semaphore::new(max as usize)),
+            max,
+            peak: AtomicU32::new(0),
+        }
+    }
+
+    /// One session slot, or `None` when the cap is reached.
+    pub fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let p = Arc::clone(&self.sem).try_acquire_owned().ok()?;
+        self.peak.fetch_max(self.in_use(), Ordering::Relaxed);
+        Some(p)
+    }
+
+    pub fn in_use(&self) -> u32 {
+        self.max
+            .saturating_sub(self.sem.available_permits().min(u32::MAX as usize) as u32)
+    }
+
+    pub fn max(&self) -> u32 {
+        self.max
+    }
+
+    pub fn peak(&self) -> u32 {
+        self.peak.load(Ordering::Relaxed)
+    }
+}
+
+/// Current, cap and peak of one session cap, as sent over the socket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapUse {
+    pub now: u64,
+    pub max: u64,
+    pub peak: u64,
+}
+
+impl CapUse {
+    fn of(c: &SessionCap) -> Self {
+        CapUse {
+            now: c.in_use() as u64,
+            max: c.max() as u64,
+            peak: c.peak() as u64,
+        }
+    }
 }
 
 /// Samples of the monotonic totals, one every [`RATE_STEP`], covering
@@ -445,6 +505,9 @@ pub struct ResourceSources {
 struct RateWindow {
     samples: std::collections::VecDeque<(Instant, u64, u64)>,
 }
+
+/// Hy2 UDP sessions one client connection may hold (server.rs HY2_UDP_MAX).
+pub const HY2_UDP_PER_CLIENT: usize = 256;
 
 pub const RATE_STEP: Duration = Duration::from_secs(1);
 pub const RATE_WINDOW: Duration = Duration::from_secs(10);
@@ -514,6 +577,7 @@ impl Stats {
             r.bw_up = src.bw_up;
             r.bw_down = src.bw_down;
             r.cert_not_after = *src.cert_not_after.lock().unwrap_or_else(|p| p.into_inner());
+            r.caps = Some((CapUse::of(&src.vless), CapUse::of(&src.hy2)));
         }
         r
     }
@@ -681,6 +745,14 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
         res.bw_down,
         opt(res.cert_not_after),
     ));
+    if let Some((v, h)) = res.caps {
+        // Appended fields: older parsers read the first nine and ignore these.
+        s.pop();
+        s.push_str(&format!(
+            "\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            v.now, v.max, v.peak, h.now, h.max, h.peak
+        ));
+    }
     if !res.version.is_empty() {
         s.push_str(&format!("V\t{}\n", res.version));
     }
@@ -732,6 +804,23 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                 bw_up: num(f[7])?,
                 bw_down: num(f[8])?,
                 cert_not_after: opt(f[9])?,
+                caps: if f.len() >= 16 {
+                    let n = |i: usize| num(f[i]);
+                    Some((
+                        CapUse {
+                            now: n(10)?,
+                            max: n(11)?,
+                            peak: n(12)?,
+                        },
+                        CapUse {
+                            now: n(13)?,
+                            max: n(14)?,
+                            peak: n(15)?,
+                        },
+                    ))
+                } else {
+                    None
+                },
             });
             continue;
         }
@@ -1115,6 +1204,9 @@ pub struct Resources {
     pub cert_not_after: Option<u64>,
     /// The daemon's version (`V` line); empty from a daemon that predates it.
     pub version: String,
+    /// VLESS sessions and Hy2 client connections against their caps;
+    /// `None` from a daemon older than 0.4.0.
+    pub caps: Option<(CapUse, CapUse)>,
 }
 
 /// What `nexus stats` shows about the certificate, read from the database
@@ -1189,6 +1281,30 @@ fn status_table(
                 ),
             ),
         ]);
+        if let Some((v, h)) = r.caps {
+            let cap = |c: CapUse| {
+                format!(
+                    "{}（上限 {}，{}，峰值 {}）",
+                    c.now,
+                    c.max,
+                    percent(Some(c.now), c.max),
+                    c.peak
+                )
+            };
+            let streams: u64 = rows.iter().map(|r| r.hy2 as u64).sum();
+            groups.push(vec![
+                ("VLESS 连接", cap(v)),
+                ("Hy2 客户端", cap(h)),
+                (
+                    "Hy2 代理",
+                    format!(
+                        "{streams} 个（每客户端上限 {} TCP、{} UDP）",
+                        crate::quic::MAX_BIDI,
+                        HY2_UDP_PER_CLIENT
+                    ),
+                ),
+            ]);
+        }
         groups.push(vec![
             (
                 "上行速率",
@@ -1763,7 +1879,19 @@ mod tests {
             bw_up: 37_500_000,
             bw_down: 37_500_000,
             cert_not_after: Some(crate::util::now_unix() + 61 * 86400 + 3600),
-            version: "0.3.0".to_string(),
+            version: "0.4.0".to_string(),
+            caps: Some((
+                CapUse {
+                    now: 3,
+                    max: 1200,
+                    peak: 9,
+                },
+                CapUse {
+                    now: 2,
+                    max: 300,
+                    peak: 4,
+                },
+            )),
         }
     }
 
@@ -1780,19 +1908,23 @@ mod tests {
     fn render_user_example_running_and_stopped() {
         let running = "\
 守护进程
-┌──────────┬──────────────────────────────┐
-│ 状态     │ 运行中                       │
-│ 在线用户 │ 1 人（共 2 人）              │
-├──────────┼──────────────────────────────┤
-│ 内存     │ 14.3 MiB（上限 200 MiB，7%） │
-│ 缓冲池   │ 0 B（上限 96 MiB，0%）       │
-├──────────┼──────────────────────────────┤
-│ 上行速率 │ 1.2 Mbps（上限 300 Mbps）    │
-│ 下行速率 │ 18.6 Mbps（上限 300 Mbps）   │
-├──────────┼──────────────────────────────┤
-│ 证书     │ 还剩 61 天                   │
-│ 上次续期 │ 成功，2026-12-01 03:12 UTC   │
-└──────────┴──────────────────────────────┘
+┌────────────┬───────────────────────────────────────┐
+│ 状态       │ 运行中                                │
+│ 在线用户   │ 1 人（共 2 人）                       │
+├────────────┼───────────────────────────────────────┤
+│ 内存       │ 14.3 MiB（上限 200 MiB，7%）          │
+│ 缓冲池     │ 0 B（上限 96 MiB，0%）                │
+├────────────┼───────────────────────────────────────┤
+│ VLESS 连接 │ 3（上限 1200，0%，峰值 9）            │
+│ Hy2 客户端 │ 2（上限 300，1%，峰值 4）             │
+│ Hy2 代理   │ 12 个（每客户端上限 64 TCP、256 UDP） │
+├────────────┼───────────────────────────────────────┤
+│ 上行速率   │ 1.2 Mbps（上限 300 Mbps）             │
+│ 下行速率   │ 18.6 Mbps（上限 300 Mbps）            │
+├────────────┼───────────────────────────────────────┤
+│ 证书       │ 还剩 61 天                            │
+│ 上次续期   │ 成功，2026-12-01 03:12 UTC            │
+└────────────┴───────────────────────────────────────┘
 
 连接
 ┌─────────┬──────┬───────┬─────┬──────────────────┐
@@ -1942,8 +2074,8 @@ mod tests {
             Some(&fresh),
             &CertView::default(),
         ));
-        assert!(t.contains("│ 证书     │ 未申请"), "{t}");
-        assert!(t.contains("│ 上次续期 │ 从未续期"), "{t}");
+        assert!(t.contains("│ 未申请"), "{t}");
+        assert!(t.contains("│ 从未续期"), "{t}");
         assert!(!t.contains("本次启动后") && !t.contains("不可用"), "{t}");
         // Failed renewal: the time, then the reason on its own row.
         let failed = CertView {
@@ -1951,15 +2083,15 @@ mod tests {
             ..example_cert()
         };
         let t = head(render(&user_example(), true, Some(&r), &failed));
-        assert!(t.contains("│ 上次续期 │ 失败，2026-12-01 03:12 UTC"), "{t}");
-        assert!(t.contains("│ 失败原因 │ acme order timeout"), "{t}");
+        assert!(t.contains("│ 失败，2026-12-01 03:12 UTC"), "{t}");
+        assert!(t.contains("│ acme order timeout"), "{t}");
         // The same record shows with the daemon stopped.
         let t = head(render(&user_example(), false, None, &failed));
-        assert!(t.contains("│ 上次续期 │ 失败，2026-12-01 03:12 UTC"), "{t}");
-        assert!(t.contains("│ 失败原因 │ acme order timeout"), "{t}");
+        assert!(t.contains("│ 失败，2026-12-01 03:12 UTC"), "{t}");
+        assert!(t.contains("│ acme order timeout"), "{t}");
         // Success has no reason row.
         let t = head(render(&user_example(), false, None, &example_cert()));
-        assert!(t.contains("│ 上次续期 │ 成功，2026-12-01 03:12 UTC"), "{t}");
+        assert!(t.contains("│ 成功，2026-12-01 03:12 UTC"), "{t}");
         assert!(!t.contains("失败原因"), "{t}");
         // An expired certificate.
         let expired = CertView {
@@ -1967,7 +2099,7 @@ mod tests {
             last: None,
         };
         let t = head(render(&user_example(), false, None, &expired));
-        assert!(t.contains("│ 证书     │ 已过期"), "{t}");
+        assert!(t.contains("│ 已过期"), "{t}");
         // Every line of the daemon box has its vertical bars at the same
         // display columns (CJK and full-width parentheses count double).
         for (daemon, live, cert) in [
@@ -2057,6 +2189,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(CertView::from_config(&bare).last, cfg.acme_last);
+    }
+
+    #[test]
+    fn session_cap_counts_in_use_and_keeps_the_peak() {
+        let c = SessionCap::new(3);
+        assert_eq!((c.in_use(), c.max(), c.peak()), (0, 3, 0));
+        let a = c.try_acquire().unwrap();
+        let b = c.try_acquire().unwrap();
+        let d = c.try_acquire().unwrap();
+        assert!(c.try_acquire().is_none(), "cap reached");
+        assert_eq!((c.in_use(), c.peak()), (3, 3));
+        drop((a, b));
+        assert_eq!((c.in_use(), c.peak()), (1, 3));
+        drop(d);
+        let _e = c.try_acquire().unwrap();
+        assert_eq!((c.in_use(), c.peak()), (1, 3));
     }
 
     #[test]
