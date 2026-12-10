@@ -259,7 +259,7 @@ impl UserMeter {
     /// Count a proxied connection or stream and write the access log line.
     /// The returned guard keeps the counts until it is dropped.
     pub fn open(self: &Arc<Self>, proto: Proto, peer: SocketAddr, target: &str) -> Conn {
-        self.open_kex(proto, peer, target, "")
+        self.open_kex(proto, peer, target, "", None)
     }
 
     /// [`UserMeter::open`] with the TLS key exchange group in the log line
@@ -270,6 +270,7 @@ impl UserMeter {
         peer: SocketAddr,
         target: &str,
         kex: &str,
+        remote: Option<IpAddr>,
     ) -> Conn {
         let counter = if proto == Proto::Vless {
             &self.vless
@@ -295,22 +296,25 @@ impl UserMeter {
             start: Instant::now(),
             up: AtomicU64::new(0),
             down: AtomicU64::new(0),
+            fam: fam_of(remote),
         };
         if kex.is_empty() {
             ::log::info!(
-                "conn open proto={} user={} src={} dst={}",
+                "conn open proto={} user={} src={} dst={}{}",
                 proto.as_str(),
                 self.name,
                 peer,
-                conn.target
+                conn.target,
+                conn.fam
             );
         } else {
             ::log::info!(
-                "conn open proto={} user={} src={} dst={} kex={kex}",
+                "conn open proto={} user={} src={} dst={}{} kex={kex}",
                 proto.as_str(),
                 self.name,
                 peer,
-                conn.target
+                conn.target,
+                conn.fam
             );
         }
         conn
@@ -352,12 +356,26 @@ impl UserMeter {
 
     /// An authenticated user's connection that could not be opened.
     pub fn failed(&self, proto: Proto, peer: SocketAddr, target: &str, why: &str) {
+        self.failed_remote(proto, peer, target, why, None)
+    }
+
+    /// [`UserMeter::failed`] with the remote address the server tried to
+    /// reach, so the line can say which address family it was.
+    pub fn failed_remote(
+        &self,
+        proto: Proto,
+        peer: SocketAddr,
+        target: &str,
+        why: &str,
+        remote: Option<IpAddr>,
+    ) {
         ::log::info!(
-            "conn fail proto={} user={} src={} dst={} err={}",
+            "conn fail proto={} user={} src={} dst={}{} err={}",
             proto.as_str(),
             self.name,
             peer,
             clean(target),
+            fam_of(remote),
             why.chars()
                 .filter(|c| !c.is_control())
                 .take(200)
@@ -422,6 +440,9 @@ pub struct Conn {
     start: Instant,
     up: AtomicU64,
     down: AtomicU64,
+    /// ` fam=4` / ` fam=6`: the address family of the remote the server
+    /// connected to (empty when unknown).
+    fam: &'static str,
 }
 
 impl Conn {
@@ -463,15 +484,26 @@ impl Drop for Conn {
         }
         drop(ips);
         ::log::info!(
-            "conn close proto={} user={} src={} dst={} dur={:.1}s up={} down={}",
+            "conn close proto={} user={} src={} dst={}{} dur={:.1}s up={} down={}",
             self.proto.as_str(),
             self.meter.name,
             self.peer,
             self.target,
+            self.fam,
             self.start.elapsed().as_secs_f64(),
             self.up.load(Ordering::Relaxed),
             self.down.load(Ordering::Relaxed)
         );
+    }
+}
+
+/// ` fam=4` or ` fam=6` for a log line; empty when there is no address.
+/// IPv4-mapped IPv6 counts as IPv4. A static string, so nothing is allocated.
+pub fn fam_of(ip: Option<IpAddr>) -> &'static str {
+    match ip.map(|i| i.to_canonical()) {
+        Some(IpAddr::V4(_)) => " fam=4",
+        Some(IpAddr::V6(_)) => " fam=6",
+        None => "",
     }
 }
 

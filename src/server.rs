@@ -97,6 +97,10 @@ pub async fn serve(opts: Opts) -> Result<()> {
             "system clock is before this binary was built; Reality's ±60s check and ACME need NTP (chrony)"
         );
     }
+    // Does this host have a route to the IPv6 internet? If not, AAAA
+    // addresses are skipped for outbound connections (src/dial.rs).
+    crate::dial::refresh_ipv6_host();
+    ::log::info!("{}", crate::dial::ipv6_status_line());
     let refresh = Arc::clone(&shared);
     tokio::spawn(async move {
         let mut n: u32 = 0;
@@ -107,6 +111,12 @@ pub async fn serve(opts: Opts) -> Result<()> {
             }
             if n % 6 == 5 {
                 refresh.guard.refresh_local();
+            }
+            // Every 5 minutes (the probe itself runs at most that often).
+            if let Some(on) = crate::dial::refresh_ipv6_if_due() {
+                if n > 0 {
+                    ::log::info!("{}", if on { "ipv6=on" } else { "ipv6=off (no route)" });
+                }
             }
             n = n.wrapping_add(1);
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -924,12 +934,13 @@ async fn vless_session(
     };
     let dest = match connect_out(&shared, &host, req.port).await {
         Ok(d) => d,
-        Err(e) => {
-            meter.failed(Proto::Vless, peer, &dst, &e.0);
+        Err((e, remote)) => {
+            meter.failed_remote(Proto::Vless, peer, &dst, &e.0, remote);
             return Err(e);
         }
     };
-    let conn = meter.open_kex(Proto::Vless, peer, &dst, handshake::group_name(kex));
+    let remote = dest.peer_addr().ok().map(|a| a.ip());
+    let conn = meter.open_kex(Proto::Vless, peer, &dst, handshake::group_name(kex), remote);
     write.write_all(&vless::response_header()).await?;
     let rest = buf[req.header_len..].to_vec();
     if req.flow.is_empty() {
@@ -939,11 +950,20 @@ async fn vless_session(
     }
 }
 
-async fn connect_out(shared: &Shared, host: &str, port: u16) -> Result<TcpStream> {
-    let addrs = allowed_addrs(shared, host, port).await?;
+async fn connect_out(
+    shared: &Shared,
+    host: &str,
+    port: u16,
+) -> std::result::Result<TcpStream, (crate::error::Error, Option<IpAddr>)> {
+    let addrs = allowed_addrs(shared, host, port)
+        .await
+        .map_err(|e| (e, None))?;
     // Happy Eyeballs over every allowed address (src/dial.rs): one shared
     // deadline of CONNECT_TIMEOUT, one error (the last attempt's) on failure.
-    let s = crate::dial::connect_tcp(&addrs).await?;
+    let s = crate::dial::connect_reported(&addrs)
+        .await
+        .map(|(s, _)| s)
+        .map_err(|(e, a)| (crate::error::Error::from(e), a.map(|a| a.ip())))?;
     let _ = s.set_nodelay(true);
     Ok(s)
 }
@@ -964,7 +984,12 @@ async fn allowed_addrs(shared: &Shared, host: &str, port: u16) -> Result<Vec<Soc
     if ok.is_empty() {
         return Err(last);
     }
-    Ok(crate::dial::order(ok)
+    let ordered = crate::dial::order(ok);
+    if ordered.is_empty() {
+        // Every allowed address was IPv6 and the host has no IPv6 route.
+        return Err(err!("ipv6 unavailable (no route)"));
+    }
+    Ok(ordered
         .into_iter()
         .map(|ip| SocketAddr::new(ip, port))
         .collect())
@@ -1432,7 +1457,8 @@ impl Hy2Udp {
             let addr_owned = addr.to_string();
             let last = Arc::new(std::sync::atomic::AtomicU64::new(millis()));
             let seen = Arc::clone(&last);
-            let conn = Arc::new(meter.open(Proto::Hy2Udp, self.peer, addr));
+            let remote = sock.peer_addr().ok().map(|a| a.ip()).or(Some(ip));
+            let conn = Arc::new(meter.open_kex(Proto::Hy2Udp, self.peer, addr, "", remote));
             let counted = Arc::clone(&conn);
             let owner = Arc::downgrade(self);
             tokio::spawn(async move {
@@ -1581,7 +1607,8 @@ async fn hy2_bidi(
         let meter = udp.user().ok_or_else(|| err!("hy2 stream without user"))?;
         match connect_out(&shared, host, port).await {
             Ok(dest) => {
-                let conn = meter.open(Proto::Hy2, udp.peer, &req.addr);
+                let remote = dest.peer_addr().ok().map(|a| a.ip());
+                let conn = meter.open_kex(Proto::Hy2, udp.peer, &req.addr, "", remote);
                 let resp = crate::hy2::encode_tcp_response(0x00, "", &util::random::<8>());
                 egress
                     .send(Egress::Stream {
@@ -1614,8 +1641,8 @@ async fn hy2_bidi(
                 }
                 res?;
             }
-            Err(e) => {
-                meter.failed(Proto::Hy2, udp.peer, &req.addr, &e.0);
+            Err((e, remote)) => {
+                meter.failed_remote(Proto::Hy2, udp.peer, &req.addr, &e.0, remote);
                 let resp = crate::hy2::encode_tcp_response(0x01, &e.0, &[]);
                 egress
                     .send(Egress::Stream {

@@ -235,6 +235,12 @@ In NekoBox fill the Hysteria2 profile's obfuscation password with the same value
 
 How it was checked: the keystream and wire format match vectors printed by the official Hysteria Go code (`extras/obfs/salamander.go`, run with `golang.org/x/crypto/blake2b`) and Python `hashlib.blake2b`; a real sing-box 1.14.8 `hysteria2` outbound with salamander fetched 200 MiB through the daemon byte-for-byte; a wrong password, a client without obfs against an obfs server, and an obfs client against a plain server all fail to connect; with obfs off the same client without obfs works as before.
 
+## IPv6 on the host
+
+At startup nexus checks whether the host can reach the IPv6 internet: a UDP `connect` to a public IPv6 address (`2606:4700:4700::1111`), which only looks up the route and sends no packet. If IPv6 sockets cannot be created, it falls back to `/proc/net/ipv6_route` (a `::/0` route that is not the kernel's reject route). It logs one line, `ipv6=on` or `ipv6=off (no route)`, and checks again every 5 minutes, logging only when the answer changes. While the host has no IPv6 route, AAAA addresses are skipped for outbound connections (VLESS TCP, Hysteria2 TCP streams and UDP sessions), so no attempt fails with `ENETUNREACH` and nothing is logged for it. If a name has only AAAA records, the connection fails with `ipv6 unavailable (no route)`. Link-local IPv6 targets are not skipped.
+
+The access log lines `conn open`, `conn close` and `conn fail` carry `fam=4` or `fam=6`: the address family of the remote address the server connected to (for `conn fail`, of the last address it tried). It is left out when no remote address is known, for example a session-limit refusal or a DNS failure. It is a static string, so it costs no allocation.
+
 ## Outbound connections (Happy Eyeballs)
 
 When a proxied target is a domain name, nexus resolves A and AAAA and connects to the addresses with Happy Eyeballs (RFC 8305), the same for VLESS TCP, Hysteria2 TCP streams and Hysteria2 UDP sessions. The addresses are interleaved by family (IPv6 first, as in RFC 6724). The next address is tried when the previous attempt fails or after 250 ms, whichever comes first, so an address that fails at once (for example ENETUNREACH on a host without an IPv6 route) starts the next one at once, and a black-holed address does not hold up the other family. All attempts share one 10 s deadline (`CONNECT_TIMEOUT`). If every attempt fails, one `conn fail` line is written with the error of the attempt that failed last.

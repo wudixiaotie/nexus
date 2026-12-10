@@ -94,14 +94,94 @@ fn is_link_local_or_loopback(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether this host can reach the IPv6 internet: 0 unknown, 1 yes, 2 no.
+static V6_HOST: AtomicU64 = AtomicU64::new(0);
+/// Milliseconds since [`START`] of the last probe.
+static V6_PROBED_AT: AtomicU64 = AtomicU64::new(0);
+/// How often the host's IPv6 reachability is probed again.
+pub const PROBE_EVERY: Duration = Duration::from_secs(300);
+
+/// A UDP `connect` only looks the route up and sends nothing. `None` means
+/// the probe cannot tell (IPv6 sockets cannot even be created), and the
+/// caller falls back to the routing table.
+fn udp_probe() -> Option<bool> {
+    let sock = std::net::UdpSocket::bind("[::]:0").ok()?;
+    // Cloudflare's and Google's public resolvers.
+    Some(
+        ["[2606:4700:4700::1111]:53", "[2001:4860:4860::8888]:53"]
+            .iter()
+            .any(|a| sock.connect(*a).is_ok()),
+    )
+}
+
+/// Does `/proc/net/ipv6_route` list a usable default route (`::/0`)? The
+/// kernel always has a `::/0` reject route on `lo`, which does not count.
+/// Used only when the UDP probe cannot run.
+fn proc_default_route() -> bool {
+    let Ok(text) = std::fs::read_to_string("/proc/net/ipv6_route") else {
+        return false;
+    };
+    const RTF_REJECT: u32 = 0x0020_0000;
+    text.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 10 || f[1] != "00" || !f[0].bytes().all(|c| c == b'0') || f[9] == "lo" {
+            return false;
+        }
+        u32::from_str_radix(f[8], 16)
+            .map(|flags| flags & RTF_REJECT == 0)
+            .unwrap_or(false)
+    })
+}
+
+/// Whether this host can reach the IPv6 internet.
+pub fn probe_ipv6_route() -> bool {
+    udp_probe().unwrap_or_else(proc_default_route)
+}
+
+/// Probe now and remember the result. Returns `Some(on)` when the answer
+/// changed (including the first probe), `None` when it stayed the same.
+pub fn refresh_ipv6_host() -> Option<bool> {
+    let on = probe_ipv6_route();
+    V6_PROBED_AT.store(now_ms().max(1), Ordering::Relaxed);
+    let new = if on { 1 } else { 2 };
+    let old = V6_HOST.swap(new, Ordering::Relaxed);
+    (old != new).then_some(on)
+}
+
+/// Does the host have usable IPv6? Until the first probe it is assumed yes.
+pub fn ipv6_host_ok() -> bool {
+    V6_HOST.load(Ordering::Relaxed) != 2
+}
+
+/// Probe again if [`PROBE_EVERY`] has passed. Returns `Some(on)` when the
+/// answer changed.
+pub fn refresh_ipv6_if_due() -> Option<bool> {
+    let last = V6_PROBED_AT.load(Ordering::Relaxed);
+    if last != 0 && now_ms().saturating_sub(last) < PROBE_EVERY.as_millis() as u64 {
+        return None;
+    }
+    refresh_ipv6_host()
+}
+
+/// The startup log line.
+pub fn ipv6_status_line() -> &'static str {
+    if ipv6_host_ok() {
+        "ipv6=on"
+    } else {
+        "ipv6=off (no route)"
+    }
+}
+
 /// Interleave the two families (RFC 8305 §4), first family first, keeping
 /// the resolver's order within each family. The first family is IPv6, as in
 /// RFC 6724, unless IPv6 is remembered as unreachable (and IPv4 is not).
 /// Addresses of a family remembered as unreachable are moved behind the
 /// others.
 pub fn order(ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    let host_v6 = ipv6_host_ok();
     let (mut good, mut bad): (Vec<IpAddr>, Vec<IpAddr>) = ips
         .into_iter()
+        .filter(|ip| host_v6 || !ip.is_ipv6() || is_link_local_or_loopback(*ip))
         .partition(|ip| !family_down(ip.is_ipv6()) || is_link_local_or_loopback(*ip));
     let first_v6 = !family_down(true) || family_down(false);
     interleave(&mut good, first_v6);
@@ -135,21 +215,36 @@ fn interleave(ips: &mut Vec<IpAddr>, first_v6: bool) {
 /// Race connects to `addrs` (already ordered) and return the first that
 /// succeeds. `Err` carries the error of the attempt that failed last.
 pub async fn connect_tcp(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+    connect_reported(addrs)
+        .await
+        .map(|(s, _)| s)
+        .map_err(|(e, _)| e)
+}
+
+/// [`connect_tcp`], also reporting the address of the attempt that failed
+/// last, so a failure can be logged with its address family.
+pub async fn connect_reported(
+    addrs: &[SocketAddr],
+) -> std::result::Result<(TcpStream, SocketAddr), (io::Error, Option<SocketAddr>)> {
     connect_with(addrs, CONNECT_TIMEOUT, |a| Box::pin(TcpStream::connect(a))).await
 }
 
-async fn connect_with<T, F>(addrs: &[SocketAddr], budget: Duration, dial: F) -> io::Result<T>
+async fn connect_with<T, F>(
+    addrs: &[SocketAddr],
+    budget: Duration,
+    dial: F,
+) -> std::result::Result<(T, SocketAddr), (io::Error, Option<SocketAddr>)>
 where
     T: Send + 'static,
     F: Fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<T>> + Send>>,
 {
     if addrs.is_empty() {
-        return Err(io::Error::other("no address"));
+        return Err((io::Error::other("no address"), None));
     }
     let deadline = Instant::now() + budget;
     let mut pending: Vec<Attempt2<T>> = Vec::with_capacity(2);
     let mut next = 0usize;
-    let mut last_err: Option<io::Error> = None;
+    let mut last_err: Option<(io::Error, Option<SocketAddr>)> = None;
     let mut next_start = Instant::now();
     loop {
         // Start the next attempt when it is due and there is one left.
@@ -175,27 +270,34 @@ where
         match outcome {
             Some((i, Ok(s))) => {
                 mark_reachable(addrs[i].ip());
-                return Ok(s);
+                return Ok((s, addrs[i]));
             }
             Some((i, Err(e))) => {
                 if is_unreachable(&e) {
                     mark_unreachable(addrs[i].ip());
                 }
-                last_err = Some(e);
+                last_err = Some((e, Some(addrs[i])));
                 // A finished attempt lets the next one start now.
                 next_start = Instant::now();
             }
             None => {
                 if Instant::now() >= deadline {
-                    return Err(last_err.unwrap_or_else(|| {
-                        io::Error::new(io::ErrorKind::TimedOut, "connect timeout")
-                    }));
+                    return Err(match last_err {
+                        Some(e) => e,
+                        None => (
+                            io::Error::new(io::ErrorKind::TimedOut, "connect timeout"),
+                            Some(addrs[0]),
+                        ),
+                    });
                 }
                 // The stagger delay passed: loop starts the next attempt.
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| io::Error::other("no address")))
+    Err(match last_err {
+        Some(e) => e,
+        None => (io::Error::other("no address"), Some(addrs[0])),
+    })
 }
 
 type Attempt2<T> = Pin<Box<dyn Future<Output = (usize, io::Result<T>)> + Send>>;
@@ -243,6 +345,36 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn no_host_ipv6_skips_aaaa_addresses_but_keeps_link_local() {
+        let _g = TEST_LOCK.lock().await;
+        reset();
+        let ips = vec![ip("2001:db8::1"), ip("192.0.2.1"), ip("fe80::1")];
+        V6_HOST.store(2, Ordering::Relaxed);
+        assert!(!ipv6_host_ok());
+        assert_eq!(ipv6_status_line(), "ipv6=off (no route)");
+        let out = order(ips.clone());
+        assert!(!out.contains(&ip("2001:db8::1")), "{out:?}");
+        assert!(out.contains(&ip("192.0.2.1")));
+        assert!(out.contains(&ip("fe80::1")));
+        // Only AAAA: nothing is left to try.
+        assert!(order(vec![ip("2001:db8::1")]).is_empty());
+        V6_HOST.store(1, Ordering::Relaxed);
+        assert_eq!(ipv6_status_line(), "ipv6=on");
+        assert!(order(ips).contains(&ip("2001:db8::1")));
+        reset();
+        V6_HOST.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn probe_agrees_with_the_kernel_route_table() {
+        // Whatever the box is, the UDP probe and the routing table should
+        // give the same answer about a default IPv6 route.
+        if let Some(p) = udp_probe() {
+            assert_eq!(p, proc_default_route());
+        }
     }
 
     #[tokio::test]
@@ -294,7 +426,7 @@ mod tests {
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
         let t0 = std::time::Instant::now();
-        let r: io::Result<&str> = connect_with(&addrs, Duration::from_secs(10), move |a| {
+        let r = connect_with(&addrs, Duration::from_secs(10), move |a| {
             c.fetch_add(1, Ordering::Relaxed);
             Box::pin(async move {
                 if a.is_ipv6() {
@@ -305,7 +437,7 @@ mod tests {
             })
         })
         .await;
-        assert_eq!(r.unwrap(), "v4");
+        assert_eq!(r.unwrap().0, "v4");
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         // Immediate failure: no 250 ms stagger was waited.
         assert!(
@@ -330,7 +462,7 @@ mod tests {
             SocketAddr::new(ip("192.0.2.1"), 443),
         ];
         let t0 = std::time::Instant::now();
-        let r: io::Result<&str> = connect_with(&addrs, Duration::from_secs(10), |a| {
+        let r = connect_with(&addrs, Duration::from_secs(10), |a| {
             Box::pin(async move {
                 if a.is_ipv6() {
                     // Black hole: never answers within the test.
@@ -343,7 +475,7 @@ mod tests {
         })
         .await;
         let took = t0.elapsed();
-        assert_eq!(r.unwrap(), "v4");
+        assert_eq!(r.unwrap().0, "v4");
         assert!(took >= ATTEMPT_DELAY, "{took:?}");
         assert!(took < Duration::from_secs(2), "{took:?}");
     }
@@ -359,31 +491,32 @@ mod tests {
         ];
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
-        let r: io::Result<()> = connect_with(&addrs, Duration::from_secs(10), move |a| {
-            let n = c.fetch_add(1, Ordering::Relaxed);
-            Box::pin(async move {
-                if a.is_ipv6() || n == 2 {
-                    Err(unreachable())
-                } else {
-                    Err(io::Error::from(io::ErrorKind::ConnectionRefused))
-                }
+        let r: std::result::Result<((), SocketAddr), _> =
+            connect_with(&addrs, Duration::from_secs(10), move |a| {
+                let n = c.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move {
+                    if a.is_ipv6() || n == 2 {
+                        Err(unreachable())
+                    } else {
+                        Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+                    }
+                })
             })
-        })
-        .await;
-        let e = r.unwrap_err();
+            .await;
+        let (e, _) = r.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NetworkUnreachable);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
 
         // Hanging attempts end at the shared deadline.
         let t0 = std::time::Instant::now();
-        let r: io::Result<()> = connect_with(&addrs, Duration::from_millis(300), |_| {
+        let r = connect_with(&addrs, Duration::from_millis(300), |_| {
             Box::pin(async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 Ok(())
             })
         })
         .await;
-        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(r.unwrap_err().0.kind(), io::ErrorKind::TimedOut);
         assert!(t0.elapsed() < Duration::from_secs(2));
         reset();
     }
