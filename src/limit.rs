@@ -25,9 +25,13 @@ pub const FLOOR_QUIC: u64 = 2 * 1024 * 1024;
 /// Heap, task and kernel socket memory of one idle VLESS session outside the
 /// pool (300 idle sessions measured 22 MiB RSS in total).
 pub const VLESS_STATE_BYTES: u64 = 32 * 1024;
-/// Same for a Hysteria 2 connection: QUIC state, sent-packet history, the
-/// UDP session table.
-pub const HY2_STATE_BYTES: u64 = 192 * 1024;
+/// Same for a Hysteria 2 client connection outside the pool: QUIC state,
+/// sent-packet history and the UDP session table (192 KiB), plus up to
+/// MAX_BIDI (1024) open streams at about 4 KiB each (two relay tasks, the
+/// stream record, its channels; socket buffers live in the kernel and data
+/// in the pool). Reserved in full for every client the hard cap allows, so
+/// the VLESS cap is what remains.
+pub const HY2_STATE_BYTES: u64 = 192 * 1024 + 1024 * 4 * 1024;
 /// RSS does not yet include the DNS cache or per-connection objects.
 pub const STATE_ALLOWANCE: u64 = 8 * 1024 * 1024;
 
@@ -51,6 +55,9 @@ pub struct Input {
     pub vless_pool: Option<u64>,
     pub quic_pool: Option<u64>,
     pub sessions: Option<u32>,
+    /// Hy2 client connections the daemon will allow (users x hy2-devices).
+    /// Memory for them is reserved before VLESS gets the rest.
+    pub hy2_clients: u32,
     pub quic_window: Option<u64>,
     pub stream_window: Option<u64>,
     pub per_conn_cap: Option<u64>,
@@ -82,7 +89,9 @@ pub struct Plan {
     /// Initial and max stream receive window.
     pub stream_window: u64,
     pub vless_sessions: u32,
-    pub hy2_sessions: u32,
+    /// Hard cap on Hy2 client connections: users x hy2-devices. Not derived
+    /// from memory; its state is reserved out of the session budget.
+    pub hy2_clients: u32,
     pub per_conn: u64,
 }
 
@@ -90,7 +99,7 @@ impl Plan {
     /// One deterministic line: inputs and results, bytes and milliseconds.
     pub fn line(&self) -> String {
         format!(
-            "memory available={} cgroup={} bw_up={} bw_down={} fraction_ppm={} ceiling={} baseline={} budget={} need={} pool={} vless_floor={} quic_floor={} vless_cap={} quic_cap={} quic_window={} stream_window={} vless_sessions={} hy2_sessions={} per_conn={} rtt_ms={} headroom_x100={}",
+            "memory available={} cgroup={} bw_up={} bw_down={} fraction_ppm={} ceiling={} baseline={} budget={} need={} pool={} vless_floor={} quic_floor={} vless_cap={} quic_cap={} quic_window={} stream_window={} vless_sessions={} hy2_clients={} per_conn={} rtt_ms={} headroom_x100={}",
             self.available,
             if self.cgroup { 1 } else { 0 },
             self.bw_up,
@@ -108,7 +117,7 @@ impl Plan {
             self.quic_window,
             self.stream_window,
             self.vless_sessions,
-            self.hy2_sessions,
+            self.hy2_clients,
             self.per_conn,
             self.rtt_ms,
             self.headroom_x100,
@@ -150,12 +159,11 @@ pub fn size(inp: &Input) -> Plan {
     // the pool: an idle relay borrows no blocks, so a session costs its
     // task, TLS or QUIC state and socket. Bandwidth only sizes the pool.
     let state_budget = budget.saturating_sub(total);
-    let mut vless_sessions = (state_budget * 2 / 3 / VLESS_STATE_BYTES).clamp(64, 4096) as u32;
-    let mut hy2_sessions = (state_budget / 3 / HY2_STATE_BYTES).clamp(16, 1024) as u32;
+    let hy2_clients = inp.hy2_clients.max(1);
+    let vless_budget = state_budget.saturating_sub(hy2_clients as u64 * HY2_STATE_BYTES);
+    let mut vless_sessions = (vless_budget / VLESS_STATE_BYTES).clamp(64, 4096) as u32;
     if let Some(sessions) = inp.sessions {
-        let t = sessions.max(2);
-        vless_sessions = (t * 4 / 5).max(1);
-        hy2_sessions = t.saturating_sub(vless_sessions).max(1);
+        vless_sessions = sessions.max(1);
     }
     // Windows start small and grow with the measured rate (Pool::next_recv_window).
     // The cap is twice the upload BDP, at most half the QUIC side.
@@ -195,7 +203,7 @@ pub fn size(inp: &Input) -> Plan {
         quic_window,
         stream_window,
         vless_sessions,
-        hy2_sessions,
+        hy2_clients,
         per_conn,
     }
 }
@@ -416,6 +424,7 @@ mod tests {
             vless_pool: None,
             quic_pool: None,
             sessions: None,
+            hy2_clients: 10,
             quic_window: None,
             stream_window: None,
             per_conn_cap: None,
@@ -439,8 +448,8 @@ mod tests {
         assert_eq!(p.quic_cap, p.pool - p.vless_floor);
         assert!(p.pool <= p.budget);
         // Sessions come from the 160 MiB budget minus the pool, not the pool.
-        assert_eq!(p.vless_sessions, 3286);
-        assert_eq!(p.hy2_sessions, 273);
+        assert_eq!(p.vless_sessions, 3589);
+        assert_eq!(p.hy2_clients, 10);
         // min(2 × 3.125 MB upload BDP, quic_cap / 2).
         assert_eq!(p.quic_window, p.quic_cap / 2);
         assert_eq!(p.stream_window, p.quic_window / 4);
@@ -457,8 +466,7 @@ mod tests {
         assert_eq!(p.vless_cap, 53_125_000);
         assert_eq!(p.quic_cap, 53_125_000);
         assert!(p.need < p.budget);
-        assert_eq!(p.vless_sessions, 2141);
-        assert_eq!(p.hy2_sessions, 178);
+        assert_eq!(p.vless_sessions, 1872);
         assert_eq!(p.quic_window, 16 * 1024 * 1024);
         assert_eq!(p.stream_window, 1024 * 1024);
     }
@@ -514,8 +522,7 @@ mod tests {
         assert_eq!(p.vless_cap, 4 * 1024 * 1024);
         assert_eq!(p.quic_cap, 5_312_500);
         assert_eq!(p.pool, 6_250_000);
-        assert_eq!(p.vless_sessions, 80);
-        assert_eq!(p.hy2_sessions, 20);
+        assert_eq!(p.vless_sessions, 100);
     }
 
     #[test]

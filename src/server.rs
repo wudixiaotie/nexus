@@ -65,6 +65,8 @@ pub struct Shared {
     pub hy2: Arc<stats::SessionCap>,
     /// Per-user cap on authenticated Hy2 client connections.
     pub devices: Arc<crate::devices::Devices>,
+    /// VLESS sessions one user may hold at once (`vless-sessions`).
+    pub vless_per_user: u32,
     pub allow_loopback: bool,
     pub acme_directory: String,
     pub acme_email: String,
@@ -227,6 +229,15 @@ fn spawn_stats_tasks(shared: &Arc<Shared>) {
     });
 }
 
+/// Global VLESS session cap: what the users may hold in total, but never
+/// more than the memory plan allows. At least one.
+pub fn global_vless_cap(users: usize, per_user: u32, memory_cap: u32) -> u32 {
+    (users as u64)
+        .saturating_mul(per_user as u64)
+        .min(memory_cap as u64)
+        .max(1) as u32
+}
+
 impl Shared {
     fn from_config(opts: Opts, cfg: Config) -> Result<Self> {
         cfg.require_bandwidth()?;
@@ -251,8 +262,12 @@ impl Shared {
         let names: Vec<String> = cfg.users.iter().map(|u| u.name.clone()).collect();
         let stats = Arc::new(Stats::load(stats::traffic_path(&opts.db), &names));
         let cert_not_after = Arc::new(std::sync::Mutex::new(cfg.cert_not_after));
-        let vless = Arc::new(stats::SessionCap::new(plan.vless_sessions));
-        let hy2 = Arc::new(stats::SessionCap::new(plan.hy2_sessions));
+        // Global VLESS cap: what the users may hold in total, but never more
+        // than the memory plan allows (VLESS state is real memory).
+        let vless_per_user = cfg.vless_sessions();
+        let vless_cap = global_vless_cap(cfg.users.len(), vless_per_user, plan.vless_sessions);
+        let vless = Arc::new(stats::SessionCap::new(vless_cap));
+        let hy2 = Arc::new(stats::SessionCap::new(plan.hy2_clients));
         let devices = crate::devices::Devices::new(cfg.hy2_devices());
         stats.set_sources(stats::ResourceSources {
             vless: Arc::clone(&vless),
@@ -262,7 +277,6 @@ impl Shared {
             bw_up: plan.bw_up,
             bw_down: plan.bw_down,
             cert_not_after: Arc::clone(&cert_not_after),
-            device_limit: Some(devices.limit()),
         });
         Ok(Shared {
             db_path: opts.db,
@@ -289,6 +303,7 @@ impl Shared {
             vless,
             hy2,
             devices,
+            vless_per_user,
             allow_loopback: opts.allow_loopback,
             acme_directory: cfg.acme_directory.clone().unwrap_or(opts.acme_directory),
             acme_email: cfg.acme_email.clone().unwrap_or_default(),
@@ -886,6 +901,14 @@ async fn vless_session(
         other => other.host(),
     };
     let dst = stats::target(&host, req.port);
+    // Per-user cap. A TCP session is always live, so the new one is refused
+    // (nothing is evicted). Reality auth has no backoff table, and the
+    // credentials were valid, so this is not a failed login.
+    let Some(_slot) = meter.try_vless_slot(shared.vless_per_user) else {
+        let why = format!("session limit {}", shared.vless_per_user);
+        meter.failed(Proto::Vless, peer, &dst, &why);
+        return Err(err!("{why}"));
+    };
     let dest = match connect_out(&shared, &host, req.port).await {
         Ok(d) => d,
         Err(e) => {
@@ -1942,6 +1965,14 @@ mod tests {
             assert!(matches!(r, Admission::Full { .. }));
         }
         assert!(!backoff.blocked(ip, now));
+    }
+
+    #[test]
+    fn global_vless_cap_is_users_times_per_user_bounded_by_memory() {
+        assert_eq!(global_vless_cap(2, 512, 2451), 1024);
+        assert_eq!(global_vless_cap(10, 512, 2451), 2451);
+        assert_eq!(global_vless_cap(0, 512, 2451), 1);
+        assert_eq!(global_vless_cap(usize::MAX, u32::MAX, 64), 64);
     }
 
     #[tokio::test]

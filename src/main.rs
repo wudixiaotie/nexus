@@ -116,6 +116,8 @@ fn dispatch_config_inner(opts: &Opts) -> nexus::Result<()> {
         Command::DelTimezone => config::cmd_del_timezone(&opts.db),
         Command::SetHy2Devices(n) => config::cmd_set_hy2_devices(&opts.db, n),
         Command::DelHy2Devices => config::cmd_del_hy2_devices(&opts.db),
+        Command::SetVlessSessions(n) => config::cmd_set_vless_sessions(&opts.db, n),
+        Command::DelVlessSessions => config::cmd_del_vless_sessions(&opts.db),
         Command::SetAcmeDirectory(u) => config::cmd_set_acme_directory(&opts.db, u),
         Command::DelLimit(k) => config::cmd_del_limit(&opts.db, k),
         Command::DelAcmeEmail => config::cmd_del_acme_email(&opts.db),

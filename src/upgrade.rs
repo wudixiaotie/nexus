@@ -258,8 +258,7 @@ fn restart(cmd: &[String]) -> Result<()> {
 fn wait_healthy(db: &Path, want: Option<&str>, wait: Duration) -> Option<String> {
     let start = Instant::now();
     loop {
-        if let Ok(Some((_, res))) = stats::query_daemon(db) {
-            let got = res.map(|r| r.version).unwrap_or_default();
+        if let Ok(Some(got)) = stats::daemon_version(db) {
             if want.map(|w| w == got).unwrap_or(true) {
                 return Some(got);
             }
@@ -272,7 +271,7 @@ fn wait_healthy(db: &Path, want: Option<&str>, wait: Duration) -> Option<String>
 }
 
 fn daemon_running(db: &Path) -> bool {
-    matches!(stats::query_daemon(db), Ok(Some(_)))
+    matches!(stats::daemon_version(db), Ok(Some(_)))
 }
 
 fn copy_atomic(from: &Path, to: &Path) -> Result<()> {

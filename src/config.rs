@@ -93,12 +93,20 @@ pub struct Config {
     /// Most simultaneous Hy2 client connections per user. `None` means
     /// [`crate::devices::DEFAULT_LIMIT`].
     pub hy2_devices: Option<u32>,
+    /// Most simultaneous VLESS sessions per user. `None` means
+    /// [`crate::devices::DEFAULT_VLESS_SESSIONS`].
+    pub vless_sessions: Option<u32>,
 }
 
 /// Default day boundary offset: Beijing time.
 pub const DEFAULT_TZ_OFFSET_MIN: i16 = 8 * 60;
 
 impl Config {
+    pub fn vless_sessions(&self) -> u32 {
+        self.vless_sessions
+            .unwrap_or(crate::devices::DEFAULT_VLESS_SESSIONS)
+    }
+
     pub fn hy2_devices(&self) -> u32 {
         self.hy2_devices.unwrap_or(crate::devices::DEFAULT_LIMIT)
     }
@@ -202,6 +210,8 @@ impl AcmeAttempt {
 const EXT_TZ_OFFSET: u8 = 1;
 /// Extension field type: Hy2 clients per user, one byte (1..=255).
 const EXT_HY2_DEVICES: u8 = 2;
+/// Extension field type: VLESS sessions per user, u16 big-endian (1..=65535).
+const EXT_VLESS_SESSIONS: u8 = 3;
 
 impl Default for Config {
     fn default() -> Self {
@@ -221,6 +231,7 @@ impl Default for Config {
             acme_last: None,
             tz_offset_min: None,
             hy2_devices: None,
+            vless_sessions: None,
         }
     }
 }
@@ -377,6 +388,12 @@ impl Config {
                 n.clamp(1, crate::devices::MAX_LIMIT) as u8,
             ]);
         }
+        if let Some(n) = self.vless_sessions {
+            let n = n.clamp(1, crate::devices::MAX_VLESS_SESSIONS) as u16;
+            let mut e = vec![EXT_VLESS_SESSIONS, 2];
+            e.extend_from_slice(&n.to_be_bytes());
+            ext.push(e);
+        }
         if !ext.is_empty() {
             body.push(ext.len() as u8);
             for e in ext {
@@ -468,6 +485,12 @@ impl Config {
                         cfg.tz_offset_min = Some(tz);
                     }
                 }
+                if kind == EXT_VLESS_SESSIONS && len == 2 {
+                    let n = u16::from_be_bytes([value[0], value[1]]);
+                    if n >= 1 {
+                        cfg.vless_sessions = Some(n as u32);
+                    }
+                }
                 if kind == EXT_HY2_DEVICES && len == 1 && value[0] >= 1 {
                     cfg.hy2_devices = Some(value[0] as u32);
                 }
@@ -530,6 +553,9 @@ impl Config {
             vless_pool: self.limits.vless_pool,
             quic_pool: self.limits.quic_pool,
             sessions: self.limits.sessions,
+            hy2_clients: (self.users.len() as u32)
+                .saturating_mul(self.hy2_devices())
+                .max(1),
             quic_window: self.limits.quic_window,
             stream_window: self.limits.stream_window,
             per_conn_cap: self.limits.per_conn_cap,
@@ -960,6 +986,39 @@ pub fn parse_hy2_devices(s: &str) -> Result<u32> {
     }
 }
 
+/// Parse the `vless-sessions` value: a whole number, 1 to 65535.
+pub fn parse_vless_sessions(s: &str) -> Result<u32> {
+    match s.trim().parse::<u32>() {
+        Ok(n) if (1..=crate::devices::MAX_VLESS_SESSIONS).contains(&n) => Ok(n),
+        _ => Err(err!(
+            "vless-sessions must be a whole number from 1 to {}",
+            crate::devices::MAX_VLESS_SESSIONS
+        )),
+    }
+}
+
+pub fn cmd_set_vless_sessions(path: &Path, value: &str) -> Result<()> {
+    let n = parse_vless_sessions(value)?;
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = load_or_empty(path)?;
+    cfg.vless_sessions = Some(n);
+    cfg.store(path)?;
+    println!("vless-sessions {n}");
+    Ok(())
+}
+
+pub fn cmd_del_vless_sessions(path: &Path) -> Result<()> {
+    let _lock = DbLock::acquire(path)?;
+    let mut cfg = Config::load(path)?;
+    cfg.vless_sessions = None;
+    cfg.store(path)?;
+    println!(
+        "vless-sessions {}（默认）",
+        crate::devices::DEFAULT_VLESS_SESSIONS
+    );
+    Ok(())
+}
+
 pub fn cmd_set_hy2_devices(path: &Path, value: &str) -> Result<()> {
     let n = parse_hy2_devices(value)?;
     let _lock = DbLock::acquire(path)?;
@@ -1226,6 +1285,14 @@ pub fn show_text(path: &Path, reveal: bool) -> Result<String> {
     };
     rows.push(r3("时区 timezone", tz_text, "stat <用户> 按此切分每天"));
     rows.push(r3(
+        "会话数 vless-sessions",
+        match cfg.vless_sessions {
+            Some(n) => n.to_string(),
+            None => format!("{}（默认）", crate::devices::DEFAULT_VLESS_SESSIONS),
+        },
+        "每用户同时在线的 VLESS 会话上限",
+    ));
+    rows.push(r3(
         "设备数 hy2-devices",
         match cfg.hy2_devices {
             Some(n) => n.to_string(),
@@ -1321,8 +1388,13 @@ pub fn show_text(path: &Path, reveal: bool) -> Result<String> {
             ));
             rows.push(r3(
                 "会话上限 sessions",
-                format!("VLESS {} / Hy2 {}", p.vless_sessions, p.hy2_sessions),
-                "由预算减去缓冲池的余量推导",
+                format!("VLESS {}", p.vless_sessions),
+                "由预算减去缓冲池和 Hy2 客户端的余量推导",
+            ));
+            rows.push(r3(
+                "Hy2 客户端上限",
+                p.hy2_clients.to_string(),
+                "用户数乘以 hy2-devices，启动时算定",
             ));
         }
         _ => rows.push(r3(
@@ -1562,6 +1634,45 @@ mod tests {
         assert_eq!(c.hy2_devices, None);
         assert_eq!(c.hy2_devices(), 5);
         assert_eq!(c.tz_offset_min, Some(540));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vless_sessions_set_del_roundtrip_and_validation() {
+        for bad in ["0", "65536", "-1", "x", "", "2.5"] {
+            assert!(parse_vless_sessions(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_vless_sessions("65535").unwrap(), 65_535);
+        let mut cfg = Config::default();
+        cfg.domain = "example.com".into();
+        assert_eq!(cfg.vless_sessions(), 512);
+        cfg.vless_sessions = Some(300);
+        cfg.hy2_devices = Some(4);
+        cfg.tz_offset_min = Some(60);
+        let d = Config::decode(&cfg.encode().unwrap()).unwrap();
+        assert_eq!(
+            (d.vless_sessions, d.hy2_devices, d.tz_offset_min),
+            (Some(300), Some(4), Some(60))
+        );
+        cfg.hy2_devices = None;
+        cfg.tz_offset_min = None;
+        let d = Config::decode(&cfg.encode().unwrap()).unwrap();
+        assert_eq!((d.vless_sessions, d.hy2_devices), (Some(300), None));
+
+        let dir = std::env::temp_dir().join(format!("nexus-vs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nexus.db");
+        cmd_set_domain(&path, "example.com").unwrap();
+        cmd_set_vless_sessions(&path, "64").unwrap();
+        cmd_set_hy2_devices(&path, "2").unwrap();
+        assert!(cmd_set_vless_sessions(&path, "0").is_err());
+        let c = Config::load(&path).unwrap();
+        assert_eq!((c.vless_sessions(), c.hy2_devices()), (64, 2));
+        cmd_del_vless_sessions(&path).unwrap();
+        let c = Config::load(&path).unwrap();
+        assert_eq!((c.vless_sessions, c.vless_sessions()), (None, 512));
+        assert_eq!(c.hy2_devices, Some(2));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -211,6 +211,9 @@ pub struct UserMeter {
     up: AtomicU64,
     down: AtomicU64,
     vless: AtomicU32,
+    /// VLESS sessions holding a per-user slot (`vless-sessions`), taken
+    /// before the outbound connect so a burst cannot overshoot the cap.
+    vless_slots: AtomicU32,
     hy2: AtomicU32,
     ips: Mutex<HashMap<IpAddr, u32>>,
     /// Hy2 QUIC client connections (devices) authenticated as this user.
@@ -227,6 +230,7 @@ impl UserMeter {
             up: AtomicU64::new(0),
             down: AtomicU64::new(0),
             vless: AtomicU32::new(0),
+            vless_slots: AtomicU32::new(0),
             hy2: AtomicU32::new(0),
             ips: Mutex::new(HashMap::new()),
             hy2_clients: AtomicU32::new(0),
@@ -292,6 +296,19 @@ impl UserMeter {
         conn
     }
 
+    /// Reserve one of this user's `limit` VLESS sessions, or `None` when the
+    /// user already holds that many. Released when the slot is dropped.
+    pub fn try_vless_slot(self: &Arc<Self>, limit: u32) -> Option<VlessSlot> {
+        self.vless_slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()?;
+        Some(VlessSlot {
+            meter: Arc::clone(self),
+        })
+    }
+
     /// Count one authenticated Hy2 client connection of this user. The
     /// returned guard lowers the count, and the IP count, when dropped.
     pub fn open_hy2_client(self: &Arc<Self>, peer: SocketAddr) -> Hy2ClientGuard {
@@ -342,6 +359,17 @@ impl UserMeter {
             self.hy2.load(Ordering::Relaxed),
             ips,
         )
+    }
+}
+
+/// One reserved per-user VLESS session (see [`UserMeter::try_vless_slot`]).
+pub struct VlessSlot {
+    meter: Arc<UserMeter>,
+}
+
+impl Drop for VlessSlot {
+    fn drop(&mut self) {
+        self.meter.vless_slots.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -496,8 +524,6 @@ pub struct ResourceSources {
     /// connections.
     pub vless: Arc<SessionCap>,
     pub hy2: Arc<SessionCap>,
-    /// Hy2 client connections one user may hold (`hy2-devices`).
-    pub device_limit: Option<u32>,
 }
 
 /// A global session cap (a semaphore) that also remembers the highest number
@@ -635,7 +661,6 @@ impl Stats {
             r.bw_down = src.bw_down;
             r.cert_not_after = *src.cert_not_after.lock().unwrap_or_else(|p| p.into_inner());
             r.caps = Some((CapUse::of(&src.vless), CapUse::of(&src.hy2)));
-            r.device_limit = src.device_limit;
         }
         r
     }
@@ -874,10 +899,6 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
     if !res.version.is_empty() {
         s.push_str(&format!("V\t{}\n", res.version));
     }
-    // Own line: older CLIs skip lines they do not know.
-    if let Some(n) = res.device_limit {
-        s.push_str(&format!("D\t{n}\n"));
-    }
     for r in rows {
         let ips = if r.ips.is_empty() {
             "-".to_string()
@@ -923,10 +944,8 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
         };
         // Extra trailing fields (a v0.2.x daemon sent two more) are ignored.
         if f.len() >= 10 && f[0] == "R" {
-            let prev: Option<Resources> = res.take();
             res = Some(Resources {
-                version: prev.as_ref().map(|r| r.version.clone()).unwrap_or_default(),
-                device_limit: prev.and_then(|r| r.device_limit),
+                version: res.map(|r: Resources| r.version).unwrap_or_default(),
                 rss: opt(f[1])?,
                 ceiling: num(f[2])?,
                 pool_used: num(f[3])?,
@@ -956,19 +975,6 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
             });
             continue;
         }
-        if f.len() == 2 && f[0] == "D" {
-            let n = f[1].parse::<u32>().ok();
-            match &mut res {
-                Some(r) => r.device_limit = n,
-                None => {
-                    res = Some(Resources {
-                        device_limit: n,
-                        ..Resources::default()
-                    })
-                }
-            }
-            continue;
-        }
         if f.len() == 2 && f[0] == "V" {
             let version = f[1].to_string();
             match &mut res {
@@ -989,6 +995,12 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
             if let Some(r) = rows.iter_mut().find(|r| r.name == f[1]) {
                 r.hy2_clients = n;
             }
+            continue;
+        }
+        // A line type this reader does not know comes from a newer daemon and
+        // is skipped, so a later release can add lines without breaking the
+        // `nexus upgrade` readiness check of the version already installed.
+        if !matches!(f[0], "R" | "V" | "C" | "U") {
             continue;
         }
         if f.len() != 10 || f[0] != "U" {
@@ -1105,6 +1117,31 @@ pub fn query_daemon(db: &Path) -> Result<Option<(Vec<UserRow>, Option<Resources>
         Some(text) => parse_reply(&text).map(Some),
         None => Ok(None),
     }
+}
+
+/// Liveness probe for `nexus upgrade`: `None` when no daemon answers,
+/// otherwise the version it reports (empty from a daemon older than 0.3.0).
+/// It reads only the header and the `V` line and ignores everything else, so
+/// a reply format that grows later cannot make a healthy daemon look dead.
+pub fn daemon_version(db: &Path) -> Result<Option<String>> {
+    match control_request(db, b"stats\n")? {
+        Some(text) => Ok(reply_version(&text)),
+        None => Ok(None),
+    }
+}
+
+fn reply_version(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next() != Some("NEXUS-STATS 1") {
+        return None;
+    }
+    Some(
+        lines
+            .filter_map(|l| l.strip_prefix("V\t"))
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,9 +1412,6 @@ pub struct Resources {
     /// VLESS sessions and Hy2 client connections against their caps;
     /// `None` from a daemon older than 0.4.0.
     pub caps: Option<(CapUse, CapUse)>,
-    /// Hy2 client connections per user (`D` line); `None` from a daemon
-    /// older than 0.5.0.
-    pub device_limit: Option<u32>,
 }
 
 /// What `nexus stat` shows about the certificate, read from the database
@@ -1387,6 +1421,10 @@ pub struct CertView {
     pub not_after: Option<u64>,
     /// The latest renewal attempt; `None` only when nothing was ever issued.
     pub last: Option<AcmeAttempt>,
+    /// Per-user caps from the database (`vless-sessions`, `hy2-devices`),
+    /// shown in the 连接 table headers; `None` leaves the headers plain.
+    pub vless_per_user: Option<u32>,
+    pub hy2_per_user: Option<u32>,
 }
 
 impl CertView {
@@ -1401,6 +1439,8 @@ impl CertView {
         CertView {
             not_after: cfg.cert_not_after,
             last,
+            vless_per_user: Some(cfg.vless_sessions()),
+            hy2_per_user: Some(cfg.hy2_devices()),
         }
     }
 
@@ -1453,15 +1493,9 @@ fn status_table(
             ),
         ]);
         if let Some((v, h)) = r.caps {
-            let cap = |c: CapUse| {
-                format!(
-                    "{}（上限 {}，{}，峰值 {}）",
-                    c.now,
-                    c.max,
-                    percent(Some(c.now), c.max),
-                    c.peak
-                )
-            };
+            // Caps are per user and shown in the 连接 table headers; the
+            // daemon-wide caps stay internal (logged at start).
+            let cap = |c: CapUse| format!("{}（峰值 {}）", c.now, c.peak);
             let streams: u64 = rows.iter().map(|r| r.hy2 as u64).sum();
             groups.push(vec![
                 ("VLESS 代理", cap(v)),
@@ -1475,11 +1509,6 @@ fn status_table(
                 ),
                 ("Hy2 客户端", cap(h)),
             ]);
-            if let Some(n) = r.device_limit {
-                if let Some(last) = groups.last_mut() {
-                    last.push(("每用户设备", format!("上限 {n} 个")));
-                }
-            }
         }
         groups.push(vec![
             (
@@ -1594,7 +1623,15 @@ fn wrap_tokens(tokens: &[String], limit: usize) -> Vec<String> {
     lines
 }
 
-fn conn_table(rows: &[UserRow]) -> String {
+fn conn_table(rows: &[UserRow], cert: &CertView) -> String {
+    let head_vless = match cert.vless_per_user {
+        Some(n) => format!("VLESS 代理（上限 {n}）"),
+        None => "VLESS 代理".to_string(),
+    };
+    let head_clients = match cert.hy2_per_user {
+        Some(n) => format!("Hy2 客户端（上限 {n}）"),
+        None => "Hy2 客户端".to_string(),
+    };
     let names: Vec<String> = rows.iter().map(display_name).collect();
     let vless: Vec<String> = rows.iter().map(|r| r.vless.to_string()).collect();
     let hy2: Vec<String> = rows.iter().map(|r| r.hy2.to_string()).collect();
@@ -1604,9 +1641,9 @@ fn conn_table(rows: &[UserRow]) -> String {
         .map(|r| r.ips.iter().map(|(a, n)| format!("{a}×{n}")).collect())
         .collect();
     let nw = col_width(&["用户"], &names);
-    let vw = col_width(&["VLESS 代理"], &vless);
+    let vw = col_width(&[head_vless.as_str()], &vless);
     let hw = col_width(&["Hy2 代理"], &hy2);
-    let cw = col_width(&["Hy2 客户端"], &clients);
+    let cw = col_width(&[head_clients.as_str()], &clients);
     let flat: Vec<String> = ips.iter().flatten().cloned().collect();
     // Widest IP list if every user's IPs were on one line.
     let one_line = ips
@@ -1660,9 +1697,9 @@ fn conn_table(rows: &[UserRow]) -> String {
     }
     let header = vec![
         Cell::new("用户", Align::Left),
-        Cell::new("VLESS 代理", Align::Right),
+        Cell::new(&head_vless, Align::Right),
         Cell::new("Hy2 代理", Align::Right),
-        Cell::new("Hy2 客户端", Align::Right),
+        Cell::new(&head_clients, Align::Right),
         Cell::new("来源 IP", Align::Left),
     ];
     Table {
@@ -1752,7 +1789,7 @@ pub fn render(rows: &[UserRow], daemon: bool, live: Option<&Resources>, cert: &C
     let mut out = status_table(rows, daemon, live, cert);
     if daemon {
         out.push_str("\n连接\n");
-        out.push_str(&conn_table(rows));
+        out.push_str(&conn_table(rows, cert));
     }
     out.push_str("\n流量\n");
     out.push_str(&traffic_table(rows));
@@ -1950,18 +1987,47 @@ mod tests {
     }
 
     #[test]
-    fn device_limit_line_roundtrips_and_old_readers_skip_it() {
-        let res = Resources {
-            version: "0.5.0".into(),
-            device_limit: Some(5),
-            ..Resources::default()
-        };
-        let text = encode_reply(&[], &res);
-        assert!(text.contains("\nD\t5\n"));
-        assert_eq!(parse_reply(&text).unwrap(), (vec![], Some(res)));
-        // Without the line (a 0.4.x daemon) nothing is shown.
-        let old = parse_reply("NEXUS-STATS 1\nV\t0.4.2\n").unwrap();
-        assert_eq!(old.1.unwrap().device_limit, None);
+    fn unknown_reply_lines_from_a_newer_daemon_are_skipped() {
+        let rows = sample();
+        let mut text = encode_reply(&rows, &example_resources());
+        text.push_str("X\tfuture\t1\n");
+        text.push_str("Zz\n");
+        assert_eq!(
+            parse_reply(&text).unwrap(),
+            (rows, Some(example_resources()))
+        );
+        // Known line types stay strict.
+        assert!(parse_reply("NEXUS-STATS 1\nU\tonly\n").is_err());
+    }
+
+    #[test]
+    fn daemon_version_ignores_everything_but_header_and_v_line() {
+        assert_eq!(
+            reply_version("NEXUS-STATS 1\nR\t1\nX\tnew\nV\t0.6.0\nU\tbroken\n"),
+            Some("0.6.0".to_string())
+        );
+        assert_eq!(reply_version("NEXUS-STATS 1\n"), Some(String::new()));
+        assert_eq!(reply_version("ERR unknown command\n"), None);
+        assert_eq!(reply_version(""), None);
+    }
+
+    #[test]
+    fn vless_slots_cap_one_user_and_release_on_drop() {
+        let a = UserMeter::new("a");
+        let b = UserMeter::new("b");
+        let s1 = a.try_vless_slot(2).unwrap();
+        let _s2 = a.try_vless_slot(2).unwrap();
+        assert!(
+            a.try_vless_slot(2).is_none(),
+            "third session over a cap of 2"
+        );
+        // Another user is not affected.
+        assert!(b.try_vless_slot(2).is_some());
+        drop(s1);
+        let _s3 = a.try_vless_slot(2).expect("a freed slot is reusable");
+        assert!(a.try_vless_slot(2).is_none());
+        // Lowering the cap below the held count refuses without underflow.
+        assert!(a.try_vless_slot(1).is_none());
     }
 
     #[test]
@@ -2090,7 +2156,6 @@ mod tests {
                     peak: 4,
                 },
             )),
-            device_limit: Some(5),
         }
     }
 
@@ -2100,6 +2165,8 @@ mod tests {
         CertView {
             not_after: example_resources().cert_not_after,
             last: Some(AcmeAttempt::success(1_796_094_720)),
+            vless_per_user: Some(512),
+            hy2_per_user: Some(5),
         }
     }
 
@@ -2114,10 +2181,9 @@ mod tests {
 │ 内存       │ 14.3 MiB（上限 200 MiB，7%）            │
 │ 缓冲池     │ 0 B（上限 96 MiB，0%）                  │
 ├────────────┼─────────────────────────────────────────┤
-│ VLESS 代理 │ 3（上限 1200，0%，峰值 9）              │
+│ VLESS 代理 │ 3（峰值 9）                             │
 │ Hy2 代理   │ 12 个（每客户端上限 1024 TCP、256 UDP） │
-│ Hy2 客户端 │ 2（上限 300，1%，峰值 4）               │
-│ 每用户设备 │ 上限 5 个                               │
+│ Hy2 客户端 │ 2（峰值 4）                             │
 ├────────────┼─────────────────────────────────────────┤
 │ 上行速率   │ 1.2 Mbps（上限 300 Mbps）               │
 │ 下行速率   │ 18.6 Mbps（上限 300 Mbps）              │
@@ -2127,12 +2193,12 @@ mod tests {
 └────────────┴─────────────────────────────────────────┘
 
 连接
-┌─────────┬────────────┬──────────┬────────────┬──────────────────┐
-│ 用户    │ VLESS 代理 │ Hy2 代理 │ Hy2 客户端 │ 来源 IP          │
-├─────────┼────────────┼──────────┼────────────┼──────────────────┤
-│ alice │          0 │       12 │          2 │ 198.51.100.10×12 │
-│ bob   │          0 │        0 │          0 │                  │
-└─────────┴────────────┴──────────┴────────────┴──────────────────┘
+┌─────────┬────────────────────────┬──────────┬──────────────────────┬──────────────────┐
+│ 用户    │ VLESS 代理（上限 512） │ Hy2 代理 │ Hy2 客户端（上限 5） │ 来源 IP          │
+├─────────┼────────────────────────┼──────────┼──────────────────────┼──────────────────┤
+│ alice │                      0 │       12 │                    2 │ 198.51.100.10×12 │
+│ bob   │                      0 │        0 │                    0 │                  │
+└─────────┴────────────────────────┴──────────┴──────────────────────┴──────────────────┘
 
 流量
 ┌─────────┬────────────────────────────────┬────────────────────────────────┐
@@ -2169,6 +2235,29 @@ mod tests {
             render(&user_example(), false, None, &example_cert()),
             stopped
         );
+    }
+
+    #[test]
+    fn caps_are_per_user_in_connection_headers_not_in_the_daemon_rows() {
+        let t = render(
+            &user_example(),
+            true,
+            Some(&example_resources()),
+            &example_cert(),
+        );
+        assert!(t.contains("│ VLESS 代理（上限 512） │"), "{t}");
+        assert!(t.contains("│ Hy2 客户端（上限 5） │"), "{t}");
+        assert!(t.contains("│ VLESS 代理 │ 3（峰值 9）"), "{t}");
+        assert!(t.contains("│ Hy2 客户端 │ 2（峰值 4）"), "{t}");
+        assert!(!t.contains("上限 1200") && !t.contains("上限 300，"), "{t}");
+        // Without database values the headers stay plain.
+        let t = render(
+            &user_example(),
+            true,
+            Some(&example_resources()),
+            &CertView::default(),
+        );
+        assert!(t.contains("│ VLESS 代理 │ Hy2 代理 │ Hy2 客户端 │"), "{t}");
     }
 
     #[test]
@@ -2297,6 +2386,7 @@ mod tests {
         let expired = CertView {
             not_after: Some(1),
             last: None,
+            ..CertView::default()
         };
         let t = head(render(&user_example(), false, None, &expired));
         assert!(t.contains("│ 已过期"), "{t}");
@@ -2372,7 +2462,12 @@ mod tests {
     #[test]
     fn cert_view_reads_the_database_record_or_infers_it() {
         let mut cfg = crate::config::Config::default();
-        assert_eq!(CertView::from_config(&cfg), CertView::default());
+        let caps = CertView {
+            vless_per_user: Some(512),
+            hy2_per_user: Some(5),
+            ..CertView::default()
+        };
+        assert_eq!(CertView::from_config(&cfg), caps);
         // An older database: a certificate but no attempt record. The
         // certificate's issue time is the last successful attempt.
         cfg.certs = vec![vec![1, 2, 3]];

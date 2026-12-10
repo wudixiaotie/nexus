@@ -29,6 +29,10 @@ use crate::quic::Egress;
 
 /// Default number of simultaneous Hy2 client connections per user.
 pub const DEFAULT_LIMIT: u32 = 5;
+/// Default VLESS sessions per user (`vless-sessions`).
+pub const DEFAULT_VLESS_SESSIONS: u32 = 512;
+/// Largest value `nexus config set vless-sessions` accepts.
+pub const MAX_VLESS_SESSIONS: u32 = 65_535;
 /// Largest value `nexus config set hy2-devices` accepts.
 pub const MAX_LIMIT: u32 = 255;
 /// A connection silent for longer than this may be replaced (see above).

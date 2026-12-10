@@ -40,6 +40,8 @@ pub enum Command {
     DelTimezone,
     SetHy2Devices(String),
     DelHy2Devices,
+    SetVlessSessions(String),
+    DelVlessSessions,
     Upgrade(crate::upgrade::Options),
     Version,
 }
@@ -263,6 +265,22 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
         Some("set")
             if matches!(
                 rest.get(2).map(String::as_str),
+                Some("vless-sessions" | "vless_sessions")
+            ) && rest.len() == 4 =>
+        {
+            Ok(Command::SetVlessSessions(rest[3].clone()))
+        }
+        Some("del")
+            if matches!(
+                rest.get(2).map(String::as_str),
+                Some("vless-sessions" | "vless_sessions")
+            ) && rest.len() == 3 =>
+        {
+            Ok(Command::DelVlessSessions)
+        }
+        Some("set")
+            if matches!(
+                rest.get(2).map(String::as_str),
                 Some("hy2-devices" | "hy2_devices")
             ) && rest.len() == 4 =>
         {
@@ -432,6 +450,7 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config set limit KEY VALUE
   nexus config set timezone OFFSET
   nexus config set hy2-devices N
+  nexus config set vless-sessions N
   nexus config add user NAME
   nexus config gen user NAME [--force]
   nexus config gen reality [--force]
@@ -442,6 +461,7 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config del acme-directory
   nexus config del timezone
   nexus config del hy2-devices
+  nexus config del vless-sessions
   nexus config check
   nexus config show [--reveal]
   nexus config -h
@@ -458,6 +478,11 @@ set / add / del
                     的旧连接；心跳正常的连接不会被顶掉，新连接被拒绝（连接关闭，
                     应用错误码 0x107，访问日志 err=device limit）。重启服务生效。
                     del hy2-devices 恢复默认
+  vless-sessions N  每个用户同时在线的 VLESS 会话上限，1 到 65535，默认 512。
+                    超出时新会话被拒绝（不会顶掉旧会话，访问日志
+                    err=session limit N）。stat 里 VLESS 代理的总上限取
+                    用户数乘 N 与内存推导值中较小的一个。重启服务生效。
+                    del vless-sessions 恢复默认
   limit KEY VALUE   覆盖启动时推导的内存参数。KEY：
                       fraction     可用内存百分比，30 或 0.30
                       ceiling      硬顶，默认 200mib
@@ -465,7 +490,7 @@ set / add / del
                       headroom     带宽时延积倍数，默认 2
                       vless-pool   VLESS 一侧上限（字节，可带 kib/mib）
                       quic-pool    QUIC 一侧上限
-                      sessions     总会话数，按 4:1 分给 VLESS 与 Hy2
+                      sessions     VLESS 会话上限（Hy2 客户端上限固定为用户数乘 hy2-devices）
                       quic-window  连接接收窗口
                       stream-window 流接收窗口
                       per-conn     单连接一次读取的字节数
@@ -545,6 +570,19 @@ mod tests {
             .chain(s.split_whitespace())
             .map(str::to_string)
             .collect()
+    }
+
+    #[test]
+    fn vless_sessions_commands_parse() {
+        for key in ["vless-sessions", "vless_sessions"] {
+            let o = Opts::parse(&args(&format!("config set {key} 100"))).unwrap();
+            assert!(matches!(o.cmd, Command::SetVlessSessions(n) if n == "100"));
+            let o = Opts::parse(&args(&format!("config del {key}"))).unwrap();
+            assert!(matches!(o.cmd, Command::DelVlessSessions));
+        }
+        assert!(Opts::parse(&args("config set vless-sessions")).is_err());
+        let o = Opts::parse(&args("config -h")).unwrap();
+        assert!(matches!(o.cmd, Command::Help(t) if t.contains("vless-sessions")));
     }
 
     #[test]
