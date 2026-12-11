@@ -1152,7 +1152,7 @@ async fn relay(
                 if write_is_direct(&pad) {
                     if let Err(e) = write.write_all(&buf.buf()[..n]).await {
                         conn.end(stats::EndBy::from_error(stats::EndBy::ClientErr, &e));
-                        return Err(e.into());
+                        return Err(e);
                     }
                     conn.add_down(n);
                     continue;
@@ -1161,7 +1161,7 @@ async fn relay(
                 let m = pad.wrap_into(&buf.buf()[..n], complete, framed.buf_mut())?;
                 if let Err(e) = write.write_all(&framed.buf()[..m]).await {
                     conn.end(stats::EndBy::from_error(stats::EndBy::ClientErr, &e));
-                    return Err(e.into());
+                    return Err(e);
                 }
                 conn.add_down(n);
                 drop(buf);
@@ -1190,7 +1190,7 @@ async fn relay(
                 pace(&mut down_pacer, &bw, true, n).await;
                 if let Err(e) = write.write_all(&buf.buf()[..n]).await {
                     conn.end(stats::EndBy::from_error(stats::EndBy::ClientErr, &e));
-                    return Err(e.into());
+                    return Err(e);
                 }
                 conn.add_down(n);
                 drop(buf);
