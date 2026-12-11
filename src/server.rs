@@ -973,6 +973,12 @@ async fn connect_out(
         .map(|(s, _)| s)
         .map_err(|(e, a)| (crate::error::Error::from(e), a.map(|a| a.ip())))?;
     let _ = s.set_nodelay(true);
+    // Probes find an origin that vanished without a FIN or RST. There is no
+    // relay idle timeout any more, so this is what frees such a relay.
+    {
+        use std::os::fd::AsRawFd;
+        let _ = udpbuf::keepalive(s.as_raw_fd());
+    }
     Ok(s)
 }
 
@@ -1885,14 +1891,11 @@ async fn relay_quic(
         conn.add_up(first.len() - already);
     }
     let id = stream.id;
-    // Same 300 s idle rule as the VLESS relay (Xray's connIdle).
-    let last = std::sync::atomic::AtomicU64::new(millis());
     let up = async {
         let mut nup = 0usize;
         let mut up_pacer = Pacer::new();
         let mut fin = false;
         while let Some(chunk) = stream.recv.recv().await {
-            last.store(millis(), Ordering::Relaxed);
             if !chunk.data.is_empty() {
                 // H15: Hy2 upload counts against the global up cap. Holding
                 // the chunk here holds QUIC flow-control credit, which is
@@ -1949,7 +1952,6 @@ async fn relay_quic(
                     .await;
                 break;
             }
-            last.store(millis(), Ordering::Relaxed);
             pool.grow_wait(&credit, n).await;
             backlog.add(n);
             egress
@@ -1974,7 +1976,10 @@ async fn relay_quic(
     let both = async { tokio::try_join!(up, down) };
     let (up_res, down_res) = tokio::select! {
         r = both => r?,
-        _ = idle_wait(&last) => return Err(err!("idle timeout")),
+        // No relay idle timeout (0.8.2): a push connection such as mtalk
+        // may stay silent for many minutes. A dead client is caught by the
+        // QUIC idle timeout and `egress.closed()`, an abandoned stream by
+        // STOP_SENDING / RESET_STREAM, and a dead origin by TCP keepalive.
         // The QUIC connection ended (idle timeout, peer close, reset): its
         // task dropped the egress receiver. Without this arm an idle origin
         // kept the relay, and with it the per-connection guards, alive for
