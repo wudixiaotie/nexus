@@ -117,16 +117,22 @@ Payload bytes (up = client to server, down = server to client) are counted per u
 └───────┴────────────┴──────────┴────────────┴───────────────┘
 
 流量
-┌───────┬────────────────────────────────┬────────────────────────────────┐
-│ 用户  │          过去 24 小时          │           过去 30 天           │
-│       ├──────────┬──────────┬──────────┼──────────┬──────────┬──────────┤
-│       │     上行 │     下行 │     合计 │     上行 │     下行 │     合计 │
-├───────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
-│ alice │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │
-│ bob   │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │
-└───────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘
+┌────────────────────┬─────────────────────────────────┬────────────────────────────────┐
+│ 用户               │          过去 24 小时           │           过去 30 天           │
+│                    ├──────────┬──────────┬───────────┼──────────┬──────────┬──────────┤
+│                    │     上行 │     下行 │      合计 │     上行 │     下行 │     合计 │
+├────────────────────┼──────────┼──────────┼───────────┼──────────┼──────────┼──────────┤
+│ alice              │ 18.8 MiB │ 23.5 MiB │  42.3 MiB │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │
+│ bob                │  2.6 KiB │ 15.3 KiB │  17.9 KiB │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │
+├────────────────────┼──────────┼──────────┼───────────┼──────────┼──────────┼──────────┤
+│ 伪装 VLESS (12 次) │  7.2 KiB │ 93.8 KiB │ 101.0 KiB │          │          │          │
+│ 伪装 Hy2 (3 次)    │    480 B │  1.6 KiB │   2.1 KiB │          │          │          │
+└────────────────────┴──────────┴──────────┴───────────┴──────────┴──────────┴──────────┘
   上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
+  伪装 = 没通过认证、被引到伪装页的访问（不计入用户），自守护进程启动起累计
 ```
+
+**Decoy rows (0.9.0).** With the daemon running, the 流量 table ends with two rows below a rule, `伪装 VLESS (N 次)` and `伪装 Hy2 (N 次)`: the traffic that got the decoy page instead of a proxy. They are never part of any user's row or traffic history. The numbers count since the daemon started, are not saved, and sit under the first group of columns (上行 / 下行 / 合计); a note under the table says so. `伪装 VLESS` counts one exchange each time a TCP 443 connection is handed to the decoy site: a wrong or missing SNI, a ClientHello that fails Reality authentication, a replayed Reality ClientHello, and the unrecognized-name alert sent before a certificate exists. Bytes are TLS record bytes on the wire, the ClientHello included. Not counted: connections that never send a valid ClientHello, probes turned away because the per-IP, handshake or decoy slots were full, and the ACME tls-alpn-01 validation. `伪装 Hy2` counts one per HTTP/3 request on UDP 443 that is answered with the decoy page: a wrong password, a source in the `/auth` back-off, a request that is not `/auth`, or an `/auth` that finds the client cap full. Bytes are the HTTP/3 request and the response frames, without QUIC and UDP overhead; the QUIC handshake itself and the 5-second `unauthorized` reply to a Hysteria2 TCP stream sent before login are not counted. The cost is three relaxed atomic adds per decoy exchange and nothing on a proxy path (the TLS record layer keeps one plain byte count per socket read or write). The control-socket reply carries them as a `D` line; older CLIs skip it and an older daemon sends none, so no rows are shown.
 
 Daemon stopped (first table only):
 
@@ -328,10 +334,10 @@ Confirm the binary is static with `file` and `ldd`. An OpenRC example is `deploy
 On a fresh Alpine host that already has an SSH key in `/root/.ssh/authorized_keys` (the usual `reinstall.sh --ssh-port` result):
 
 ```bash
-./deploy/deploy.sh node1 proxy.example.com 100mbit 100mbit
+./deploy/deploy.sh
 ```
 
-The name becomes hostname `vps-node1`, and the domain is given in full as the second argument (it must already resolve to the host). Missing arguments are prompted for on a terminal. The ACME account email is optional: set `NEXUS_ACME_EMAIL` to register one, otherwise no email is stored. Up is client to nexus, down is nexus to client. The script installs the latest GitHub release (`nexus-linux-amd64` or `nexus-linux-arm64`, checked against `SHA256SUMS`), creates the `nexus` user and `/var/lib/nexus` (mode 0700), installs `deploy/nexus.openrc`, and writes the domain, ACME email and directory, bandwidth, Reality key and users only through `nexus config`. The daemon needs at least one user, so give them in `NEXUS_USERS` (space or comma separated, e.g. `NEXUS_USERS="alice bob"`); if it is unset the script asks on a terminal, and without a terminal it stops. No user names are built in. More users can be added later with `nexus config add user NAME` (restart to apply). It is meant for a freshly reinstalled system and has no `--force` option. It then waits for the TLS-ALPN-01 certificate and checks that `https://<domain>/` serves the fallback page.
+The script takes no arguments and asks for six things in order, each prompt with an example: the name (becomes hostname `vps-node1`; e.g. `node1`), the full domain (e.g. `proxy.example.com`; it must already resolve to the host), the up bandwidth (e.g. `100mbit`), the down bandwidth (e.g. `100mbit`), the user names separated by spaces (e.g. `alice bob`; the daemon needs at least one, and no names are built in), and an optional ACME account email (e.g. `admin@example.com`; press Enter to store none). Each answer is checked before anything is changed. It needs a terminal (it reads `/dev/tty` when run through a pipe). More users can be added later with `nexus config add user NAME` (restart to apply). Up is client to nexus, down is nexus to client. The script installs the latest GitHub release (`nexus-linux-amd64` or `nexus-linux-arm64`, checked against `SHA256SUMS`), creates the `nexus` user and `/var/lib/nexus` (mode 0700), installs `deploy/nexus.openrc`, and writes the domain, ACME email and directory, bandwidth, Reality key and users only through `nexus config`. It is meant for a freshly reinstalled system and has no `--force` option. It then waits for the TLS-ALPN-01 certificate and checks that `https://<domain>/` serves the fallback page.
 
 Hysteria2 salamander obfuscation from the previous sing-box setup is not supported. Client links have no `obfs` parameter.
 

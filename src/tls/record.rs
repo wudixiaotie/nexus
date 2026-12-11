@@ -190,6 +190,9 @@ pub struct TlsRead {
     /// ClientHello tail, copied into the raw block on first use.
     prefix: Vec<u8>,
     pool: std::sync::Arc<Pool>,
+    /// Bytes taken off the socket (plus the hello tail handed in), for the
+    /// decoy-page counters. A plain add per socket read.
+    wire: u64,
 }
 
 pub struct TlsWrite {
@@ -199,6 +202,8 @@ pub struct TlsWrite {
     direct: bool,
     pool: std::sync::Arc<Pool>,
     seal: Option<Block>,
+    /// Bytes put on the socket, for the decoy-page counters.
+    wire: u64,
 }
 
 impl TlsRead {
@@ -222,6 +227,7 @@ impl TlsRead {
             hold: None,
             hold_len: 0,
             hold_pos: 0,
+            wire: prefix.len() as u64,
             prefix,
             pool,
         }
@@ -241,6 +247,11 @@ impl TlsRead {
 
     pub fn start_direct(&mut self) {
         self.direct = true;
+    }
+
+    /// Bytes read from the socket so far.
+    pub fn wire_bytes(&self) -> u64 {
+        self.wire
     }
 
     pub fn is_direct(&self) -> bool {
@@ -315,6 +326,7 @@ impl TlsRead {
                 return Ok(self.copy_buffered(dst));
             }
             let n = self.sock.read(dst).await?;
+            self.wire += n as u64;
             self.release_idle();
             return Ok(n);
         }
@@ -555,6 +567,7 @@ impl TlsRead {
                 let start = self.raw_len;
                 let b = self.raw_block.as_mut().unwrap();
                 let n = self.sock.read(&mut b.buf_mut()[start..cap]).await?;
+                self.wire += n as u64;
                 self.raw_len += n;
                 n
             } else {
@@ -563,6 +576,7 @@ impl TlsRead {
                     return Err(err!("record too large"));
                 }
                 let n = self.sock.read(&mut self.spill[start..start + need]).await?;
+                self.wire += n as u64;
                 self.spill_len += n;
                 n
             };
@@ -667,6 +681,7 @@ impl TlsWrite {
             direct: false,
             pool,
             seal: None,
+            wire: 0,
         }
     }
 
@@ -679,9 +694,20 @@ impl TlsWrite {
         self.direct = true;
     }
 
+    /// Bytes put on the socket so far, plus any `add_wire` from before this
+    /// writer existed (the plaintext ServerHello).
+    pub fn wire_bytes(&self) -> u64 {
+        self.wire
+    }
+
+    pub fn add_wire(&mut self, n: usize) {
+        self.wire += n as u64;
+    }
+
     pub async fn write_all(&mut self, data: &[u8]) -> Result<()> {
         if self.direct {
             self.sock.write_all(data).await?;
+            self.wire += data.len() as u64;
             return Ok(());
         }
         if self.seal.is_none() {
@@ -704,6 +730,7 @@ impl TlsWrite {
             self.seq += 1;
             let seal = self.seal.as_ref().unwrap();
             self.sock.write_all(&seal.buf()[..rec_len]).await?;
+            self.wire += rec_len as u64;
             off += n;
         }
         // Idle writers hold no seal block.
@@ -724,6 +751,7 @@ impl TlsWrite {
         let (bytes, seq) = seal_records_padded(&self.keys, self.seq, 0x16, messages, target)?;
         self.seq = seq;
         self.sock.write_all(&bytes).await?;
+        self.wire += bytes.len() as u64;
         Ok(())
     }
 
@@ -740,7 +768,9 @@ impl TlsWrite {
             let mut rec = Vec::with_capacity(5 + 3 + 16);
             if seal_record(&self.keys, self.seq, 0x15, &[1, 0], &mut rec).is_ok() {
                 self.seq += 1;
-                let _ = self.sock.write_all(&rec).await;
+                if self.sock.write_all(&rec).await.is_ok() {
+                    self.wire += rec.len() as u64;
+                }
             }
         }
         let _ = self.sock.shutdown().await;
@@ -882,5 +912,45 @@ mod tests {
             .unwrap();
         let mut buf = [0u8; 8];
         assert!(r.read_into(&mut buf).await.is_err());
+    }
+
+    /// The decoy counters rely on both ends counting the same bytes: what a
+    /// writer puts on the socket is what the reader takes off it.
+    #[tokio::test]
+    async fn wire_counters_match_between_writer_and_reader() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let ap = TrafficKeys::from_secret([2u8; 32], false).unwrap();
+        let ap2 = TrafficKeys::from_secret([2u8; 32], false).unwrap();
+        let writer = tokio::spawn(async move {
+            let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (_rh, wh) = s.into_split();
+            let mut w = TlsWrite::new(wh, ap, Pool::new(256 * 1024));
+            w.add_wire(11);
+            w.write_all(&vec![9u8; 40_000]).await.unwrap();
+            w.close().await;
+            w.wire_bytes()
+        });
+        let (s, _) = l.accept().await.unwrap();
+        let (rh, _wh) = s.into_split();
+        let mut r = TlsRead::new(rh, ap2, Vec::new(), Pool::new(256 * 1024));
+        r.install_keys(TrafficKeys::from_secret([2u8; 32], false).unwrap())
+            .unwrap();
+        let mut buf = vec![0u8; 16384];
+        let mut total = 0;
+        loop {
+            let n = r.read_into(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        assert_eq!(total, 40_000);
+        let sent = writer.await.unwrap();
+        // Every record adds a 5-byte header, a 1-byte content type and a
+        // 16-byte tag (22 bytes); the close_notify record carries 2 bytes.
+        let overhead = sent - 11 - 40_000 - 24;
+        assert!(overhead >= 3 * 22 && overhead % 22 == 0, "{sent}");
+        assert_eq!(r.wire_bytes(), sent - 11);
     }
 }

@@ -788,6 +788,12 @@ async fn serve_fallback(
     hello: ClientHello,
     shared: Arc<Shared>,
 ) -> Result<()> {
+    // `伪装 VLESS`: one count per decoy exchange, here and nowhere else, so
+    // a probe is never counted twice. Bytes are TLS record bytes on the
+    // wire, the ClientHello included; added when the guard drops, so a
+    // deadline or an error keeps what was exchanged.
+    let mut tally = shared.stats.decoy_vless.begin();
+    tally.up = 5 + hello.raw.len() as u64;
     if shared.has_cert().await {
         let snap = shared
             .cert
@@ -802,7 +808,7 @@ async fn serve_fallback(
         };
         let chosen = fallback_alpn(&hello);
         let target = pad_target(&shared, &hello).await;
-        let (r, w) = finish_tls(
+        let (mut r, mut w) = finish_tls(
             sock,
             prefix,
             &hello,
@@ -817,12 +823,16 @@ async fn serve_fallback(
         } else {
             b"http/1.1".as_slice()
         };
-        return serve_page(speak, r, w).await;
+        let res = serve_page(speak, &mut r, &mut w).await;
+        tally.up += r.wire_bytes();
+        tally.down += w.wire_bytes();
+        return res;
     }
     // No certificate yet (before ACME): refuse the way a TLS server with
     // no matching vhost does (M4).
     let mut sock = sock;
     clienthello::send_alert(&mut sock, clienthello::ALERT_UNRECOGNIZED_NAME).await;
+    tally.down += clienthello::alert_record(clienthello::ALERT_UNRECOGNIZED_NAME).len() as u64;
     Ok(())
 }
 
@@ -873,8 +883,9 @@ async fn finish_tls(
         .unwrap_or(flight.handshake_flight.len())
         .max(flight.handshake_flight.len());
     let (rh, mut wh) = sock.into_split();
-    write_plain(&mut wh, &flight.server_hello).await?;
+    let plain = write_plain(&mut wh, &flight.server_hello).await?;
     let mut w = TlsWrite::new(wh, flight.server_hs, Arc::clone(&pool));
+    w.add_wire(plain);
     w.write_handshake_flight_padded(&flight.handshake_flight, target)
         .await?;
     let mut r = TlsRead::new(rh, flight.client_hs, prefix, pool);
@@ -885,8 +896,9 @@ async fn finish_tls(
     Ok((r, w))
 }
 
-async fn write_plain(sock: &mut OwnedWriteHalf, msg: &[u8]) -> Result<()> {
+async fn write_plain(sock: &mut OwnedWriteHalf, msg: &[u8]) -> Result<usize> {
     let mut off = 0;
+    let mut wire = 0;
     while off < msg.len() {
         let n = (msg.len() - off).min(16384);
         let mut rec = Vec::with_capacity(5 + n);
@@ -895,9 +907,10 @@ async fn write_plain(sock: &mut OwnedWriteHalf, msg: &[u8]) -> Result<()> {
         rec.extend_from_slice(&(n as u16).to_be_bytes());
         rec.extend_from_slice(&msg[off..off + n]);
         sock.write_all(&rec).await?;
+        wire += rec.len();
         off += n;
     }
-    Ok(())
+    Ok(wire)
 }
 
 async fn vless_session(
@@ -1252,7 +1265,7 @@ fn millis() -> u64 {
     util::mono_ms()
 }
 
-async fn serve_page(alpn: &[u8], mut read: TlsRead, mut write: TlsWrite) -> Result<()> {
+async fn serve_page(alpn: &[u8], read: &mut TlsRead, write: &mut TlsWrite) -> Result<()> {
     if alpn == b"h2" {
         let mut got = Vec::new();
         while got.len() < 24 {
@@ -1893,19 +1906,40 @@ async fn hy2_bidi(
                         .await
                         .ok();
                 } else {
-                    serve_h3_page(&egress, stream.id).await?;
+                    serve_h3_page(
+                        &egress,
+                        stream.id,
+                        &shared.stats.decoy_hy2,
+                        buf.len() as u64,
+                    )
+                    .await?;
                 }
             }
         }
     } else {
-        serve_h3_page(&egress, stream.id).await?;
+        serve_h3_page(
+            &egress,
+            stream.id,
+            &shared.stats.decoy_hy2,
+            buf.len() as u64,
+        )
+        .await?;
     }
     Ok(())
 }
 
 /// The decoy answer to any request that is not a successful /auth: the
 /// same 200 page the TCP fallback serves (M5), like hysteria's masquerade.
-async fn serve_h3_page(egress: &tokio::sync::mpsc::Sender<Egress>, id: u64) -> Result<()> {
+///
+/// `伪装 Hy2`: counted here, once per decoy answer, after it is queued. The
+/// bytes are the HTTP/3 request the client sent and the response frames
+/// (QUIC and UDP overhead excluded).
+async fn serve_h3_page(
+    egress: &tokio::sync::mpsc::Sender<Egress>,
+    id: u64,
+    decoy: &crate::stats::DecoyMeter,
+    request_bytes: u64,
+) -> Result<()> {
     let hdr = crate::h3::headers_frame(&[
         (b":status", b"200"),
         (b"content-type", b"text/html; charset=utf-8"),
@@ -1914,6 +1948,7 @@ async fn serve_h3_page(egress: &tokio::sync::mpsc::Sender<Egress>, id: u64) -> R
     let data = crate::h3::data_frame(PAGE);
     let mut body = hdr;
     body.extend(data);
+    let sent = body.len() as u64;
     egress
         .send(Egress::Stream {
             id,
@@ -1922,6 +1957,7 @@ async fn serve_h3_page(egress: &tokio::sync::mpsc::Sender<Egress>, id: u64) -> R
         })
         .await
         .map_err(|_| err!("egress"))?;
+    decoy.add(request_bytes, sent);
     Ok(())
 }
 
@@ -2109,6 +2145,89 @@ mod tests {
         assert_ne!(ip_key(a), ip_key(c));
         let m: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
         assert_eq!(ip_key(m), "192.0.2.7".parse::<IpAddr>().unwrap());
+    }
+
+    fn decoy_test_shared(name: &str) -> Arc<Shared> {
+        let dir = std::env::temp_dir().join(format!("nexus-decoy-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = crate::cli::Opts::parse(&[
+            "nexus".to_string(),
+            "--db".to_string(),
+            dir.join("nexus.db").display().to_string(),
+        ])
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.domain = "proxy.example.com".into();
+        cfg.limits.bw_up = Some(12_500_000);
+        cfg.limits.bw_down = Some(12_500_000);
+        cfg.reality_sk = Some([7u8; 32]);
+        cfg.short_id = Some([1u8; 8]);
+        Arc::new(Shared::from_config(opts, cfg).unwrap())
+    }
+
+    /// `伪装 VLESS`: a probe with the wrong SNI is answered with the decoy
+    /// (no certificate yet: an unrecognized_name alert). One count, the
+    /// ClientHello record up, the alert down, nothing on the user meters.
+    #[tokio::test]
+    async fn vless_decoy_counts_one_exchange_with_wire_bytes() {
+        use tokio::io::AsyncWriteExt;
+        let shared = decoy_test_shared("vless");
+        let hello = crate::tls::clienthello::build_client_hello(
+            &[3u8; 32],
+            &[4u8; 32],
+            &[5u8; 32],
+            "not-our-domain.example",
+            &[b"h2"],
+            None,
+        );
+        let mut wire = vec![0x16, 3, 1];
+        wire.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&hello);
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(&wire).await.unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let (sock, peer) = l.accept().await.unwrap();
+        handle_tcp(sock, peer, Arc::clone(&shared)).await.unwrap();
+        let got = client.await.unwrap();
+        let d = shared.stats.decoy_vless.load();
+        assert_eq!(d.count, 1);
+        assert_eq!(d.up, 5 + hello.len() as u64);
+        assert_eq!(d.down, got.len() as u64, "the alert record");
+        assert_eq!(
+            shared.stats.decoy_hy2.load(),
+            crate::stats::DecoyUse::default()
+        );
+        // Nobody's traffic: the history has no user row for it.
+        assert!(shared.stats.snapshot(util::now_unix()).is_empty());
+    }
+
+    /// `伪装 Hy2`: each decoy answer counts once, with the request bytes up
+    /// and the queued response bytes down; a closed connection counts nothing.
+    #[tokio::test]
+    async fn hy2_decoy_counts_each_answer_with_its_bytes() {
+        let meter = crate::stats::DecoyMeter::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        serve_h3_page(&tx, 0, &meter, 77).await.unwrap();
+        let sent = match rx.recv().await.unwrap() {
+            Egress::Stream { data, fin, .. } => {
+                assert!(fin);
+                data.len() as u64
+            }
+            _ => panic!("expected a stream write"),
+        };
+        serve_h3_page(&tx, 4, &meter, 23).await.unwrap();
+        let _ = rx.recv().await.unwrap();
+        let d = meter.load();
+        assert_eq!((d.count, d.up, d.down), (2, 100, sent * 2));
+        drop(rx);
+        assert!(serve_h3_page(&tx, 8, &meter, 5).await.is_err());
+        assert_eq!(meter.load().count, 2, "a failed answer is not counted");
     }
 
     /// A refused device is a successful login, not a failed one: the order in

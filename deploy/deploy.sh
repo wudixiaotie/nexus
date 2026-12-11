@@ -3,14 +3,11 @@
 # 只面向刚用 reinstall.sh 重装好的 Alpine：不做旧安装的迁移或修复。
 # 可以单独下载运行，此时 nexus.openrc 从最新 release 的 tag 下载。
 #
-# 用法: sh deploy.sh <名字> <域名> <上行带宽> <下行带宽>
-# 例如: ./deploy.sh node1 proxy.example.com 100mbit 100mbit
-# 主机名 vps-<名字>；<域名> 是完整域名，须已解析到本机。
-# 缺少的参数在终端里会逐项询问。
-# ACME 账户邮箱可选：设置环境变量 NEXUS_ACME_EMAIL 才会写入，否则不登记邮箱。
-# 用户：nexus 至少需要一个用户才能启动。用环境变量 NEXUS_USERS 给出（空格或逗号分隔，
-# 例如 NEXUS_USERS="alice bob"）；没给且在终端里运行时会询问。之后可用
-# nexus config add user <名字> 再添加。
+# 用法: sh deploy.sh
+# 没有命令行参数，脚本在终端里依次询问，每一项都带格式示例：
+#   名字（主机名 vps-<名字>）、完整域名（须已解析到本机）、上行带宽、下行带宽、
+#   用户名（至少一个，多个用空格分隔）、ACME 邮箱（可选，直接回车跳过）。
+# nexus 至少需要一个用户才能启动；之后可用 nexus config add user <名字> 再添加。
 # 带宽是整台机器的上限：上行是客户端到 nexus，下行是 nexus 到客户端。
 # 整数单位是字节/秒；kbit / mbit / gbit（以及 kbps / mbps / gbps）是十进制比特/秒。
 # SSH 端口由 reinstall.sh 配好，本脚本自动检测。
@@ -41,46 +38,35 @@ require_listen() {
     echo "   [通过] ${proto}/${port} 正在监听"
 }
 
-USAGE="用法: sh $0 <名字> <域名> <上行带宽> <下行带宽>"
-VPS_NAME=""
-DOMAIN=""
-BW_UP=""
-BW_DOWN=""
-for arg in "$@"; do
-    case "$arg" in
-        -*) die "未知参数 ${arg}" ;;
-        *)
-            if [ -z "$VPS_NAME" ]; then
-                VPS_NAME="$arg"
-            elif [ -z "$DOMAIN" ]; then
-                DOMAIN="$arg"
-            elif [ -z "$BW_UP" ]; then
-                BW_UP="$arg"
-            elif [ -z "$BW_DOWN" ]; then
-                BW_DOWN="$arg"
-            else
-                die "多余参数 ${arg}"
-            fi
-            ;;
-    esac
-done
+[ "$#" -eq 0 ] || die "本脚本不接受参数，直接运行 sh $0，按提示逐项输入"
 
-# 缺少的参数：在终端里询问，否则报用法。
+# 逐项在终端里询问；没有终端（例如管道运行）时从 /dev/tty 读。
 ask() {
     # ask <变量名> <提示>
     if [ -t 0 ]; then
         printf "%s: " "$2"
         read -r reply || reply=""
-        eval "$1=\$reply"
+    elif [ -r /dev/tty ]; then
+        printf "%s: " "$2" >/dev/tty
+        read -r reply </dev/tty || reply=""
+    else
+        die "需要在终端里运行，按提示逐项输入"
     fi
+    eval "$1=\$reply"
 }
-[ -n "$VPS_NAME" ] || ask VPS_NAME "名字 (例如 node1)"
-[ -n "$DOMAIN" ] || ask DOMAIN "完整域名 (例如 proxy.example.com)"
-[ -n "$BW_UP" ] || ask BW_UP "上行带宽 (例如 100mbit)"
-[ -n "$BW_DOWN" ] || ask BW_DOWN "下行带宽 (例如 100mbit)"
-if [ -z "$VPS_NAME" ] || [ -z "$DOMAIN" ] || [ -z "$BW_UP" ] || [ -z "$BW_DOWN" ]; then
-    die "$USAGE"
-fi
+need() {
+    [ -n "$1" ] || die "$2不能为空"
+}
+ask VPS_NAME "1/6 名字，将作为主机名 vps-<名字> (例如 node1)"
+need "$VPS_NAME" "名字"
+ask DOMAIN "2/6 完整域名，须已解析到本机 (例如 proxy.example.com)"
+need "$DOMAIN" "域名"
+ask BW_UP "3/6 上行带宽，客户端到 nexus (例如 100mbit)"
+need "$BW_UP" "上行带宽"
+ask BW_DOWN "4/6 下行带宽，nexus 到客户端 (例如 100mbit)"
+need "$BW_DOWN" "下行带宽"
+ask USERS "5/6 用户名，多个用空格分隔 (例如 alice bob)"
+ask ACME_EMAIL "6/6 ACME 邮箱，可选，直接回车跳过 (例如 admin@example.com)"
 
 echo "$VPS_NAME" | grep -qE '^[a-z0-9]([a-z0-9-]{0,20}[a-z0-9])?$' || die "名字只能是小写字母、数字和连字符"
 
@@ -91,20 +77,16 @@ echo "$DOMAIN" | grep -qE '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'
 [ "${#DOMAIN}" -le 253 ] || die "域名太长: ${DOMAIN}"
 
 # 用户名：与 nexus 的规则一致（字母、数字、下划线、连字符，最长 32 个字符）。
-USERS="${NEXUS_USERS:-}"
-if [ -z "$USERS" ]; then
-    ask USERS "用户名，多个用空格分隔 (例如 alice bob)"
-fi
 USERS=$(printf '%s' "$USERS" | tr ',' ' ')
-[ -n "$(printf '%s' "$USERS" | tr -d ' \t')" ] || die "至少需要一个用户: NEXUS_USERS=\"alice\" sh $0 ..."
+[ -n "$(printf '%s' "$USERS" | tr -d ' \t')" ] || die "至少需要一个用户名 (例如 alice bob)"
 for u in $USERS; do
     echo "$u" | grep -qE '^[A-Za-z0-9_-]{1,32}$' || die "用户名不合法: ${u}（字母、数字、下划线、连字符，最长 32 个字符）"
 done
 
-ACME_EMAIL="${NEXUS_ACME_EMAIL:-}"
+# ACME 邮箱可选：留空就不登记邮箱。
 if [ -n "$ACME_EMAIL" ]; then
     echo "$ACME_EMAIL" | grep -qE '^[^@[:space:]"\\]+@[^@[:space:]"\\]+\.[^@[:space:]"\\]+$' \
-        || die "NEXUS_ACME_EMAIL 格式不对"
+        || die "ACME 邮箱格式不对: ${ACME_EMAIL} (例如 admin@example.com)"
 fi
 
 SSH_PORT=$(grep -E '^Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config.d/01-port.conf 2>/dev/null | awk '{print $2}')

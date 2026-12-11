@@ -729,6 +729,69 @@ pub struct Stats {
     /// Monotonic payload totals over all users, for the real-time rate.
     rate: Mutex<RateWindow>,
     sources: Mutex<Option<ResourceSources>>,
+    /// Decoy-page exchanges (`伪装 VLESS` over TCP 443, `伪装 Hy2` over
+    /// UDP 443) since the daemon started. Kept apart from every user.
+    pub decoy_vless: DecoyMeter,
+    pub decoy_hy2: DecoyMeter,
+}
+
+/// Exchanges that were answered with the decoy page instead of proxied:
+/// a count and the bytes each way. Three relaxed atomic adds per exchange,
+/// none on a proxy path.
+#[derive(Default)]
+pub struct DecoyMeter {
+    n: AtomicU64,
+    up: AtomicU64,
+    down: AtomicU64,
+}
+
+/// A snapshot of one [`DecoyMeter`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecoyUse {
+    pub count: u64,
+    pub up: u64,
+    pub down: u64,
+}
+
+impl DecoyMeter {
+    /// One finished exchange.
+    pub fn add(&self, up: u64, down: u64) {
+        self.n.fetch_add(1, Ordering::Relaxed);
+        self.up.fetch_add(up, Ordering::Relaxed);
+        self.down.fetch_add(down, Ordering::Relaxed);
+    }
+
+    /// Count the exchange now and its bytes when the guard drops, so an
+    /// exchange cut short by a deadline or an error still shows up.
+    pub fn begin(&self) -> DecoyGuard<'_> {
+        self.n.fetch_add(1, Ordering::Relaxed);
+        DecoyGuard {
+            meter: self,
+            up: 0,
+            down: 0,
+        }
+    }
+
+    pub fn load(&self) -> DecoyUse {
+        DecoyUse {
+            count: self.n.load(Ordering::Relaxed),
+            up: self.up.load(Ordering::Relaxed),
+            down: self.down.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub struct DecoyGuard<'a> {
+    meter: &'a DecoyMeter,
+    pub up: u64,
+    pub down: u64,
+}
+
+impl Drop for DecoyGuard<'_> {
+    fn drop(&mut self) {
+        self.meter.up.fetch_add(self.up, Ordering::Relaxed);
+        self.meter.down.fetch_add(self.down, Ordering::Relaxed);
+    }
 }
 
 /// Where the daemon's resource summary comes from.
@@ -851,6 +914,8 @@ impl Stats {
             dirty: AtomicBool::new(false),
             rate: Mutex::new(RateWindow::default()),
             sources: Mutex::new(None),
+            decoy_vless: DecoyMeter::default(),
+            decoy_hy2: DecoyMeter::default(),
         }
     }
 
@@ -873,6 +938,7 @@ impl Stats {
             version: env!("CARGO_PKG_VERSION").to_string(),
             rss,
             heap: Some(heapcount::live_bytes() as u64),
+            decoy: Some((self.decoy_vless.load(), self.decoy_hy2.load())),
             rate_up,
             rate_down,
             ..Resources::default()
@@ -1171,6 +1237,13 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
     if let Some(h) = res.heap {
         s.push_str(&format!("M\t{h}\n"));
     }
+    // v0.9.0: decoy-page counters, again a line of their own.
+    if let Some((v, h)) = res.decoy {
+        s.push_str(&format!(
+            "D\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            v.count, v.up, v.down, h.count, h.up, h.down
+        ));
+    }
     s
 }
 
@@ -1207,6 +1280,7 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                 bw_down: num(f[8])?,
                 cert_not_after: opt(f[9])?,
                 heap: None,
+                decoy: None,
                 caps: if f.len() >= 16 {
                     let n = |i: usize| num(f[i]);
                     Some((
@@ -1242,6 +1316,19 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
         if f.len() == 2 && f[0] == "M" {
             if let (Ok(h), Some(r)) = (num(f[1]), res.as_mut()) {
                 r.heap = Some(h);
+            }
+            continue;
+        }
+        if f.len() == 7 && f[0] == "D" {
+            if let Some(r) = res.as_mut() {
+                let d = |i: usize| -> Result<DecoyUse> {
+                    Ok(DecoyUse {
+                        count: num(f[i])?,
+                        up: num(f[i + 1])?,
+                        down: num(f[i + 2])?,
+                    })
+                };
+                r.decoy = Some((d(1)?, d(4)?));
             }
             continue;
         }
@@ -1711,6 +1798,9 @@ pub struct Resources {
     /// Heap bytes the program holds (live allocations), from the counting
     /// allocator. `None` from a daemon older than 0.8.0.
     pub heap: Option<u64>,
+    /// Decoy-page counters (VLESS, Hy2) since the daemon started, the `D`
+    /// line. `None` from a daemon older than 0.9.0.
+    pub decoy: Option<(DecoyUse, DecoyUse)>,
 }
 
 /// What `nexus stat` shows about the certificate, read from the database
@@ -2073,7 +2163,7 @@ fn conn_table(rows: &[UserRow], cert: &CertView) -> String {
     .render()
 }
 
-fn traffic_table(rows: &[UserRow]) -> String {
+fn traffic_table(rows: &[UserRow], decoy: Option<&(DecoyUse, DecoyUse)>) -> String {
     let names: Vec<String> = rows.iter().map(display_name).collect();
     let cells: Vec<[String; 6]> = rows
         .iter()
@@ -2088,9 +2178,34 @@ fn traffic_table(rows: &[UserRow]) -> String {
             ]
         })
         .collect();
-    let mut w = vec![col_width(&["用户"], &names)];
+    // Decoy rows sit under the same columns, below a rule, and never feed a
+    // user row. They count since the daemon started, so only the first
+    // three number columns carry values (see the note under the table).
+    let decoy_rows: Vec<(String, [String; 3])> = decoy
+        .map(|(v, h)| {
+            [("VLESS", v), ("Hy2", h)]
+                .into_iter()
+                .map(|(label, d)| {
+                    (
+                        format!("伪装 {label} ({} 次)", d.count),
+                        [
+                            human(d.up),
+                            human(d.down),
+                            human(d.up.saturating_add(d.down)),
+                        ],
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut label_col = names.clone();
+    label_col.extend(decoy_rows.iter().map(|(l, _)| l.clone()));
+    let mut w = vec![col_width(&["用户"], &label_col)];
     for i in 0..6 {
-        let col: Vec<String> = cells.iter().map(|c| c[i].clone()).collect();
+        let mut col: Vec<String> = cells.iter().map(|c| c[i].clone()).collect();
+        if i < 3 {
+            col.extend(decoy_rows.iter().map(|(_, c)| c[i].clone()));
+        }
         w.push(col_width(&["上行", "下行", "合计"][i % 3..i % 3 + 1], &col).max(6));
     }
     // Each group header spans three columns; its text area is the sum of
@@ -2134,16 +2249,32 @@ fn traffic_table(rows: &[UserRow]) -> String {
     let mut top_down = outer_and(n, &[4]);
     top_down[1] = true;
     let mid_up = outer_and(n, &[1, 4]);
-    let borders = vec![
+    let mut borders = vec![
         (all(n, false), top_down, vec![true; n]),
         (mid_up, all(n, true), mid_seg),
         (all(n, true), all(n, true), vec![true; n]),
-        (all(n, true), all(n, false), vec![true; n]),
     ];
+    let mut groups = vec![vec![group], vec![sub], body];
+    if !decoy_rows.is_empty() {
+        let mut d = Vec::new();
+        for (label, c) in &decoy_rows {
+            let mut r = vec![Cell::new(label, Align::Left)];
+            for v in c {
+                r.push(Cell::new(v, Align::Right));
+            }
+            for _ in 0..3 {
+                r.push(Cell::new("", Align::Right));
+            }
+            d.push(r);
+        }
+        borders.push((all(n, true), all(n, true), vec![true; n]));
+        groups.push(d);
+    }
+    borders.push((all(n, true), all(n, false), vec![true; n]));
     Table {
         w,
         borders,
-        rows: vec![vec![group], vec![sub], body],
+        rows: groups,
     }
     .render()
 }
@@ -2155,8 +2286,14 @@ pub fn render(rows: &[UserRow], daemon: bool, live: Option<&Resources>, cert: &C
         out.push_str(&conn_table(rows, cert));
     }
     out.push_str("\n流量\n");
-    out.push_str(&traffic_table(rows));
+    let decoy = live.filter(|_| daemon).and_then(|r| r.decoy.as_ref());
+    out.push_str(&traffic_table(rows, decoy));
     out.push_str("  上行 = 客户端 → 服务器，下行 = 服务器 → 客户端\n");
+    if decoy.is_some() {
+        out.push_str(
+            "  伪装 = 没通过认证、被引到伪装页的访问（不计入用户），自守护进程启动起累计\n",
+        );
+    }
     out
 }
 
@@ -2580,6 +2717,18 @@ mod tests {
         Resources {
             rss: Some(14 * 1024 * 1024 + 3 * 1024 * 1024 / 10),
             heap: Some(3 * 1024 * 1024 + 1024 * 1024 / 10),
+            decoy: Some((
+                DecoyUse {
+                    count: 12,
+                    up: 7_400,
+                    down: 96_000,
+                },
+                DecoyUse {
+                    count: 3,
+                    up: 480,
+                    down: 1_650,
+                },
+            )),
             ceiling: 200 * 1024 * 1024,
             pool_used: 0,
             pool_budget: 96 * 1024 * 1024,
@@ -2650,15 +2799,19 @@ mod tests {
 └───────┴────────────┴──────────┴────────────┴───────────────┘
 
 流量
-┌───────┬────────────────────────────────┬────────────────────────────────┐
-│ 用户  │          过去 24 小时          │           过去 30 天           │
-│       ├──────────┬──────────┬──────────┼──────────┬──────────┬──────────┤
-│       │     上行 │     下行 │     合计 │     上行 │     下行 │     合计 │
-├───────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
-│ alice │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │
-│ bob   │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │
-└───────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘
+┌────────────────────┬─────────────────────────────────┬────────────────────────────────┐
+│ 用户               │          过去 24 小时           │           过去 30 天           │
+│                    ├──────────┬──────────┬───────────┼──────────┬──────────┬──────────┤
+│                    │     上行 │     下行 │      合计 │     上行 │     下行 │     合计 │
+├────────────────────┼──────────┼──────────┼───────────┼──────────┼──────────┼──────────┤
+│ alice              │ 18.8 MiB │ 23.5 MiB │  42.3 MiB │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │
+│ bob                │  2.6 KiB │ 15.3 KiB │  17.9 KiB │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │
+├────────────────────┼──────────┼──────────┼───────────┼──────────┼──────────┼──────────┤
+│ 伪装 VLESS (12 次) │  7.2 KiB │ 93.8 KiB │ 101.0 KiB │          │          │          │
+│ 伪装 Hy2 (3 次)    │    480 B │  1.6 KiB │   2.1 KiB │          │          │          │
+└────────────────────┴──────────┴──────────┴───────────┴──────────┴──────────┴──────────┘
   上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
+  伪装 = 没通过认证、被引到伪装页的访问（不计入用户），自守护进程启动起累计
 ";
         assert_eq!(
             render(
@@ -2679,7 +2832,18 @@ mod tests {
 └──────────┴────────────────────────────┘
 "
         .to_string()
-            + &running[running.find("\n流量\n").unwrap()..];
+            + "
+流量
+┌───────┬────────────────────────────────┬────────────────────────────────┐
+│ 用户  │          过去 24 小时          │           过去 30 天           │
+│       ├──────────┬──────────┬──────────┼──────────┬──────────┬──────────┤
+│       │     上行 │     下行 │     合计 │     上行 │     下行 │     合计 │
+├───────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+│ alice │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │
+│ bob   │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │
+└───────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘
+  上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
+";
         assert_eq!(
             render(&user_example(), false, None, &example_cert()),
             stopped
@@ -3500,5 +3664,151 @@ mod end_by_tests {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c == b'-'));
         }
+    }
+}
+
+#[cfg(test)]
+mod decoy_tests {
+    use super::*;
+
+    fn rows() -> Vec<UserRow> {
+        vec![
+            UserRow {
+                name: "alice".into(),
+                current: true,
+                vless: 0,
+                hy2: 0,
+                ips: Vec::new(),
+                hy2_clients: 0,
+                h24: (1024, 2048),
+                d30: (4096, 8192),
+            },
+            UserRow {
+                name: "bob".into(),
+                current: true,
+                vless: 0,
+                hy2: 0,
+                ips: Vec::new(),
+                hy2_clients: 0,
+                h24: (0, 0),
+                d30: (0, 0),
+            },
+        ]
+    }
+
+    fn decoy() -> (DecoyUse, DecoyUse) {
+        (
+            DecoyUse {
+                count: 12,
+                up: 6 * 1024,
+                down: 90 * 1024,
+            },
+            DecoyUse {
+                count: 3,
+                up: 300,
+                down: 1500,
+            },
+        )
+    }
+
+    #[test]
+    fn meter_counts_once_per_exchange_and_the_guard_adds_bytes_on_drop() {
+        let m = DecoyMeter::default();
+        m.add(10, 20);
+        {
+            let mut g = m.begin();
+            assert_eq!(m.load().count, 2, "counted when it starts");
+            g.up = 5;
+            g.down = 7;
+            assert_eq!(m.load().up, 10, "bytes land at drop");
+        }
+        assert_eq!(
+            m.load(),
+            DecoyUse {
+                count: 2,
+                up: 15,
+                down: 27
+            }
+        );
+    }
+
+    #[test]
+    fn reply_carries_the_decoy_line_and_old_readers_skip_it() {
+        let res = Resources {
+            decoy: Some(decoy()),
+            ceiling: 1,
+            ..Resources::default()
+        };
+        let text = encode_reply(&rows(), &res);
+        assert!(
+            text.contains("\nD\t12\t6144\t92160\t3\t300\t1500\n"),
+            "{text}"
+        );
+        let (_, got) = parse_reply(&text).unwrap();
+        assert_eq!(got.unwrap().decoy, Some(decoy()));
+        // A reply without the line (an older daemon) has no decoy rows.
+        let old: String = text
+            .lines()
+            .filter(|l| !l.starts_with("D\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(parse_reply(&old).unwrap().1.unwrap().decoy, None);
+    }
+
+    #[test]
+    fn decoy_rows_line_up_under_the_traffic_columns_and_stay_out_of_users() {
+        let d = decoy();
+        let with = traffic_table(&rows(), Some(&d));
+        let without = traffic_table(&rows(), None);
+        // Every line of the table is the same display width, CJK included.
+        let widths: Vec<usize> = with.lines().filter(|l| !l.is_empty()).map(dw).collect();
+        assert!(widths.windows(2).all(|w| w[0] == w[1]), "{with}");
+        // The two rows sit below a rule, under the 上行 / 下行 / 合计 columns.
+        assert!(with.contains("伪装 VLESS (12 次)"), "{with}");
+        assert!(with.contains("伪装 Hy2 (3 次)"), "{with}");
+        let lines: Vec<&str> = with.lines().collect();
+        let v = lines.iter().position(|l| l.contains("伪装 VLESS")).unwrap();
+        assert!(
+            lines[v - 1].starts_with('├') && lines[v - 1].contains('┼'),
+            "{with}"
+        );
+        assert!(
+            lines[v].contains("6.0 KiB")
+                && lines[v].contains("90.0 KiB")
+                && lines[v].contains("96.0 KiB"),
+            "{with}"
+        );
+        assert!(
+            lines[v + 1].contains("300 B")
+                && lines[v + 1].contains("1.5 KiB")
+                && lines[v + 1].contains("1.8 KiB"),
+            "{with}"
+        );
+        // The user rows are byte-for-byte what they were without decoy.
+        for name in ["alice", "bob"] {
+            let a = with.lines().find(|l| l.contains(name)).unwrap();
+            let b = without.lines().find(|l| l.contains(name)).unwrap();
+            assert_eq!(a.split('│').nth(2), b.split('│').nth(2), "{name}");
+        }
+        assert!(!without.contains("伪装"));
+        // The decoy bytes appear on the decoy rows only: a number of alice's
+        // is not their sum.
+        assert_eq!(with.matches("96.0 KiB").count(), 1, "{with}");
+    }
+
+    #[test]
+    fn render_shows_the_decoy_rows_and_note_only_when_the_daemon_reports_them() {
+        let cert = CertView::default();
+        let res = Resources {
+            decoy: Some(decoy()),
+            ..Resources::default()
+        };
+        let live = render(&rows(), true, Some(&res), &cert);
+        assert!(live.contains("伪装 Hy2 (3 次)"), "{live}");
+        assert!(live.contains("自守护进程启动起累计"), "{live}");
+        let none = render(&rows(), true, Some(&Resources::default()), &cert);
+        assert!(!none.contains("伪装"), "{none}");
+        let stopped = render(&rows(), false, None, &cert);
+        assert!(!stopped.contains("伪装"), "{stopped}");
     }
 }
