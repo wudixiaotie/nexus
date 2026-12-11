@@ -22,8 +22,6 @@
 //!         then Hy2, u32 buckets, then per bucket: u32 hour, u64 count,
 //!         u64 up, u64 down
 //! ```
-//! Version 1 files (0.9.x and older) have no decoy section and still load:
-//! the decoy history starts empty, and the next write is version 2.
 //! Up is client → server, down is server → client, counted on the payload
 //! (after Reality/QUIC framing and Vision padding).
 
@@ -40,7 +38,6 @@ use crate::{crypto, Result};
 
 const MAGIC: &[u8; 4] = b"NXTR";
 const VERSION: u16 = 2;
-const VERSION_V1: u16 = 1;
 const HEADER: usize = 26;
 /// 30 days of hourly buckets.
 pub const KEEP_HOURS: u32 = 30 * 24;
@@ -209,7 +206,7 @@ impl History {
             return Err(err!("traffic file: bad magic"));
         }
         let version = u16::from_be_bytes([bytes[4], bytes[5]]);
-        if version != VERSION && version != VERSION_V1 {
+        if version != VERSION {
             return Err(err!("traffic file version {version} is not supported"));
         }
         let len = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
@@ -236,16 +233,14 @@ impl History {
                 h.add(&name, hour, up, down);
             }
         }
-        if version == VERSION {
-            for kind in 0..2 {
-                let nb = take(&mut r, 4).map(be32)?;
-                for _ in 0..nb {
-                    let hour = take(&mut r, 4).map(be32)?;
-                    let count = be64(take(&mut r, 8)?);
-                    let up = be64(take(&mut r, 8)?);
-                    let down = be64(take(&mut r, 8)?);
-                    h.add_decoy(kind, hour, DecoyUse { count, up, down });
-                }
+        for kind in 0..2 {
+            let nb = take(&mut r, 4).map(be32)?;
+            for _ in 0..nb {
+                let hour = take(&mut r, 4).map(be32)?;
+                let count = be64(take(&mut r, 8)?);
+                let up = be64(take(&mut r, 8)?);
+                let down = be64(take(&mut r, 8)?);
+                h.add_decoy(kind, hour, DecoyUse { count, up, down });
             }
         }
         if !r.is_empty() {
@@ -775,8 +770,7 @@ pub struct UserRow {
     pub vless: u32,
     pub hy2: u32,
     /// Source IPs with their own VLESS 代理, Hy2 代理 and Hy2 客户端 counts,
-    /// sorted by address. An all-zero entry is an IP a daemon older than
-    /// 0.6.0 reported without the split.
+    /// sorted by address.
     pub ips: Vec<(IpAddr, IpUse)>,
     /// Hy2 client connections (QUIC connections) of this user.
     pub hy2_clients: u32,
@@ -1223,8 +1217,7 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
 
 // ---------------------------------------------------------------------------
 // `nexus stat <user>` over the control socket. Request: `history\n`. Reply:
-// a header, then `D\t<user>` and `B\t<hour>\t<up>\t<down>` lines. A daemon
-// older than 0.4.0 answers `ERR unknown command`; the CLI then uses the file.
+// a header, then `D\t<user>` and `B\t<hour>\t<up>\t<down>` lines.
 
 pub fn encode_history(h: &History) -> String {
     let mut s = String::from("NEXUS-HISTORY 1\n");
@@ -1262,8 +1255,7 @@ pub fn parse_history(text: &str) -> Result<History> {
     Ok(h)
 }
 
-/// The decoy-page buckets, a request of their own so the `history` reply an
-/// older CLI parses is unchanged. An older daemon answers `ERR`.
+/// The decoy-page buckets, a request of their own.
 pub fn encode_decoy_history(h: &History) -> String {
     let mut s = String::from("NEXUS-DECOY 1\n");
     for kind in [DECOY_VLESS, DECOY_HY2] {
@@ -1309,7 +1301,7 @@ pub fn parse_decoy_history(text: &str) -> Result<History> {
 }
 
 /// Ask the daemon for its decoy history. `Ok(None)` when no daemon listens
-/// or it predates the request.
+/// or does not know the request.
 pub fn query_decoy_history(db: &Path) -> Result<Option<History>> {
     match control_request(db, b"decoy\n")? {
         Some(text) if text.starts_with("ERR ") => Ok(None),
@@ -1319,7 +1311,7 @@ pub fn query_decoy_history(db: &Path) -> Result<Option<History>> {
 }
 
 /// Ask the daemon for its hourly history. `Ok(None)` when no daemon is
-/// listening or it predates the request.
+/// listening or does not know the request.
 pub fn query_history(db: &Path) -> Result<Option<History>> {
     match control_request(db, b"history\n")? {
         Some(text) if text.starts_with("ERR ") => Ok(None),
@@ -1348,7 +1340,6 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
         opt(res.cert_not_after),
     ));
     if let Some((v, h)) = res.caps {
-        // Appended fields: older parsers read the first nine and ignore these.
         s.pop();
         s.push_str(&format!(
             "\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -1357,10 +1348,8 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
         if let Some(m) = res.vless_mem_cap {
             s.pop();
             s.push_str(&format!("\t{m}\n"));
-            // v0.6.0: from the 18th field on, one field per online user,
-            // `name|ip=vless/hy2/clients,ip=...`. Every older reader takes
-            // the first nine to seventeen fields and ignores the rest, so no
-            // new line type is needed (v0.5.0 and older reject those).
+            // From the 18th field on, one field per online user,
+            // `name|ip=vless/hy2/clients,ip=...`.
             for r in rows.iter().filter(|r| !r.ips.is_empty()) {
                 let list = r
                     .ips
@@ -1391,22 +1380,17 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
             r.name, r.current as u8, r.vless, r.hy2, ips, r.h24.0, r.h24.1, r.d30.0, r.d30.1
         ));
     }
-    // Hy2 client connections per user, on their own lines so that a CLI
-    // older than 0.4.1 (which rejects a `U` line that is not ten fields)
-    // still reads the reply.
+    // Hy2 client connections per user, on their own `C` lines.
     for r in rows {
         if r.hy2_clients > 0 {
             s.push_str(&format!("C\t{}\t{}\n", r.name, r.hy2_clients));
         }
     }
-    // v0.8.0: heap in use. The `R` line's trailing fields already carry the
-    // per-IP detail, so this is its own line; a reader skips line types it
-    // does not know, so older CLIs are unaffected.
+    // Heap in use, its own `M` line.
     if let Some(h) = res.heap {
         s.push_str(&format!("M\t{h}\n"));
     }
-    // v0.10.0: decoy-page windows, one `E` line per page (0 = VLESS, 1 = Hy2),
-    // again lines of their own that older readers skip.
+    // Decoy-page windows, one `E` line per page (0 = VLESS, 1 = Hy2).
     if let Some((v, h)) = res.decoy {
         for (kind, w) in [(DECOY_VLESS, v), (DECOY_HY2, h)] {
             s.push_str(&format!(
@@ -1437,7 +1421,6 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                 num(s).map(Some)
             }
         };
-        // Extra trailing fields (a v0.2.x daemon sent two more) are ignored.
         if f.len() >= 10 && f[0] == "R" {
             res = Some(Resources {
                 version: res.map(|r: Resources| r.version).unwrap_or_default(),
@@ -1682,7 +1665,7 @@ pub fn query_daemon(db: &Path) -> Result<Option<(Vec<UserRow>, Option<Resources>
 }
 
 /// Liveness probe for `nexus upgrade`: `None` when no daemon answers,
-/// otherwise the version it reports (empty from a daemon older than 0.3.0).
+/// otherwise the version it reports.
 /// It reads only the header and the `V` line and ignores everything else, so
 /// a reply format that grows later cannot make a healthy daemon look dead.
 pub fn daemon_version(db: &Path) -> Result<Option<String>> {
@@ -1733,8 +1716,7 @@ pub fn cmd_stats(db: &Path) -> Result<()> {
     match live {
         Some((rows, res)) => print!("{}", render(&rows, true, res.as_ref(), &cert)),
         None => {
-            // Without the daemon the traffic file has the decoy history too
-            // (a version 1 file simply has none: zeros).
+            // Without the daemon the traffic file has the decoy history too.
             let hist = load_history(&traffic_path(db))?;
             let decoy = hist.decoy_windows((crate::util::now_unix() / 3600) as u32);
             let rows = offline_rows(db)?;
@@ -1973,20 +1955,17 @@ pub struct Resources {
     pub bw_up: u64,
     pub bw_down: u64,
     pub cert_not_after: Option<u64>,
-    /// The daemon's version (`V` line); empty from a daemon that predates it.
+    /// The daemon's version (`V` line).
     pub version: String,
-    /// VLESS sessions and Hy2 client connections against their caps;
-    /// `None` from a daemon older than 0.4.0.
+    /// VLESS sessions and Hy2 client connections against their caps.
     pub caps: Option<(CapUse, CapUse)>,
-    /// Memory-derived VLESS cap, a 17th field of the `R` line (older CLIs
-    /// ignore trailing fields); `None` from a daemon older than 0.5.1.
+    /// Memory-derived VLESS cap, a 17th field of the `R` line.
     pub vless_mem_cap: Option<u32>,
     /// Heap bytes the program holds (live allocations), from the counting
-    /// allocator. `None` from a daemon older than 0.8.0.
+    /// allocator.
     pub heap: Option<u64>,
     /// Decoy-page counts (VLESS, Hy2) over 24 hours and 30 days, the `E`
-    /// lines. `None` from a daemon older than 0.10.0 (0.9.x sent a since-start
-    /// `D` line, which is skipped).
+    /// lines.
     pub decoy: Option<(DecoyWin, DecoyWin)>,
 }
 
@@ -2775,7 +2754,7 @@ mod tests {
     }
 
     #[test]
-    fn per_ip_detail_rides_on_the_r_line_so_older_readers_are_unaffected() {
+    fn per_ip_detail_rides_on_the_r_line() {
         let rows = vec![UserRow {
             name: "a|b".into(),
             vless: 1,
@@ -2796,9 +2775,8 @@ mod tests {
             ..Resources::default()
         };
         let text = encode_reply(&rows, &res);
-        // No line type other than R, V, U, C (v0.5.0 and older reject others),
-        // the U line keeps ten fields with the per-IP total, and the R line's
-        // first seventeen fields are the ones v0.5.x reads.
+        // The U line keeps ten fields with the per-IP total, and the R line
+        // carries the per-IP split after its seventeen fields.
         for l in text.lines().skip(1) {
             assert!(
                 matches!(l.split('\t').next().unwrap(), "R" | "V" | "U" | "C"),
@@ -2811,25 +2789,6 @@ mod tests {
         let r = text.lines().find(|l| l.starts_with("R\t")).unwrap();
         assert_eq!(r.split('\t').count(), 18, "{r}");
         assert_eq!(parse_reply(&text).unwrap().0, rows);
-
-        // A daemon older than 0.6.0 sends no detail: the IPs come back
-        // without a split and render as "-".
-        let old: String = text
-            .lines()
-            .map(|l| {
-                if l.starts_with("R\t") {
-                    l.split('\t').take(17).collect::<Vec<_>>().join("\t")
-                } else {
-                    l.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let (got, _) = parse_reply(&old).unwrap();
-        assert_eq!(got[0].ips.len(), 2);
-        assert!(got[0].ips.iter().all(|(_, u)| *u == IpUse::default()));
-        let t = conn_table(&got, &CertView::default());
-        assert!(t.contains("203.0.113.5") && t.contains(" - │"), "{t}");
 
         // A damaged detail field costs the split, not the whole reply.
         let bad = text.replacen("203.0.113.5=1/2/0", "203.0.113.5=x", 1);
@@ -3092,7 +3051,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_cap_is_a_trailing_r_field_that_a_v0_4_reader_ignores() {
+    fn memory_cap_is_the_seventeenth_r_field() {
         let text = encode_reply(&[], &example_resources());
         let r = text.lines().nth(1).unwrap();
         let f: Vec<&str> = r.split('\t').collect();
@@ -3102,9 +3061,6 @@ mod tests {
             parse_reply(&text).unwrap().1.unwrap().vless_mem_cap,
             Some(3790)
         );
-        // A 0.5.0-style reply (16 fields) reads as no cap.
-        let old = "NEXUS-STATS 1\nR\t1\t2\t3\t4\t5\t6\t7\t8\t-\t1\t2\t3\t4\t5\t6\n";
-        assert_eq!(parse_reply(old).unwrap().1.unwrap().vless_mem_cap, None);
     }
 
     #[test]
@@ -3368,21 +3324,10 @@ mod tests {
         let text = encode_reply(&[], &failed);
         assert_eq!(parse_reply(&text).unwrap().1, Some(failed));
         assert!(parse_reply("NEXUS-STATS 1\nR\t1\t2\n").is_err());
-        // A v0.2.x daemon sends two more fields and no version: still read.
-        let old = "NEXUS-STATS 1\nR\t5\t6\t7\t8\t9\t10\t11\t12\t13\t1796094720\t1\n";
-        let res = parse_reply(old).unwrap().1.unwrap();
-        assert_eq!(
-            (res.rss, res.cert_not_after, res.version.as_str()),
-            (Some(5), Some(13), "")
-        );
-        assert!(parse_reply("NEXUS-STATS 1\nV\t0.3.0\n")
-            .unwrap()
-            .1
-            .is_some());
     }
 
     #[test]
-    fn heap_line_roundtrips_and_is_optional() {
+    fn heap_line_roundtrips() {
         let r = example_resources();
         let text = encode_reply(&sample(), &r);
         assert!(
@@ -3390,22 +3335,18 @@ mod tests {
             "{text}"
         );
         assert_eq!(parse_reply(&text).unwrap().1.unwrap().heap, r.heap);
-        // A daemon older than 0.8.0 sends no `M` line: heap unknown, and
-        // the 内存 row keeps the old form.
-        let old: String = text
+        // A malformed `M` line costs the heap value, not the reply.
+        let bad: String = text
             .lines()
-            .filter(|l| !l.starts_with("M\t"))
+            .map(|l| {
+                if l.starts_with("M\t") {
+                    "M\tx".to_string()
+                } else {
+                    l.to_string()
+                }
+            })
             .map(|l| format!("{l}\n"))
             .collect();
-        let res = parse_reply(&old).unwrap().1.unwrap();
-        assert_eq!(res.heap, None);
-        let t = render(&sample(), true, Some(&res), &CertView::default());
-        assert!(
-            t.contains("│ 内存       │ 14.3 MiB（上限 200 MiB，7%）"),
-            "{t}"
-        );
-        // A malformed `M` line costs the heap value, not the reply.
-        let bad = format!("{old}M\tx\n");
         assert_eq!(parse_reply(&bad).unwrap().1.unwrap().heap, None);
     }
 
@@ -4047,20 +3988,16 @@ mod decoy_tests {
         DecoyUse { count, up, down }
     }
 
-    /// The bytes 0.9.x wrote: version 1, users only.
-    fn v1_file(users: &[(&str, &[(u32, u64, u64)])]) -> Vec<u8> {
+    /// A file from before format version 2 (users only, version 1).
+    fn old_v1_file() -> Vec<u8> {
         let mut body = Vec::new();
-        body.extend_from_slice(&(users.len() as u32).to_be_bytes());
-        for (name, buckets) in users {
-            body.push(name.len() as u8);
-            body.extend_from_slice(name.as_bytes());
-            body.extend_from_slice(&(buckets.len() as u32).to_be_bytes());
-            for (h, u, d) in *buckets {
-                body.extend_from_slice(&h.to_be_bytes());
-                body.extend_from_slice(&u.to_be_bytes());
-                body.extend_from_slice(&d.to_be_bytes());
-            }
-        }
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.push(5);
+        body.extend_from_slice(b"alice");
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.extend_from_slice(&100u32.to_be_bytes());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&2u64.to_be_bytes());
         let sum = crypto::sha256(&body);
         let mut out = b"NXTR".to_vec();
         out.extend_from_slice(&1u16.to_be_bytes());
@@ -4071,36 +4008,24 @@ mod decoy_tests {
     }
 
     #[test]
-    fn a_version_1_file_loads_with_empty_decoy_and_upgrades_on_write() {
-        let v1 = v1_file(&[
-            ("alice", &[(100, 1, 2), (101, 3, 4)]),
-            ("bob", &[(100, 5, 6)]),
-        ]);
-        let h = History::decode(&v1).unwrap();
-        assert_eq!(h.buckets("alice"), vec![(100, (1, 2)), (101, (3, 4))]);
-        assert_eq!(h.buckets("bob"), vec![(100, (5, 6))]);
-        assert!(h.decoy_buckets(DECOY_VLESS).is_empty());
-        assert!(h.decoy_buckets(DECOY_HY2).is_empty());
-        assert_eq!(h.decoy_windows(101), Default::default());
-        // The next write is version 2 and keeps every user bucket.
-        let v2 = h.encode();
-        assert_eq!(&v2[4..6], &2u16.to_be_bytes());
-        assert_eq!(History::decode(&v2).unwrap(), h);
-        // Through the daemon's own load and flush.
+    fn an_unsupported_version_is_refused_and_the_daemon_moves_it_aside() {
+        assert!(History::decode(&old_v1_file()).is_err());
         let dir = std::env::temp_dir().join(format!("nexus-v1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("nexus.db.traffic");
-        std::fs::write(&path, &v1).unwrap();
-        let st = Stats::load(path.clone(), &["alice".to_string(), "bob".to_string()]);
+        std::fs::write(&path, old_v1_file()).unwrap();
+        let st = Stats::load(path.clone(), &["alice".to_string()]);
+        assert_eq!(
+            std::fs::read(dir.join("nexus.db.traffic.bad")).unwrap(),
+            old_v1_file()
+        );
+        assert!(!path.exists(), "the old file was renamed, not read");
+        st.flush_now(101 * H);
+        assert!(!path.exists(), "nothing changed yet, so nothing is written");
         st.decoy_vless.add(10, 20);
         st.flush_now(101 * H);
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[4..6], &2u16.to_be_bytes());
-        let back = History::decode(&bytes).unwrap();
-        assert_eq!(back.buckets("alice"), vec![(100, (1, 2)), (101, (3, 4))]);
-        assert_eq!(back.decoy_buckets(DECOY_VLESS), vec![(101, du(1, 10, 20))]);
-        assert!(!dir.join("nexus.db.traffic.bad").exists());
+        assert_eq!(&std::fs::read(&path).unwrap()[4..6], &2u16.to_be_bytes());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4139,10 +4064,6 @@ mod decoy_tests {
         let sum = crypto::sha256(&trail[HEADER..]);
         trail[10..26].copy_from_slice(&sum[..16]);
         assert!(History::decode(&trail).is_err());
-        // A v2 body cut after the users section (a v1 body marked v2).
-        let mut cut = v1_file(&[("alice", &[(1, 1, 1)])]);
-        cut[5] = 2;
-        assert!(History::decode(&cut).is_err());
     }
 
     #[test]
@@ -4202,7 +4123,7 @@ mod decoy_tests {
     }
 
     #[test]
-    fn reply_carries_the_windows_and_old_lines_are_ignored() {
+    fn reply_carries_the_decoy_windows() {
         let res = Resources {
             decoy: Some(example_decoy_pair()),
             ceiling: 1,
@@ -4216,16 +4137,6 @@ mod decoy_tests {
         assert!(text.contains("\nE\t1\t3\t480\t1650\t0\t0\t0\n"), "{text}");
         let (_, got) = parse_reply(&text).unwrap();
         assert_eq!(got.unwrap().decoy, Some(example_decoy_pair()));
-        // 0.9.x sent a since-start `D` line: no decoy rows, no error.
-        let old = "NEXUS-STATS 1\nR\t-\t1\t0\t0\t0\t0\t0\t0\t-\nD\t12\t1\t2\t3\t4\t5\n";
-        assert_eq!(parse_reply(old).unwrap().1.unwrap().decoy, None);
-        // A daemon without any decoy line (0.8.x and older) likewise.
-        let none: String = text
-            .lines()
-            .filter(|l| !l.starts_with("E\t"))
-            .map(|l| format!("{l}\n"))
-            .collect();
-        assert_eq!(parse_reply(&none).unwrap().1.unwrap().decoy, None);
     }
 
     fn example_decoy_pair() -> (DecoyWin, DecoyWin) {
@@ -4242,7 +4153,7 @@ mod decoy_tests {
     }
 
     #[test]
-    fn decoy_history_reply_roundtrip_leaves_the_user_history_reply_alone() {
+    fn decoy_history_reply_roundtrip_and_the_user_history_reply() {
         let mut h = History::default();
         h.add("alice", 100, 1, 2);
         h.add_decoy(DECOY_VLESS, 100, du(3, 30, 300));
@@ -4255,7 +4166,6 @@ mod decoy_tests {
         assert!(parse_decoy_history("ERR unknown command\n").is_err());
         assert!(parse_decoy_history("NEXUS-DECOY 1\nB\t2\t1\t1\t1\t1\n").is_err());
         assert!(parse_decoy_history("NEXUS-DECOY 1\nB\t0\t1\t1\n").is_err());
-        // The history an older CLI reads is exactly what it was.
         assert_eq!(
             encode_history(&h),
             "NEXUS-HISTORY 1\nD\talice\nB\t100\t1\t2\n"
@@ -4357,10 +4267,7 @@ mod decoy_tests {
         };
         let live = render(&users(), true, Some(&res), &cert);
         assert!(live.contains("46.0 KiB (14次)"), "{live}");
-        // An older daemon sends nothing: no rows.
-        let old = render(&users(), true, Some(&Resources::default()), &cert);
-        assert!(!old.contains("伪装"), "{old}");
-        // The daemon is down: the file's windows, zeros for a v1 file.
+        // The daemon is down: the file's windows.
         let now_hour = (crate::util::now_unix() / H) as u32;
         let mut h = History::default();
         h.add_decoy(DECOY_HY2, now_hour, du(2, 3, 4));
