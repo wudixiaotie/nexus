@@ -28,7 +28,8 @@ nexus config set vless-sessions 512  # VLESS sessions per user at once (default 
 nexus config check
 nexus config show                 # hides the Reality public key, short id, user UUIDs and passwords; no links
 nexus config show --reveal        # shows those (never the Reality private key, never client links)
-nexus stat                        # who is online, connections per protocol, 24 h / 30 d traffic per user
+nexus stat                        # who is online, connections per protocol, 24 h / 30 d traffic per user and per decoy page
+nexus stat --decoy                # the decoy pages' hits and traffic per day, last 30 days
 nexus stat alice                  # one user's traffic for each of the last 30 days
 nexus upgrade                     # replace this binary with the latest GitHub release (root)
 nexus version
@@ -117,22 +118,39 @@ Payload bytes (up = client to server, down = server to client) are counted per u
 └───────┴────────────┴──────────┴────────────┴───────────────┘
 
 流量
-┌────────────────────┬─────────────────────────────────┬────────────────────────────────┐
-│ 用户               │          过去 24 小时           │           过去 30 天           │
-│                    ├──────────┬──────────┬───────────┼──────────┬──────────┬──────────┤
-│                    │     上行 │     下行 │      合计 │     上行 │     下行 │     合计 │
-├────────────────────┼──────────┼──────────┼───────────┼──────────┼──────────┼──────────┤
-│ alice              │ 18.8 MiB │ 23.5 MiB │  42.3 MiB │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │
-│ bob                │  2.6 KiB │ 15.3 KiB │  17.9 KiB │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │
-├────────────────────┼──────────┼──────────┼───────────┼──────────┼──────────┼──────────┤
-│ 伪装 VLESS (12 次) │  7.2 KiB │ 93.8 KiB │ 101.0 KiB │          │          │          │
-│ 伪装 Hy2 (3 次)    │    480 B │  1.6 KiB │   2.1 KiB │          │          │          │
-└────────────────────┴──────────┴──────────┴───────────┴──────────┴──────────┴──────────┘
+┌────────────┬───────────────────────────────────────┬───────────────────────────────────────┐
+│ 用户       │             过去 24 小时              │              过去 30 天               │
+│            ├──────────┬──────────┬─────────────────┼──────────┬──────────┬─────────────────┤
+│            │     上行 │     下行 │            合计 │     上行 │     下行 │            合计 │
+├────────────┼──────────┼──────────┼─────────────────┼──────────┼──────────┼─────────────────┤
+│ alice      │ 18.8 MiB │ 23.5 MiB │        42.3 MiB │ 18.8 MiB │ 23.5 MiB │        42.3 MiB │
+│ bob        │  2.6 KiB │ 15.3 KiB │        17.9 KiB │  2.6 KiB │ 15.3 KiB │        17.9 KiB │
+├────────────┼──────────┼──────────┼─────────────────┼──────────┼──────────┼─────────────────┤
+│ 伪装 VLESS │  6.0 KiB │ 40.0 KiB │ 46.0 KiB (14次) │ 91.0 KiB │  1.2 MiB │ 1.3 MiB (212次) │
+│ 伪装 Hy2   │    480 B │  1.6 KiB │   2.1 KiB (3次) │      0 B │      0 B │       0 B (0次) │
+└────────────┴──────────┴──────────┴─────────────────┴──────────┴──────────┴─────────────────┘
   上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
-  伪装 = 没通过认证、被引到伪装页的访问（不计入用户），自守护进程启动起累计
+  伪装 = 没通过认证、被引到伪装页的访问，不计入用户；括号里是次数
 ```
 
-**Decoy rows (0.9.0).** With the daemon running, the 流量 table ends with two rows below a rule, `伪装 VLESS (N 次)` and `伪装 Hy2 (N 次)`: the traffic that got the decoy page instead of a proxy. They are never part of any user's row or traffic history. The numbers count since the daemon started, are not saved, and sit under the first group of columns (上行 / 下行 / 合计); a note under the table says so. `伪装 VLESS` counts one exchange each time a TCP 443 connection is handed to the decoy site: a wrong or missing SNI, a ClientHello that fails Reality authentication, a replayed Reality ClientHello, and the unrecognized-name alert sent before a certificate exists. Bytes are TLS record bytes on the wire, the ClientHello included. Not counted: connections that never send a valid ClientHello, probes turned away because the per-IP, handshake or decoy slots were full, and the ACME tls-alpn-01 validation. `伪装 Hy2` counts one per HTTP/3 request on UDP 443 that is answered with the decoy page: a wrong password, a source in the `/auth` back-off, a request that is not `/auth`, or an `/auth` that finds the client cap full. Bytes are the HTTP/3 request and the response frames, without QUIC and UDP overhead; the QUIC handshake itself and the 5-second `unauthorized` reply to a Hysteria2 TCP stream sent before login are not counted. The cost is three relaxed atomic adds per decoy exchange and nothing on a proxy path (the TLS record layer keeps one plain byte count per socket read or write). The control-socket reply carries them as a `D` line; older CLIs skip it and an older daemon sends none, so no rows are shown.
+**Decoy rows (0.9.0, windows since 0.10.0).** Below a rule at the end of the 流量 table, two rows `伪装 VLESS` and `伪装 Hy2` show the traffic that got the decoy page instead of a proxy, under the same 上行 / 下行 / 合计 columns for the last 24 hours and the last 30 days; the 合计 cell carries the number of hits, `46.0 KiB (14次)` (`0 B (0次)` when none). They are never part of any user's row or total. The history is kept like the users' traffic: hourly buckets (count, up, down) for both pages, rolled from lock-free atomic counters once a minute, pruned after 30 days, in `<db>.traffic`. That file is format version 2; a version 1 file (0.9.x and older) still loads, its user buckets untouched and the decoy history starting empty, and the next write is version 2. `nexus.db` is not changed by this. Going back to an older nexus after a version 2 file exists is the one thing that does not work: the older binary does not know version 2, sets the file aside as `<db>.traffic.bad` and starts a new history (the `.bad` file can be put back after upgrading again). With the daemon stopped, `nexus stat` reads the decoy rows from the file like the user rows; with the daemon running they come in its reply (`E` lines, so the counters not yet flushed are included), and an older daemon that sends none simply shows no decoy rows. `伪装 VLESS` counts one exchange each time a TCP 443 connection is handed to the decoy site: a wrong or missing SNI, a ClientHello that fails Reality authentication, a replayed Reality ClientHello, and the unrecognized-name alert sent before a certificate exists. Bytes are TLS record bytes on the wire, the ClientHello included. Not counted: connections that never send a valid ClientHello, probes turned away because the per-IP, handshake or decoy slots were full, and the ACME tls-alpn-01 validation. `伪装 Hy2` counts one per HTTP/3 request on UDP 443 that is answered with the decoy page: a wrong password, a source in the `/auth` back-off, a request that is not `/auth`, or an `/auth` that finds the client cap full. Bytes are the HTTP/3 request and the response frames, without QUIC and UDP overhead; the QUIC handshake itself and the 5-second `unauthorized` reply to a Hysteria2 TCP stream sent before login are not counted. The cost is three relaxed atomic adds per decoy exchange and nothing on a proxy path (the TLS record layer keeps one plain byte count per socket read or write).
+
+`nexus stat --decoy` shows the same two pages per day for the last 30 days (`--decoy` is an option, so a user may still be called `decoy`; it cannot be combined with a user name). Days are cut in the configured time zone like `nexus stat USER`, the newest day is on top and the last row is the 30-day total. It asks the daemon (`decoy` request on the control socket, which includes counters not yet flushed) and falls back to `<db>.traffic` when the daemon is stopped or older:
+
+```
+伪装页  最近 30 天每日访问（按北京时间，新的在上）
+┌───────────┬───────────────────────────┬──────────────────────────┐
+│ 日期      │           VLESS           │           Hy2            │
+│           ├──────┬─────────┬──────────┼──────┬─────────┬─────────┤
+│           │ 次数 │    上行 │     下行 │ 次数 │    上行 │    下行 │
+├───────────┼──────┼─────────┼──────────┼──────┼─────────┼─────────┤
+│ 12-11     │   14 │ 6.0 KiB │ 40.0 KiB │    0 │     0 B │     0 B │
+│ 12-10     │    1 │   100 B │    200 B │  120 │ 1.0 MiB │ 3.0 MiB │
+│ ...       │      │         │          │      │         │         │
+├───────────┼──────┼─────────┼──────────┼──────┼─────────┼─────────┤
+│ 30 天合计 │   15 │ 6.1 KiB │ 40.2 KiB │  120 │ 1.0 MiB │ 3.0 MiB │
+└───────────┴──────┴─────────┴──────────┴──────┴─────────┴─────────┘
+```
 
 Daemon stopped (first table only):
 

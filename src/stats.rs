@@ -18,7 +18,12 @@
 //! 10..26  first 16 bytes of SHA-256(body)
 //! 26..    body: u32 users, then per user: u8 name length, name,
 //!         u32 buckets, then per bucket: u32 hour (unix/3600), u64 up, u64 down
+//!         version 2 only, after the users: for the decoy pages of VLESS and
+//!         then Hy2, u32 buckets, then per bucket: u32 hour, u64 count,
+//!         u64 up, u64 down
 //! ```
+//! Version 1 files (0.9.x and older) have no decoy section and still load:
+//! the decoy history starts empty, and the next write is version 2.
 //! Up is client → server, down is server → client, counted on the payload
 //! (after Reality/QUIC framing and Vision padding).
 
@@ -34,7 +39,8 @@ use crate::config::AcmeAttempt;
 use crate::{crypto, Result};
 
 const MAGIC: &[u8; 4] = b"NXTR";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
+const VERSION_V1: u16 = 1;
 const HEADER: usize = 26;
 /// 30 days of hourly buckets.
 pub const KEEP_HOURS: u32 = 30 * 24;
@@ -65,9 +71,15 @@ impl Proto {
 // ---------------------------------------------------------------------------
 // History: hourly buckets, pure data.
 
+/// The two decoy pages, as indexes into the history and the live meters.
+pub const DECOY_VLESS: usize = 0;
+pub const DECOY_HY2: usize = 1;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct History {
     users: BTreeMap<String, BTreeMap<u32, Pair>>,
+    /// Hourly decoy buckets, VLESS then Hy2 (count, up, down).
+    decoy: [BTreeMap<u32, DecoyUse>; 2],
 }
 
 impl History {
@@ -82,10 +94,48 @@ impl History {
         b.1 = b.1.saturating_add(down);
     }
 
+    /// The decoy rows of `nexus stat`: VLESS and Hy2 over 24 hours and 30 days.
+    pub fn decoy_windows(&self, now_hour: u32) -> (DecoyWin, DecoyWin) {
+        let win = |k| DecoyWin {
+            h24: self.decoy_sum(k, now_hour, DAY_HOURS),
+            d30: self.decoy_sum(k, now_hour, KEEP_HOURS),
+        };
+        (win(DECOY_VLESS), win(DECOY_HY2))
+    }
+
+    pub fn add_decoy(&mut self, kind: usize, hour: u32, d: DecoyUse) {
+        let b = self.decoy[kind].entry(hour).or_default();
+        b.count = b.count.saturating_add(d.count);
+        b.up = b.up.saturating_add(d.up);
+        b.down = b.down.saturating_add(d.down);
+    }
+
+    /// Sum of the last `hours` hourly decoy buckets, the current hour included.
+    pub fn decoy_sum(&self, kind: usize, now_hour: u32, hours: u32) -> DecoyUse {
+        let from = now_hour.saturating_sub(hours - 1);
+        let mut t = DecoyUse::default();
+        for (_, d) in self.decoy[kind].range(from..) {
+            t.count = t.count.saturating_add(d.count);
+            t.up = t.up.saturating_add(d.up);
+            t.down = t.down.saturating_add(d.down);
+        }
+        t
+    }
+
+    /// Every hourly decoy bucket of one page, by hour (unix/3600).
+    pub fn decoy_buckets(&self, kind: usize) -> Vec<(u32, DecoyUse)> {
+        self.decoy[kind].iter().map(|(h, d)| (*h, *d)).collect()
+    }
+
     /// Drop buckets older than 30 days. True if anything was removed.
     pub fn prune(&mut self, now_hour: u32) -> bool {
         let oldest = now_hour.saturating_sub(KEEP_HOURS - 1);
         let mut changed = false;
+        for kind in &mut self.decoy {
+            let before = kind.len();
+            kind.retain(|h, _| *h >= oldest);
+            changed |= kind.len() != before;
+        }
         for buckets in self.users.values_mut() {
             let before = buckets.len();
             buckets.retain(|h, _| *h >= oldest);
@@ -135,6 +185,15 @@ impl History {
                 body.extend_from_slice(&d.to_be_bytes());
             }
         }
+        for kind in &self.decoy {
+            body.extend_from_slice(&(kind.len() as u32).to_be_bytes());
+            for (h, d) in kind {
+                body.extend_from_slice(&h.to_be_bytes());
+                body.extend_from_slice(&d.count.to_be_bytes());
+                body.extend_from_slice(&d.up.to_be_bytes());
+                body.extend_from_slice(&d.down.to_be_bytes());
+            }
+        }
         let sum = crypto::sha256(&body);
         let mut out = Vec::with_capacity(HEADER + body.len());
         out.extend_from_slice(MAGIC);
@@ -150,7 +209,7 @@ impl History {
             return Err(err!("traffic file: bad magic"));
         }
         let version = u16::from_be_bytes([bytes[4], bytes[5]]);
-        if version != VERSION {
+        if version != VERSION && version != VERSION_V1 {
             return Err(err!("traffic file version {version} is not supported"));
         }
         let len = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
@@ -175,6 +234,18 @@ impl History {
                 let up = be64(take(&mut r, 8)?);
                 let down = be64(take(&mut r, 8)?);
                 h.add(&name, hour, up, down);
+            }
+        }
+        if version == VERSION {
+            for kind in 0..2 {
+                let nb = take(&mut r, 4).map(be32)?;
+                for _ in 0..nb {
+                    let hour = take(&mut r, 4).map(be32)?;
+                    let count = be64(take(&mut r, 8)?);
+                    let up = be64(take(&mut r, 8)?);
+                    let down = be64(take(&mut r, 8)?);
+                    h.add_decoy(kind, hour, DecoyUse { count, up, down });
+                }
             }
         }
         if !r.is_empty() {
@@ -730,7 +801,7 @@ pub struct Stats {
     rate: Mutex<RateWindow>,
     sources: Mutex<Option<ResourceSources>>,
     /// Decoy-page exchanges (`伪装 VLESS` over TCP 443, `伪装 Hy2` over
-    /// UDP 443) since the daemon started. Kept apart from every user.
+    /// UDP 443) not yet rolled into the history. Kept apart from every user.
     pub decoy_vless: DecoyMeter,
     pub decoy_hy2: DecoyMeter,
 }
@@ -745,12 +816,26 @@ pub struct DecoyMeter {
     down: AtomicU64,
 }
 
-/// A snapshot of one [`DecoyMeter`].
+/// One decoy page's count and bytes: a snapshot of a [`DecoyMeter`], an
+/// hourly bucket, or a window sum.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecoyUse {
     pub count: u64,
     pub up: u64,
     pub down: u64,
+}
+
+impl DecoyUse {
+    fn is_zero(&self) -> bool {
+        self.count | self.up | self.down == 0
+    }
+}
+
+/// A decoy page over the two windows `nexus stat` shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecoyWin {
+    pub h24: DecoyUse,
+    pub d30: DecoyUse,
 }
 
 impl DecoyMeter {
@@ -772,11 +857,21 @@ impl DecoyMeter {
         }
     }
 
+    /// What has been counted and not yet rolled into the history.
     pub fn load(&self) -> DecoyUse {
         DecoyUse {
             count: self.n.load(Ordering::Relaxed),
             up: self.up.load(Ordering::Relaxed),
             down: self.down.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Hand over the counts and start again from zero (the roll-up).
+    fn take(&self) -> DecoyUse {
+        DecoyUse {
+            count: self.n.swap(0, Ordering::Relaxed),
+            up: self.up.swap(0, Ordering::Relaxed),
+            down: self.down.swap(0, Ordering::Relaxed),
         }
     }
 }
@@ -938,7 +1033,7 @@ impl Stats {
             version: env!("CARGO_PKG_VERSION").to_string(),
             rss,
             heap: Some(heapcount::live_bytes() as u64),
-            decoy: Some((self.decoy_vless.load(), self.decoy_hy2.load())),
+            decoy: Some(self.decoy_windows(crate::util::now_unix())),
             rate_up,
             rate_down,
             ..Resources::default()
@@ -1009,6 +1104,13 @@ impl Stats {
                 changed = true;
             }
         }
+        for (kind, meter) in [&self.decoy_vless, &self.decoy_hy2].into_iter().enumerate() {
+            let d = meter.take();
+            if !d.is_zero() {
+                h.add_decoy(kind, hour, d);
+                changed = true;
+            }
+        }
         changed |= h.prune(hour);
         if changed {
             self.dirty.store(true, Ordering::Release);
@@ -1045,6 +1147,16 @@ impl Stats {
         if let Some(b) = self.pending(now) {
             self.write(&b);
         }
+    }
+
+    /// Decoy counts over the last 24 hours and 30 days (VLESS, Hy2), the
+    /// live counters not yet flushed included.
+    pub fn decoy_windows(&self, now: u64) -> (DecoyWin, DecoyWin) {
+        self.roll(now);
+        self.hist
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .decoy_windows((now / 3600) as u32)
     }
 
     pub fn snapshot(&self, now: u64) -> Vec<UserRow> {
@@ -1150,6 +1262,62 @@ pub fn parse_history(text: &str) -> Result<History> {
     Ok(h)
 }
 
+/// The decoy-page buckets, a request of their own so the `history` reply an
+/// older CLI parses is unchanged. An older daemon answers `ERR`.
+pub fn encode_decoy_history(h: &History) -> String {
+    let mut s = String::from("NEXUS-DECOY 1\n");
+    for kind in [DECOY_VLESS, DECOY_HY2] {
+        for (hour, d) in h.decoy_buckets(kind) {
+            s.push_str(&format!(
+                "B\t{kind}\t{hour}\t{}\t{}\t{}\n",
+                d.count, d.up, d.down
+            ));
+        }
+    }
+    s
+}
+
+pub fn parse_decoy_history(text: &str) -> Result<History> {
+    let mut lines = text.lines();
+    if lines.next() != Some("NEXUS-DECOY 1") {
+        return Err(err!("daemon does not support decoy history"));
+    }
+    let mut h = History::default();
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 6 || f[0] != "B" {
+            return Err(err!("bad decoy history line"));
+        }
+        let kind: usize = match f[1] {
+            "0" => DECOY_VLESS,
+            "1" => DECOY_HY2,
+            _ => return Err(err!("bad decoy kind in history")),
+        };
+        let hour: u32 = f[2].parse().map_err(|_| err!("bad hour in history"))?;
+        let num = |s: &str| s.parse::<u64>().map_err(|_| err!("bad number in history"));
+        h.add_decoy(
+            kind,
+            hour,
+            DecoyUse {
+                count: num(f[3])?,
+                up: num(f[4])?,
+                down: num(f[5])?,
+            },
+        );
+    }
+    Ok(h)
+}
+
+/// Ask the daemon for its decoy history. `Ok(None)` when no daemon listens
+/// or it predates the request.
+pub fn query_decoy_history(db: &Path) -> Result<Option<History>> {
+    match control_request(db, b"decoy\n")? {
+        Some(text) if text.starts_with("ERR ") => Ok(None),
+        Some(text) => parse_decoy_history(&text).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Ask the daemon for its hourly history. `Ok(None)` when no daemon is
 /// listening or it predates the request.
 pub fn query_history(db: &Path) -> Result<Option<History>> {
@@ -1237,12 +1405,15 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
     if let Some(h) = res.heap {
         s.push_str(&format!("M\t{h}\n"));
     }
-    // v0.9.0: decoy-page counters, again a line of their own.
+    // v0.10.0: decoy-page windows, one `E` line per page (0 = VLESS, 1 = Hy2),
+    // again lines of their own that older readers skip.
     if let Some((v, h)) = res.decoy {
-        s.push_str(&format!(
-            "D\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            v.count, v.up, v.down, h.count, h.up, h.down
-        ));
+        for (kind, w) in [(DECOY_VLESS, v), (DECOY_HY2, h)] {
+            s.push_str(&format!(
+                "E\t{kind}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                w.h24.count, w.h24.up, w.h24.down, w.d30.count, w.d30.up, w.d30.down
+            ));
+        }
     }
     s
 }
@@ -1319,7 +1490,7 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
             }
             continue;
         }
-        if f.len() == 7 && f[0] == "D" {
+        if f.len() == 8 && f[0] == "E" {
             if let Some(r) = res.as_mut() {
                 let d = |i: usize| -> Result<DecoyUse> {
                     Ok(DecoyUse {
@@ -1328,7 +1499,16 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                         down: num(f[i + 2])?,
                     })
                 };
-                r.decoy = Some((d(1)?, d(4)?));
+                let w = DecoyWin {
+                    h24: d(2)?,
+                    d30: d(5)?,
+                };
+                let (v, h) = r.decoy.get_or_insert_with(Default::default);
+                match f[1] {
+                    "0" => *v = w,
+                    "1" => *h = w,
+                    _ => {}
+                }
             }
             continue;
         }
@@ -1449,6 +1629,8 @@ pub async fn serve_control(stats: Arc<Stats>, path: PathBuf) {
                 encode_reply(&stats.snapshot(crate::util::now_unix()), &stats.resources())
             } else if line.trim() == "history" {
                 encode_history(&stats.history(crate::util::now_unix()))
+            } else if line.trim() == "decoy" {
+                encode_decoy_history(&stats.history(crate::util::now_unix()))
             } else {
                 "ERR unknown command\n".to_string()
             };
@@ -1551,8 +1733,12 @@ pub fn cmd_stats(db: &Path) -> Result<()> {
     match live {
         Some((rows, res)) => print!("{}", render(&rows, true, res.as_ref(), &cert)),
         None => {
+            // Without the daemon the traffic file has the decoy history too
+            // (a version 1 file simply has none: zeros).
+            let hist = load_history(&traffic_path(db))?;
+            let decoy = hist.decoy_windows((crate::util::now_unix() / 3600) as u32);
             let rows = offline_rows(db)?;
-            print!("{}", render(&rows, false, None, &cert));
+            print!("{}", render_with(&rows, false, None, &cert, Some(&decoy)));
         }
     }
     Ok(())
@@ -1798,9 +1984,10 @@ pub struct Resources {
     /// Heap bytes the program holds (live allocations), from the counting
     /// allocator. `None` from a daemon older than 0.8.0.
     pub heap: Option<u64>,
-    /// Decoy-page counters (VLESS, Hy2) since the daemon started, the `D`
-    /// line. `None` from a daemon older than 0.9.0.
-    pub decoy: Option<(DecoyUse, DecoyUse)>,
+    /// Decoy-page counts (VLESS, Hy2) over 24 hours and 30 days, the `E`
+    /// lines. `None` from a daemon older than 0.10.0 (0.9.x sent a since-start
+    /// `D` line, which is skipped).
+    pub decoy: Option<(DecoyWin, DecoyWin)>,
 }
 
 /// What `nexus stat` shows about the certificate, read from the database
@@ -2163,7 +2350,7 @@ fn conn_table(rows: &[UserRow], cert: &CertView) -> String {
     .render()
 }
 
-fn traffic_table(rows: &[UserRow], decoy: Option<&(DecoyUse, DecoyUse)>) -> String {
+fn traffic_table(rows: &[UserRow], decoy: Option<&(DecoyWin, DecoyWin)>) -> String {
     let names: Vec<String> = rows.iter().map(display_name).collect();
     let cells: Vec<[String; 6]> = rows
         .iter()
@@ -2179,21 +2366,23 @@ fn traffic_table(rows: &[UserRow], decoy: Option<&(DecoyUse, DecoyUse)>) -> Stri
         })
         .collect();
     // Decoy rows sit under the same columns, below a rule, and never feed a
-    // user row. They count since the daemon started, so only the first
-    // three number columns carry values (see the note under the table).
-    let decoy_rows: Vec<(String, [String; 3])> = decoy
+    // user row. The count rides in the 合计 cell of each window.
+    let decoy_rows: Vec<(String, [String; 6])> = decoy
         .map(|(v, h)| {
-            [("VLESS", v), ("Hy2", h)]
+            [("伪装 VLESS", v), ("伪装 Hy2", h)]
                 .into_iter()
-                .map(|(label, d)| {
-                    (
-                        format!("伪装 {label} ({} 次)", d.count),
+                .map(|(label, w)| {
+                    let cells = |d: &DecoyUse| {
                         [
                             human(d.up),
                             human(d.down),
-                            human(d.up.saturating_add(d.down)),
-                        ],
-                    )
+                            format!("{} ({}次)", human(d.up.saturating_add(d.down)), d.count),
+                        ]
+                    };
+                    let (a, b) = (cells(&w.h24), cells(&w.d30));
+                    let [a0, a1, a2] = a;
+                    let [b0, b1, b2] = b;
+                    (label.to_string(), [a0, a1, a2, b0, b1, b2])
                 })
                 .collect()
         })
@@ -2203,9 +2392,7 @@ fn traffic_table(rows: &[UserRow], decoy: Option<&(DecoyUse, DecoyUse)>) -> Stri
     let mut w = vec![col_width(&["用户"], &label_col)];
     for i in 0..6 {
         let mut col: Vec<String> = cells.iter().map(|c| c[i].clone()).collect();
-        if i < 3 {
-            col.extend(decoy_rows.iter().map(|(_, c)| c[i].clone()));
-        }
+        col.extend(decoy_rows.iter().map(|(_, c)| c[i].clone()));
         w.push(col_width(&["上行", "下行", "合计"][i % 3..i % 3 + 1], &col).max(6));
     }
     // Each group header spans three columns; its text area is the sum of
@@ -2262,9 +2449,6 @@ fn traffic_table(rows: &[UserRow], decoy: Option<&(DecoyUse, DecoyUse)>) -> Stri
             for v in c {
                 r.push(Cell::new(v, Align::Right));
             }
-            for _ in 0..3 {
-                r.push(Cell::new("", Align::Right));
-            }
             d.push(r);
         }
         borders.push((all(n, true), all(n, true), vec![true; n]));
@@ -2280,19 +2464,29 @@ fn traffic_table(rows: &[UserRow], decoy: Option<&(DecoyUse, DecoyUse)>) -> Stri
 }
 
 pub fn render(rows: &[UserRow], daemon: bool, live: Option<&Resources>, cert: &CertView) -> String {
+    let decoy = live.filter(|_| daemon).and_then(|r| r.decoy);
+    render_with(rows, daemon, live, cert, decoy.as_ref())
+}
+
+/// [`render`] with the decoy rows given: from the daemon's reply, or from the
+/// traffic file when the daemon is stopped.
+pub fn render_with(
+    rows: &[UserRow],
+    daemon: bool,
+    live: Option<&Resources>,
+    cert: &CertView,
+    decoy: Option<&(DecoyWin, DecoyWin)>,
+) -> String {
     let mut out = status_table(rows, daemon, live, cert);
     if daemon {
         out.push_str("\n连接\n");
         out.push_str(&conn_table(rows, cert));
     }
     out.push_str("\n流量\n");
-    let decoy = live.filter(|_| daemon).and_then(|r| r.decoy.as_ref());
     out.push_str(&traffic_table(rows, decoy));
     out.push_str("  上行 = 客户端 → 服务器，下行 = 服务器 → 客户端\n");
     if decoy.is_some() {
-        out.push_str(
-            "  伪装 = 没通过认证、被引到伪装页的访问（不计入用户），自守护进程启动起累计\n",
-        );
+        out.push_str("  伪装 = 没通过认证、被引到伪装页的访问，不计入用户；括号里是次数\n");
     }
     out
 }
@@ -2712,23 +2906,42 @@ mod tests {
         }
     }
 
+    /// 46.0 KiB in 14 hits over 24 hours for VLESS, and so on.
+    fn example_decoy() -> (DecoyWin, DecoyWin) {
+        (
+            DecoyWin {
+                h24: DecoyUse {
+                    count: 14,
+                    up: 6 * 1024,
+                    down: 40 * 1024,
+                },
+                d30: DecoyUse {
+                    count: 212,
+                    up: 91 * 1024,
+                    down: 1280 * 1024,
+                },
+            },
+            DecoyWin {
+                h24: DecoyUse {
+                    count: 3,
+                    up: 480,
+                    down: 1_650,
+                },
+                d30: DecoyUse {
+                    count: 0,
+                    up: 0,
+                    down: 0,
+                },
+            },
+        )
+    }
+
     /// Fixed resource values for the snapshot tests (times relative to now).
     fn example_resources() -> Resources {
         Resources {
             rss: Some(14 * 1024 * 1024 + 3 * 1024 * 1024 / 10),
             heap: Some(3 * 1024 * 1024 + 1024 * 1024 / 10),
-            decoy: Some((
-                DecoyUse {
-                    count: 12,
-                    up: 7_400,
-                    down: 96_000,
-                },
-                DecoyUse {
-                    count: 3,
-                    up: 480,
-                    down: 1_650,
-                },
-            )),
+            decoy: Some(example_decoy()),
             ceiling: 200 * 1024 * 1024,
             pool_used: 0,
             pool_budget: 96 * 1024 * 1024,
@@ -2799,19 +3012,19 @@ mod tests {
 └───────┴────────────┴──────────┴────────────┴───────────────┘
 
 流量
-┌────────────────────┬─────────────────────────────────┬────────────────────────────────┐
-│ 用户               │          过去 24 小时           │           过去 30 天           │
-│                    ├──────────┬──────────┬───────────┼──────────┬──────────┬──────────┤
-│                    │     上行 │     下行 │      合计 │     上行 │     下行 │     合计 │
-├────────────────────┼──────────┼──────────┼───────────┼──────────┼──────────┼──────────┤
-│ alice              │ 18.8 MiB │ 23.5 MiB │  42.3 MiB │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │
-│ bob                │  2.6 KiB │ 15.3 KiB │  17.9 KiB │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │
-├────────────────────┼──────────┼──────────┼───────────┼──────────┼──────────┼──────────┤
-│ 伪装 VLESS (12 次) │  7.2 KiB │ 93.8 KiB │ 101.0 KiB │          │          │          │
-│ 伪装 Hy2 (3 次)    │    480 B │  1.6 KiB │   2.1 KiB │          │          │          │
-└────────────────────┴──────────┴──────────┴───────────┴──────────┴──────────┴──────────┘
+┌────────────┬───────────────────────────────────────┬───────────────────────────────────────┐
+│ 用户       │             过去 24 小时              │              过去 30 天               │
+│            ├──────────┬──────────┬─────────────────┼──────────┬──────────┬─────────────────┤
+│            │     上行 │     下行 │            合计 │     上行 │     下行 │            合计 │
+├────────────┼──────────┼──────────┼─────────────────┼──────────┼──────────┼─────────────────┤
+│ alice      │ 18.8 MiB │ 23.5 MiB │        42.3 MiB │ 18.8 MiB │ 23.5 MiB │        42.3 MiB │
+│ bob        │  2.6 KiB │ 15.3 KiB │        17.9 KiB │  2.6 KiB │ 15.3 KiB │        17.9 KiB │
+├────────────┼──────────┼──────────┼─────────────────┼──────────┼──────────┼─────────────────┤
+│ 伪装 VLESS │  6.0 KiB │ 40.0 KiB │ 46.0 KiB (14次) │ 91.0 KiB │  1.2 MiB │ 1.3 MiB (212次) │
+│ 伪装 Hy2   │    480 B │  1.6 KiB │   2.1 KiB (3次) │      0 B │      0 B │       0 B (0次) │
+└────────────┴──────────┴──────────┴─────────────────┴──────────┴──────────┴─────────────────┘
   上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
-  伪装 = 没通过认证、被引到伪装页的访问（不计入用户），自守护进程启动起累计
+  伪装 = 没通过认证、被引到伪装页的访问，不计入用户；括号里是次数
 ";
         assert_eq!(
             render(
@@ -3476,6 +3689,146 @@ pub fn cmd_user_stats(db: &Path, user: &str) -> Result<()> {
     Ok(())
 }
 
+/// One local day of decoy-page traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecoyDay {
+    /// Local day number, as in [`DayTraffic`].
+    pub day: i64,
+    pub vless: DecoyUse,
+    pub hy2: DecoyUse,
+}
+
+/// The decoy buckets split into calendar days for the UTC offset, the last
+/// `days` days ending today, oldest first, empty days present as zeros: the
+/// same bucketing as [`daily`].
+pub fn decoy_daily(h: &History, now: u64, offset_min: i16, days: i64) -> Vec<DecoyDay> {
+    let off = offset_min as i64 * 60;
+    let today = (now as i64 + off).div_euclid(86400);
+    let first = today - days + 1;
+    let mut out: Vec<DecoyDay> = (first..=today)
+        .map(|day| DecoyDay {
+            day,
+            ..Default::default()
+        })
+        .collect();
+    for kind in [DECOY_VLESS, DECOY_HY2] {
+        for (hour, d) in h.decoy_buckets(kind) {
+            let day = (hour as i64 * 3600 + off).div_euclid(86400);
+            if day >= first && day <= today {
+                let e = &mut out[(day - first) as usize];
+                let t = if kind == DECOY_VLESS {
+                    &mut e.vless
+                } else {
+                    &mut e.hy2
+                };
+                t.count = t.count.saturating_add(d.count);
+                t.up = t.up.saturating_add(d.up);
+                t.down = t.down.saturating_add(d.down);
+            }
+        }
+    }
+    out
+}
+
+/// `nexus stat --decoy`: per day, the hits and bytes of both decoy pages,
+/// newest day on top, a 30-day total at the bottom.
+pub fn render_decoy_daily(days: &[DecoyDay], offset_min: i16) -> String {
+    let title = format!(
+        "伪装页  最近 30 天每日访问（按{}，新的在上）",
+        tz_label(offset_min)
+    );
+    let mut sum = DecoyDay::default();
+    for d in days {
+        for (t, x) in [(&mut sum.vless, &d.vless), (&mut sum.hy2, &d.hy2)] {
+            t.count = t.count.saturating_add(x.count);
+            t.up = t.up.saturating_add(x.up);
+            t.down = t.down.saturating_add(x.down);
+        }
+    }
+    let cells = |d: &DecoyDay| -> [String; 6] {
+        [
+            d.vless.count.to_string(),
+            human(d.vless.up),
+            human(d.vless.down),
+            d.hy2.count.to_string(),
+            human(d.hy2.up),
+            human(d.hy2.down),
+        ]
+    };
+    let dates: Vec<String> = days.iter().map(|d| month_day(d.day)).collect();
+    let body_cells: Vec<[String; 6]> = days.iter().rev().map(cells).collect();
+    let foot_cells = cells(&sum);
+    let heads = ["次数", "上行", "下行", "次数", "上行", "下行"];
+    let mut w = vec![col_width(&["日期", "30 天合计"], &dates)];
+    for i in 0..6 {
+        let mut col: Vec<String> = body_cells.iter().map(|c| c[i].clone()).collect();
+        col.push(foot_cells[i].clone());
+        w.push(col_width(&[heads[i]], &col));
+    }
+    let n = 7;
+    let group = vec![
+        Cell::new("日期", Align::Left),
+        Cell::new("VLESS", Align::Center).span(3),
+        Cell::new("Hy2", Align::Center).span(3),
+    ];
+    let mut sub = vec![Cell::new("", Align::Left)];
+    for h in heads {
+        sub.push(Cell::new(h, Align::Right));
+    }
+    let row = |label: &str, c: &[String; 6]| {
+        let mut r = vec![Cell::new(label, Align::Left)];
+        for v in c {
+            r.push(Cell::new(v, Align::Right));
+        }
+        r
+    };
+    let body: Vec<Vec<Cell>> = (0..days.len())
+        .map(|i| row(&dates[days.len() - 1 - i], &body_cells[i]))
+        .collect();
+    let foot = vec![row("30 天合计", &foot_cells)];
+    // Same frame as the 流量 table: no line across the 日期 column in the
+    // middle of the two-row header, groups split at the fourth column.
+    let mut mid_seg = vec![true; n];
+    mid_seg[0] = false;
+    let mut top_down = outer_and(n, &[4]);
+    top_down[1] = true;
+    let mid_up = outer_and(n, &[1, 4]);
+    let borders = vec![
+        (all(n, false), top_down, vec![true; n]),
+        (mid_up, all(n, true), mid_seg),
+        (all(n, true), all(n, true), vec![true; n]),
+        (all(n, true), all(n, true), vec![true; n]),
+        (all(n, true), all(n, false), vec![true; n]),
+    ];
+    let table = Table {
+        w,
+        borders,
+        rows: vec![vec![group], vec![sub], body, foot],
+    }
+    .render();
+    format!("{title}\n{table}")
+}
+
+/// `nexus stat --decoy`. The daemon has the counters not flushed yet; without
+/// it the traffic file is the source, as for `nexus stat USER`.
+pub fn cmd_decoy_stats(db: &Path) -> Result<()> {
+    let cfg = crate::config::Config::load(db).ok();
+    let offset = cfg.as_ref().map(|c| c.tz_offset_min()).unwrap_or(8 * 60);
+    let (hist, live) = match query_decoy_history(db)? {
+        Some(h) => (h, true),
+        None => (load_history(&traffic_path(db))?, false),
+    };
+    let days = decoy_daily(&hist, crate::util::now_unix(), offset, 30);
+    print!("{}", render_decoy_daily(&days, offset));
+    let note = "  伪装 = 没通过认证、被引到伪装页的访问，不计入用户；上行 = 客户端 → 服务器，下行 = 服务器 → 客户端";
+    if live {
+        println!("{note}");
+    } else {
+        println!("{note}；守护进程未运行，只统计已落盘的");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod client_tests {
     use super::*;
@@ -3671,144 +4024,436 @@ mod end_by_tests {
 mod decoy_tests {
     use super::*;
 
-    fn rows() -> Vec<UserRow> {
+    const H: u64 = 3600;
+
+    fn users() -> Vec<UserRow> {
+        let row = |name: &str, h24: Pair, d30: Pair| UserRow {
+            name: name.into(),
+            current: true,
+            vless: 0,
+            hy2: 0,
+            ips: Vec::new(),
+            hy2_clients: 0,
+            h24,
+            d30,
+        };
         vec![
-            UserRow {
-                name: "alice".into(),
-                current: true,
-                vless: 0,
-                hy2: 0,
-                ips: Vec::new(),
-                hy2_clients: 0,
-                h24: (1024, 2048),
-                d30: (4096, 8192),
-            },
-            UserRow {
-                name: "bob".into(),
-                current: true,
-                vless: 0,
-                hy2: 0,
-                ips: Vec::new(),
-                hy2_clients: 0,
-                h24: (0, 0),
-                d30: (0, 0),
-            },
+            row("alice", (1024, 2048), (4096, 8192)),
+            row("bob", (0, 0), (0, 0)),
         ]
     }
 
-    fn decoy() -> (DecoyUse, DecoyUse) {
+    fn du(count: u64, up: u64, down: u64) -> DecoyUse {
+        DecoyUse { count, up, down }
+    }
+
+    /// The bytes 0.9.x wrote: version 1, users only.
+    fn v1_file(users: &[(&str, &[(u32, u64, u64)])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(users.len() as u32).to_be_bytes());
+        for (name, buckets) in users {
+            body.push(name.len() as u8);
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&(buckets.len() as u32).to_be_bytes());
+            for (h, u, d) in *buckets {
+                body.extend_from_slice(&h.to_be_bytes());
+                body.extend_from_slice(&u.to_be_bytes());
+                body.extend_from_slice(&d.to_be_bytes());
+            }
+        }
+        let sum = crypto::sha256(&body);
+        let mut out = b"NXTR".to_vec();
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&sum[..16]);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn a_version_1_file_loads_with_empty_decoy_and_upgrades_on_write() {
+        let v1 = v1_file(&[
+            ("alice", &[(100, 1, 2), (101, 3, 4)]),
+            ("bob", &[(100, 5, 6)]),
+        ]);
+        let h = History::decode(&v1).unwrap();
+        assert_eq!(h.buckets("alice"), vec![(100, (1, 2)), (101, (3, 4))]);
+        assert_eq!(h.buckets("bob"), vec![(100, (5, 6))]);
+        assert!(h.decoy_buckets(DECOY_VLESS).is_empty());
+        assert!(h.decoy_buckets(DECOY_HY2).is_empty());
+        assert_eq!(h.decoy_windows(101), Default::default());
+        // The next write is version 2 and keeps every user bucket.
+        let v2 = h.encode();
+        assert_eq!(&v2[4..6], &2u16.to_be_bytes());
+        assert_eq!(History::decode(&v2).unwrap(), h);
+        // Through the daemon's own load and flush.
+        let dir = std::env::temp_dir().join(format!("nexus-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nexus.db.traffic");
+        std::fs::write(&path, &v1).unwrap();
+        let st = Stats::load(path.clone(), &["alice".to_string(), "bob".to_string()]);
+        st.decoy_vless.add(10, 20);
+        st.flush_now(101 * H);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[4..6], &2u16.to_be_bytes());
+        let back = History::decode(&bytes).unwrap();
+        assert_eq!(back.buckets("alice"), vec![(100, (1, 2)), (101, (3, 4))]);
+        assert_eq!(back.decoy_buckets(DECOY_VLESS), vec![(101, du(1, 10, 20))]);
+        assert!(!dir.join("nexus.db.traffic.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_2_roundtrips_and_bad_files_are_refused() {
+        let mut h = History::default();
+        h.add("alice", 100, 1, 2);
+        h.add_decoy(DECOY_VLESS, 100, du(3, 30, 300));
+        h.add_decoy(DECOY_VLESS, 102, du(1, 1, 1));
+        h.add_decoy(DECOY_HY2, 101, du(7, 70, 700));
+        let bytes = h.encode();
+        let back = History::decode(&bytes).unwrap();
+        assert_eq!(back, h);
+        assert_eq!(
+            back.decoy_buckets(DECOY_VLESS),
+            vec![(100, du(3, 30, 300)), (102, du(1, 1, 1))]
+        );
+        assert_eq!(back.decoy_buckets(DECOY_HY2), vec![(101, du(7, 70, 700))]);
+        // Same hour twice adds up; an empty history still encodes as v2.
+        let mut twice = History::default();
+        twice.add_decoy(DECOY_HY2, 5, du(1, 2, 3));
+        twice.add_decoy(DECOY_HY2, 5, du(1, 2, 3));
+        assert_eq!(twice.decoy_buckets(DECOY_HY2), vec![(5, du(2, 4, 6))]);
+        assert_eq!(&History::default().encode()[4..6], &2u16.to_be_bytes());
+        // A version 3 file, a short body and trailing bytes are errors.
+        let mut v3 = bytes.clone();
+        v3[5] = 3;
+        assert!(History::decode(&v3).is_err());
+        let mut short = bytes.clone();
+        short.truncate(short.len() - 8);
+        assert!(History::decode(&short).is_err());
+        let mut trail = h.clone().encode();
+        let body_len = trail.len() - HEADER + 1;
+        trail.push(0);
+        trail[6..10].copy_from_slice(&(body_len as u32).to_be_bytes());
+        let sum = crypto::sha256(&trail[HEADER..]);
+        trail[10..26].copy_from_slice(&sum[..16]);
+        assert!(History::decode(&trail).is_err());
+        // A v2 body cut after the users section (a v1 body marked v2).
+        let mut cut = v1_file(&[("alice", &[(1, 1, 1)])]);
+        cut[5] = 2;
+        assert!(History::decode(&cut).is_err());
+    }
+
+    #[test]
+    fn decoy_buckets_older_than_thirty_days_are_pruned_with_the_users() {
+        let now_hour = 1_000_000u32;
+        let oldest = now_hour - (KEEP_HOURS - 1);
+        let mut h = History::default();
+        h.add("alice", oldest - 1, 1, 1);
+        h.add_decoy(DECOY_VLESS, oldest - 1, du(1, 1, 1));
+        h.add_decoy(DECOY_VLESS, oldest, du(2, 2, 2));
+        h.add_decoy(DECOY_HY2, oldest - 5, du(9, 9, 9));
+        h.add_decoy(DECOY_HY2, now_hour, du(4, 4, 4));
+        assert!(h.prune(now_hour));
+        assert_eq!(h.decoy_buckets(DECOY_VLESS), vec![(oldest, du(2, 2, 2))]);
+        assert_eq!(h.decoy_buckets(DECOY_HY2), vec![(now_hour, du(4, 4, 4))]);
+        assert!(h.names().next().is_none(), "the old user bucket went too");
+        assert!(!h.prune(now_hour), "nothing left to drop");
+        // Only decoy buckets are old: still a change.
+        let mut d = History::default();
+        d.add_decoy(DECOY_HY2, 1, du(1, 1, 1));
+        assert!(d.prune(now_hour));
+    }
+
+    #[test]
+    fn windows_sum_24h_and_30d_and_include_unflushed_counters() {
+        let now = 1_797_000_000 / H * H + 5 * 60;
+        let hour = (now / H) as u32;
+        let mut h = History::default();
+        h.add_decoy(DECOY_VLESS, hour - 24, du(100, 1000, 10_000)); // 25 h ago: 30 d only
+        h.add_decoy(DECOY_VLESS, hour - 23, du(2, 20, 200)); // inside 24 h
+        h.add_decoy(DECOY_VLESS, hour - (KEEP_HOURS - 1), du(5, 50, 500)); // the oldest kept
+        h.add_decoy(DECOY_VLESS, hour - KEEP_HOURS, du(7, 7, 7)); // out
+        h.add_decoy(DECOY_HY2, hour, du(1, 10, 100));
+        let st = Stats::new(PathBuf::from("/nonexistent/x.traffic"), &[], h);
+        // Live, not yet in any bucket.
+        st.decoy_vless.add(3, 30);
+        st.decoy_hy2.add(1, 1);
+        {
+            let mut g = st.decoy_hy2.begin();
+            g.up = 4;
+            g.down = 8;
+        }
+        let (v, y) = st.decoy_windows(now);
+        assert_eq!(v.h24, du(3, 23, 230));
+        assert_eq!(v.d30, du(108, 1073, 10_730));
+        assert_eq!(y.h24, du(3, 15, 109));
+        assert_eq!(y.d30, y.h24);
+        // Rolled once: asking again does not count them twice.
+        assert_eq!(st.decoy_windows(now), (v, y));
+        assert_eq!(st.decoy_vless.load(), DecoyUse::default());
+        // And the live counters land in the current hour's bucket.
+        let hist = st.history(now);
+        assert_eq!(
+            hist.decoy_buckets(DECOY_VLESS).last(),
+            Some(&(hour, du(1, 3, 30)))
+        );
+    }
+
+    #[test]
+    fn reply_carries_the_windows_and_old_lines_are_ignored() {
+        let res = Resources {
+            decoy: Some(example_decoy_pair()),
+            ceiling: 1,
+            ..Resources::default()
+        };
+        let text = encode_reply(&users(), &res);
+        assert!(
+            text.contains("\nE\t0\t14\t6144\t40960\t212\t93184\t1310720\n"),
+            "{text}"
+        );
+        assert!(text.contains("\nE\t1\t3\t480\t1650\t0\t0\t0\n"), "{text}");
+        let (_, got) = parse_reply(&text).unwrap();
+        assert_eq!(got.unwrap().decoy, Some(example_decoy_pair()));
+        // 0.9.x sent a since-start `D` line: no decoy rows, no error.
+        let old = "NEXUS-STATS 1\nR\t-\t1\t0\t0\t0\t0\t0\t0\t-\nD\t12\t1\t2\t3\t4\t5\n";
+        assert_eq!(parse_reply(old).unwrap().1.unwrap().decoy, None);
+        // A daemon without any decoy line (0.8.x and older) likewise.
+        let none: String = text
+            .lines()
+            .filter(|l| !l.starts_with("E\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(parse_reply(&none).unwrap().1.unwrap().decoy, None);
+    }
+
+    fn example_decoy_pair() -> (DecoyWin, DecoyWin) {
         (
-            DecoyUse {
-                count: 12,
-                up: 6 * 1024,
-                down: 90 * 1024,
+            DecoyWin {
+                h24: du(14, 6144, 40960),
+                d30: du(212, 93184, 1_310_720),
             },
-            DecoyUse {
-                count: 3,
-                up: 300,
-                down: 1500,
+            DecoyWin {
+                h24: du(3, 480, 1650),
+                d30: du(0, 0, 0),
             },
         )
     }
 
     #[test]
-    fn meter_counts_once_per_exchange_and_the_guard_adds_bytes_on_drop() {
-        let m = DecoyMeter::default();
-        m.add(10, 20);
-        {
-            let mut g = m.begin();
-            assert_eq!(m.load().count, 2, "counted when it starts");
-            g.up = 5;
-            g.down = 7;
-            assert_eq!(m.load().up, 10, "bytes land at drop");
-        }
+    fn decoy_history_reply_roundtrip_leaves_the_user_history_reply_alone() {
+        let mut h = History::default();
+        h.add("alice", 100, 1, 2);
+        h.add_decoy(DECOY_VLESS, 100, du(3, 30, 300));
+        h.add_decoy(DECOY_HY2, 99, du(1, 2, 3));
+        let text = encode_decoy_history(&h);
+        let got = parse_decoy_history(&text).unwrap();
+        assert_eq!(got.decoy_buckets(DECOY_VLESS), h.decoy_buckets(DECOY_VLESS));
+        assert_eq!(got.decoy_buckets(DECOY_HY2), h.decoy_buckets(DECOY_HY2));
+        assert!(got.names().next().is_none());
+        assert!(parse_decoy_history("ERR unknown command\n").is_err());
+        assert!(parse_decoy_history("NEXUS-DECOY 1\nB\t2\t1\t1\t1\t1\n").is_err());
+        assert!(parse_decoy_history("NEXUS-DECOY 1\nB\t0\t1\t1\n").is_err());
+        // The history an older CLI reads is exactly what it was.
         assert_eq!(
-            m.load(),
-            DecoyUse {
-                count: 2,
-                up: 15,
-                down: 27
+            encode_history(&h),
+            "NEXUS-HISTORY 1\nD\talice\nB\t100\t1\t2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_socket_serves_decoy_windows_and_history() {
+        let dir = std::env::temp_dir().join(format!("nexus-decoyctl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("nexus.db");
+        let now = crate::util::now_unix();
+        let hour = (now / H) as u32;
+        let mut hist = History::default();
+        hist.add_decoy(DECOY_HY2, hour - 30, du(5, 50, 500));
+        let st = Arc::new(Stats::new(traffic_path(&db), &[], hist));
+        st.decoy_vless.add(11, 22); // not flushed yet
+        tokio::spawn(serve_control(Arc::clone(&st), socket_path(&db)));
+        let dbp = db.clone();
+        let (res, dh) = loop {
+            let d = dbp.clone();
+            let r = tokio::task::spawn_blocking(move || {
+                Ok::<_, crate::error::Error>((query_daemon(&d)?, query_decoy_history(&d)?))
+            })
+            .await
+            .unwrap();
+            match r {
+                Ok((Some((_, res)), Some(dh))) => break (res.unwrap(), dh),
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
             }
-        );
-    }
-
-    #[test]
-    fn reply_carries_the_decoy_line_and_old_readers_skip_it() {
-        let res = Resources {
-            decoy: Some(decoy()),
-            ceiling: 1,
-            ..Resources::default()
         };
-        let text = encode_reply(&rows(), &res);
-        assert!(
-            text.contains("\nD\t12\t6144\t92160\t3\t300\t1500\n"),
-            "{text}"
+        let (v, y) = res.decoy.unwrap();
+        assert_eq!(v.h24, du(1, 11, 22), "the live counter is in the reply");
+        assert_eq!(y.h24, DecoyUse::default());
+        assert_eq!(y.d30, du(5, 50, 500));
+        assert_eq!(
+            dh.decoy_buckets(DECOY_HY2),
+            vec![(hour - 30, du(5, 50, 500))]
         );
-        let (_, got) = parse_reply(&text).unwrap();
-        assert_eq!(got.unwrap().decoy, Some(decoy()));
-        // A reply without the line (an older daemon) has no decoy rows.
-        let old: String = text
-            .lines()
-            .filter(|l| !l.starts_with("D\t"))
-            .map(|l| format!("{l}\n"))
-            .collect();
-        assert_eq!(parse_reply(&old).unwrap().1.unwrap().decoy, None);
+        assert_eq!(dh.decoy_buckets(DECOY_VLESS), vec![(hour, du(1, 11, 22))]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn decoy_rows_line_up_under_the_traffic_columns_and_stay_out_of_users() {
-        let d = decoy();
-        let with = traffic_table(&rows(), Some(&d));
-        let without = traffic_table(&rows(), None);
-        // Every line of the table is the same display width, CJK included.
-        let widths: Vec<usize> = with.lines().filter(|l| !l.is_empty()).map(dw).collect();
-        assert!(widths.windows(2).all(|w| w[0] == w[1]), "{with}");
-        // The two rows sit below a rule, under the 上行 / 下行 / 合计 columns.
-        assert!(with.contains("伪装 VLESS (12 次)"), "{with}");
-        assert!(with.contains("伪装 Hy2 (3 次)"), "{with}");
-        let lines: Vec<&str> = with.lines().collect();
-        let v = lines.iter().position(|l| l.contains("伪装 VLESS")).unwrap();
+    fn the_traffic_table_fills_both_windows_and_lines_up() {
+        let (v, y) = example_decoy_pair();
+        let t = traffic_table(&users(), Some(&(v, y)));
+        let widths: Vec<usize> = t.lines().filter(|l| !l.is_empty()).map(dw).collect();
+        assert!(widths.windows(2).all(|w| w[0] == w[1]), "{t}");
+        let vl = t.lines().find(|l| l.contains("伪装 VLESS")).unwrap();
+        let hl = t.lines().find(|l| l.contains("伪装 Hy2")).unwrap();
         assert!(
-            lines[v - 1].starts_with('├') && lines[v - 1].contains('┼'),
-            "{with}"
+            vl.contains("46.0 KiB (14次)") && vl.contains("1.3 MiB (212次)"),
+            "{t}"
         );
         assert!(
-            lines[v].contains("6.0 KiB")
-                && lines[v].contains("90.0 KiB")
-                && lines[v].contains("96.0 KiB"),
-            "{with}"
+            hl.contains("2.1 KiB (3次)") && hl.contains("0 B (0次)"),
+            "{t}"
         );
-        assert!(
-            lines[v + 1].contains("300 B")
-                && lines[v + 1].contains("1.5 KiB")
-                && lines[v + 1].contains("1.8 KiB"),
-            "{with}"
+        // No count in the label cell, and the old since-start wording is gone.
+        assert!(vl.starts_with("│ 伪装 VLESS │"), "{t}");
+        let cert = CertView::default();
+        let live = render_with(&users(), true, None, &cert, Some(&(v, y)));
+        assert!(!live.contains("自守护进程启动"), "{live}");
+        // Same count in both windows: the compact cell shows twice.
+        let same = (
+            DecoyWin {
+                h24: du(14, 6144, 40960),
+                d30: du(14, 6144, 40960),
+            },
+            DecoyWin::default(),
         );
-        // The user rows are byte-for-byte what they were without decoy.
+        let t2 = traffic_table(&users(), Some(&same));
+        assert_eq!(t2.matches("46.0 KiB (14次)").count(), 2, "{t2}");
+        // Decoy bytes never reach a user row or a total.
+        let without = traffic_table(&users(), None);
         for name in ["alice", "bob"] {
-            let a = with.lines().find(|l| l.contains(name)).unwrap();
+            let a = t.lines().find(|l| l.contains(name)).unwrap();
             let b = without.lines().find(|l| l.contains(name)).unwrap();
-            assert_eq!(a.split('│').nth(2), b.split('│').nth(2), "{name}");
+            let cells = |l: &str| {
+                l.split('│')
+                    .map(|c| c.trim().to_string())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(cells(a)[1..8], cells(b)[1..8], "{name}");
         }
         assert!(!without.contains("伪装"));
-        // The decoy bytes appear on the decoy rows only: a number of alice's
-        // is not their sum.
-        assert_eq!(with.matches("96.0 KiB").count(), 1, "{with}");
+        let rule = t.lines().position(|l| l.contains("伪装 VLESS")).unwrap() - 1;
+        assert!(t.lines().nth(rule).unwrap().starts_with('├'), "{t}");
     }
 
     #[test]
-    fn render_shows_the_decoy_rows_and_note_only_when_the_daemon_reports_them() {
+    fn stat_shows_decoy_rows_with_the_daemon_from_its_reply_and_without_it_from_the_file() {
         let cert = CertView::default();
         let res = Resources {
-            decoy: Some(decoy()),
+            decoy: Some(example_decoy_pair()),
             ..Resources::default()
         };
-        let live = render(&rows(), true, Some(&res), &cert);
-        assert!(live.contains("伪装 Hy2 (3 次)"), "{live}");
-        assert!(live.contains("自守护进程启动起累计"), "{live}");
-        let none = render(&rows(), true, Some(&Resources::default()), &cert);
-        assert!(!none.contains("伪装"), "{none}");
-        let stopped = render(&rows(), false, None, &cert);
-        assert!(!stopped.contains("伪装"), "{stopped}");
+        let live = render(&users(), true, Some(&res), &cert);
+        assert!(live.contains("46.0 KiB (14次)"), "{live}");
+        // An older daemon sends nothing: no rows.
+        let old = render(&users(), true, Some(&Resources::default()), &cert);
+        assert!(!old.contains("伪装"), "{old}");
+        // The daemon is down: the file's windows, zeros for a v1 file.
+        let now_hour = (crate::util::now_unix() / H) as u32;
+        let mut h = History::default();
+        h.add_decoy(DECOY_HY2, now_hour, du(2, 3, 4));
+        let off = render_with(
+            &users(),
+            false,
+            None,
+            &cert,
+            Some(&h.decoy_windows(now_hour)),
+        );
+        assert!(off.contains("7 B (2次)"), "{off}");
+        assert!(
+            off.contains("伪装 VLESS") && off.contains("0 B (0次)"),
+            "{off}"
+        );
+        assert!(!off.contains("连接"), "no connections table offline");
+    }
+
+    #[test]
+    fn decoy_days_follow_the_offset_like_user_days() {
+        let now = 1_797_000_000 - (1_797_000_000 % H) + 2 * H;
+        let hour = (now / H) as u32;
+        let mut h = History::default();
+        h.add_decoy(DECOY_VLESS, hour - 9, du(1, 10, 20));
+        h.add_decoy(DECOY_VLESS, hour, du(2, 1, 1));
+        h.add_decoy(DECOY_HY2, hour, du(4, 5, 6));
+        h.add_decoy(DECOY_HY2, hour - 24 * 40, du(9, 9, 9));
+        let bj = decoy_daily(&h, now, 8 * 60, 30);
+        assert_eq!(bj.len(), 30);
+        assert_eq!(bj[29].vless, du(2, 1, 1));
+        assert_eq!(bj[28].vless, du(1, 10, 20));
+        assert_eq!(bj[29].hy2, du(4, 5, 6));
+        assert_eq!(
+            bj[0],
+            DecoyDay {
+                day: bj[0].day,
+                ..Default::default()
+            }
+        );
+        let utc = decoy_daily(&h, now, 0, 30);
+        assert_eq!(utc[29].vless, du(3, 11, 21));
+        assert!(bj.windows(2).all(|w| w[1].day == w[0].day + 1));
+    }
+
+    #[test]
+    fn the_decoy_daily_table_is_rectangular_newest_first_with_a_total() {
+        let now = 1_797_000_000;
+        let hour = (now / H) as u32;
+        let mut h = History::default();
+        h.add_decoy(DECOY_VLESS, hour, du(14, 6144, 40960));
+        h.add_decoy(DECOY_VLESS, hour - 30, du(1, 100, 200));
+        h.add_decoy(DECOY_HY2, hour - 30, du(120, 1 << 20, 3 << 20));
+        let days = decoy_daily(&h, now, 480, 30);
+        let t = render_decoy_daily(&days, 480);
+        assert!(
+            t.starts_with("伪装页  最近 30 天每日访问（按北京时间，新的在上）\n"),
+            "{t}"
+        );
+        let table: Vec<&str> = t.lines().skip(1).collect();
+        let widths: Vec<usize> = table.iter().map(|l| dw(l)).collect();
+        assert!(widths.windows(2).all(|w| w[0] == w[1]), "{t}");
+        assert!(widths[0] <= 80, "fits a terminal: {}\n{t}", widths[0]);
+        assert!(
+            table[1].contains("日期") && table[1].contains("VLESS") && table[1].contains("Hy2"),
+            "{t}"
+        );
+        assert!(
+            table[3].contains("次数") && table[3].contains("上行") && table[3].contains("下行"),
+            "{t}"
+        );
+        // 30 days, newest first, then the total.
+        let rows: Vec<&&str> = table
+            .iter()
+            .filter(|l| l.contains("KiB") || l.contains(" B "))
+            .collect();
+        assert_eq!(rows.len(), 30 + 1, "{t}");
+        assert!(
+            rows[0].contains("14") && rows[0].contains("40.0 KiB"),
+            "{t}"
+        );
+        let total = table.iter().rev().nth(1).unwrap();
+        assert!(total.contains("30 天合计"), "{t}");
+        assert!(
+            total.contains("15")
+                && total.contains("120")
+                && total.contains("1.0 MiB")
+                && total.contains("3.0 MiB"),
+            "{t}"
+        );
+        let rules = table.iter().filter(|l| l.starts_with('├')).count();
+        assert_eq!(rules, 2, "{t}");
+        // A quiet month is all zeros, not an error.
+        let empty = render_decoy_daily(&decoy_daily(&History::default(), now, 480, 30), 480);
+        assert!(empty.contains("0 B"), "{empty}");
     }
 }

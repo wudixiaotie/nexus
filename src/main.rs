@@ -49,6 +49,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if matches!(opts.cmd, Command::DecoyStats) {
+        return match nexus::stats::cmd_decoy_stats(&opts.db) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nexus: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if let Command::UserStats(user) = &opts.cmd {
         return match nexus::stats::cmd_user_stats(&opts.db, user) {
             Ok(()) => ExitCode::SUCCESS,
@@ -135,6 +144,7 @@ fn dispatch_config_inner(opts: &Opts) -> nexus::Result<()> {
         | Command::Run
         | Command::Stats
         | Command::UserStats(_)
+        | Command::DecoyStats
         | Command::Upgrade(_)
         | Command::Version => {
             unreachable!()

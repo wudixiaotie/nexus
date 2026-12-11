@@ -36,6 +36,8 @@ pub enum Command {
     Stats,
     /// `nexus stat <user>`: that user's traffic per day.
     UserStats(String),
+    /// `nexus stat --decoy`: the decoy pages' hits and traffic per day.
+    DecoyStats,
     SetTimezone(String),
     DelTimezone,
     SetHy2Devices(String),
@@ -165,6 +167,15 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
         }
         if rest.len() == 2 && matches!(rest[1].as_str(), "-h" | "--help" | "help") {
             return Ok(Command::Help(stats_help()));
+        }
+        if rest[1..].iter().any(|a| a == "--decoy") {
+            if rest.len() == 2 {
+                return Ok(Command::DecoyStats);
+            }
+            return Err(err!(
+                "stat --decoy 不能和用户名或其他参数一起用：{}（--decoy 看的是伪装页，不是某个用户；用户名可以叫 decoy，查它用 nexus stat decoy）",
+                rest[1..].join(" ")
+            ));
         }
         if rest.len() == 2 && !rest[1].starts_with('-') {
             return Ok(Command::UserStats(rest[1].clone()));
@@ -407,6 +418,7 @@ nexus stat — 谁在线、各有多少连接、各用了多少流量
 用法
   nexus [--db PATH] stat
   nexus [--db PATH] stat USER
+  nexus [--db PATH] stat --decoy
 
 显示（三个表格）
   守护进程  每行一项，用横线分组：
@@ -423,8 +435,11 @@ nexus stat — 谁在线、各有多少连接、各用了多少流量
   连接      每个用户当前的 VLESS 代理数、Hy2 代理数（TCP 流和 UDP 会话）和
             Hy2 客户端数；来源 IP 后面的 ×N 是这个 IP 的代理数加 Hy2 客户端数
   流量      每个用户过去 24 小时、过去 30 天的上行、下行、合计。
-            守护进程在运行时，表尾有 伪装 VLESS / 伪装 Hy2 两行：被引到伪装页的
-            访问次数与上下行字节，自守护进程启动起累计，不计入任何用户。
+            表尾（横线下面）有 伪装 VLESS / 伪装 Hy2 两行：被引到伪装页的访问，
+            同样按过去 24 小时、过去 30 天统计，不计入任何用户；合计一列括号里
+            是次数，如 46.0 KiB (14次)。伪装页的历史和用户流量一起存在 <db>.traffic，
+            守护进程没运行时也能看；旧版守护进程不报告，这两行就不显示。
+            nexus stat --decoy 看它们最近 30 天的每日明细。
             上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
 
 守护进程没运行时不显示连接表格；守护进程表格只保留状态（未运行）和证书
@@ -449,6 +464,11 @@ stat USER
   nexus config set timezone +05:30 之类修改（-14:00 到 +14:00）。
   已删除但还有历史的用户也能查，标题会标“（已删除）”；没有这个用户则报错。
   守护进程在运行时包含还没落盘的流量；没运行时只统计已落盘的（每分钟落盘一次）。
+
+stat --decoy
+  伪装页最近 30 天每天的访问次数和上行、下行，分 VLESS（TCP 443）和 Hy2（UDP 443）
+  两组，新的一天在上，最后一行是 30 天合计。日期按上面同一个时区切分，数据来源
+  和 stat USER 相同。--decoy 是选项，不会和叫 decoy 的用户冲突；不能和用户名同用。
 
 访问日志（--log 指定的文件）每个代理连接两行：
   conn open  proto=vless|hy2|hy2-udp user=名字 src=来源IP:端口 dst=目标域名或IP:端口 fam=4|6
@@ -689,6 +709,27 @@ mod tests {
             matches!(Opts::parse(&args("stat extra")).unwrap().cmd, Command::UserStats(u) if u == "extra")
         );
         assert!(Opts::parse(&args("stat a b")).is_err());
+        // `--decoy` is an option, so a user may still be called `decoy`.
+        assert!(matches!(
+            Opts::parse(&args("stat --decoy")).unwrap().cmd,
+            Command::DecoyStats
+        ));
+        assert!(
+            matches!(Opts::parse(&args("stat decoy")).unwrap().cmd, Command::UserStats(u) if u == "decoy")
+        );
+        for bad in [
+            "stat --decoy alice",
+            "stat alice --decoy",
+            "stat --decoy --decoy",
+        ] {
+            let e = Opts::parse(&args(bad)).unwrap_err().to_string();
+            assert!(
+                e.contains("--decoy") && e.contains("不能和用户名"),
+                "{bad}: {e}"
+            );
+        }
+        let o = Opts::parse(&args("stat -h")).unwrap();
+        assert!(matches!(o.cmd, Command::Help(t) if t.contains("stat --decoy")));
         let o = Opts::parse(&args("stat -h")).unwrap();
         assert!(matches!(o.cmd, Command::Help(t) if t.contains("conn open")));
         let o = Opts::parse(&args("config -h")).unwrap();
