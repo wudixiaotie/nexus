@@ -127,10 +127,10 @@ case "$ARCH" in
 esac
 
 # 1. 安装基础依赖
-echo "-> [1/11] 安装基础工具、nftables 与 chrony..."
+echo "-> [1/10] 安装基础工具与 chrony..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq curl ca-certificates nftables chrony iproute2 >/dev/null
+apt-get install -y -qq curl ca-certificates chrony iproute2 >/dev/null
 # chrony：Reality 的时间戳和 ACME 都要求时钟正确。
 systemctl enable --now chrony >/dev/null 2>&1 || systemctl restart chrony >/dev/null 2>&1 || true
 
@@ -154,7 +154,7 @@ echo "=========================================="
 echo "-> 检测到系统架构: linux-$ARCH"
 
 # 0. 设置登录欢迎界面
-echo "-> [0/11] 设置新的登录欢迎界面..."
+echo "-> [0/10] 设置新的登录欢迎界面..."
 # Ubuntu 的 SSH 登录欢迎词由 PAM 运行 /etc/update-motd.d/* 生成，静态 /etc/motd 也会被显示。
 # 关掉系统自带的欢迎脚本，只留我们自己的。
 : > /etc/motd
@@ -190,7 +190,7 @@ fi
 echo "   [通过] 登录欢迎界面已设置"
 
 # 2. 设置主机名
-echo "-> [2/11] 设置主机名为 ${HOSTNAME}..."
+echo "-> [2/10] 设置主机名为 ${HOSTNAME}..."
 hostnamectl set-hostname "${HOSTNAME}" 2>/dev/null || { echo "${HOSTNAME}" > /etc/hostname; hostname "${HOSTNAME}"; }
 sed -i '/127.0.1.1/d' /etc/hosts
 echo "127.0.1.1 ${HOSTNAME}" >> /etc/hosts
@@ -198,57 +198,8 @@ echo "127.0.1.1 ${HOSTNAME}" >> /etc/hosts
 grep -qx "127.0.1.1 ${HOSTNAME}" /etc/hosts || die "/etc/hosts 中没有 ${HOSTNAME}"
 echo "   [通过] 主机名为 ${HOSTNAME}"
 
-# 3. 配置防火墙
-echo "-> [3/11] 配置并启用 nftables 防火墙规则..."
-# 只放行 SSH/tcp、443/tcp、443/udp。IPv6 邻居发现必须放行，否则出站 AAAA 会坏掉。
-# 不把 IPv6 协议栈整个关掉：ACME 和域名解析可能走到 IPv6。
-# Ubuntu 若启用了 ufw，它会在开机时覆盖规则，先停用。
-if command -v ufw >/dev/null 2>&1; then
-    ufw --force disable >/dev/null 2>&1 || true
-    systemctl disable --now ufw >/dev/null 2>&1 || true
-fi
-cat > /etc/nftables.conf << EOF
-#!/usr/sbin/nft -f
-
-flush ruleset
-
-table inet filter {
-    chain input {
-        type filter hook input priority 0; policy drop;
-
-        iifname "lo" accept
-        ct state established,related accept
-        ct state invalid drop
-        ip protocol icmp accept
-        icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
-
-        ip protocol tcp tcp dport { ${SSH_PORT}, 443 } accept
-        ip6 nexthdr tcp tcp dport { ${SSH_PORT}, 443 } accept
-        ip protocol udp udp dport 443 accept
-        ip6 nexthdr udp udp dport 443 accept
-    }
-
-    chain forward {
-        type filter hook forward priority 0; policy drop;
-    }
-
-    chain output {
-        type filter hook output priority 0; policy accept;
-    }
-}
-EOF
-chmod 600 /etc/nftables.conf
-nft -c -f /etc/nftables.conf
-systemctl enable nftables >/dev/null 2>&1
-systemctl restart nftables
-require_running nftables
-nft list chain inet filter input | grep -q "${SSH_PORT}" || die "防火墙规则里没有 SSH 端口 ${SSH_PORT}"
-nft list chain inet filter input | grep -q "443" || die "防火墙规则里没有 443"
-nft list chain inet filter input | grep -q "policy drop" || die "防火墙 input 不是 drop"
-echo "   [通过] nftables 已加载，放行 ${SSH_PORT}/tcp 与 443/tcp、443/udp"
-
-# 4. 补充 SSH 安全配置
-echo "-> [4/11] 补充 SSH 安全配置..."
+# 3. 补充 SSH 安全配置
+echo "-> [3/10] 补充 SSH 安全配置..."
 mkdir -p /etc/ssh/sshd_config.d
 # sshd 取先读到的值，Include 在主配置开头，所以文件名用 00- 排在 cloud-init 的 50-*.conf 前面。
 cat > /etc/ssh/sshd_config.d/00-nexus-hardening.conf << 'EOF'
@@ -283,8 +234,8 @@ else
     exit 1
 fi
 
-# 5. 配置 512MB Swap
-echo "-> [5/11] 配置 512MB Swap 防内存溢出..."
+# 4. 配置 512MB Swap
+echo "-> [4/10] 配置 512MB Swap 防内存溢出..."
 if [ ! -f /swapfile ]; then
     # 已经有别的交换空间（部分云主机自带）就不再创建。
     if [ -n "$(swapon --noheadings --show 2>/dev/null)" ]; then
@@ -309,8 +260,8 @@ else
     die "Swap 未启用"
 fi
 
-# 6. 内核参数
-echo "-> [6/11] 配置内核参数 (swappiness=20, fq, BBR)..."
+# 5. 内核参数
+echo "-> [5/10] 配置内核参数 (swappiness=20, fq, BBR)..."
 # 单独的 drop-in 文件，整文件覆盖，重复运行结果相同。
 # 不把 net.core.rmem_max / wmem_max 写进 sysctl：进程自己申请约 7 MiB 的 UDP 缓冲。
 cat > /etc/sysctl.d/99-nexus.conf << 'SYSCTL'
@@ -338,16 +289,16 @@ check_sysctl net.ipv4.tcp_congestion_control bbr
 check_sysctl net.ipv4.tcp_rmem "4096 87380 4194304"
 check_sysctl net.ipv4.tcp_wmem "4096 65536 4194304"
 
-# 7. 常用命令别名
-echo "-> [7/11] 配置常用命令别名..."
+# 6. 常用命令别名
+echo "-> [6/10] 配置常用命令别名..."
 mkdir -p /etc/profile.d
 cat > /etc/profile.d/aliases.sh << 'ALIASES'
 alias ll='ls -al'
 ALIASES
 chmod 644 /etc/profile.d/aliases.sh
 
-# 8. 下载官方静态二进制并安装 systemd 服务
-echo "-> [8/11] 下载并校验 nexus ${ARCH}..."
+# 7. 下载官方静态二进制并安装 systemd 服务
+echo "-> [7/10] 下载并校验 nexus ${ARCH}..."
 NEXUS_TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/wudixiaotie/nexus/releases/latest | sed -E 's|.*/tag/||')
 if [ -z "$NEXUS_TAG" ] || [ "$NEXUS_TAG" = "https://github.com/wudixiaotie/nexus/releases/latest" ]; then
     die "获取 Nexus 最新版本号失败，请检查网络连接。"
@@ -381,7 +332,7 @@ chmod 750 /var/log/nexus
 cat > /etc/systemd/system/nexus.service << 'EOF'
 [Unit]
 Description=VLESS Reality and Hysteria2
-After=network-online.target nftables.service chrony.service
+After=network-online.target chrony.service
 Wants=network-online.target
 
 [Service]
@@ -405,8 +356,8 @@ chmod 644 /etc/systemd/system/nexus.service
 systemctl daemon-reload
 echo "   [通过] systemd 服务 nexus.service 已安装"
 
-# 9. 只通过 nexus config 写入配置
-echo "-> [9/11] 写入域名、带宽、ACME 与用户..."
+# 8. 只通过 nexus config 写入配置
+echo "-> [8/10] 写入域名、带宽、ACME 与用户..."
 # nexus config 以 root 运行，会新建 root 所有的 <db>.lock。nexus 用户打不开它，
 # 服务启动就会 Permission denied，所以锁文件也要交给 nexus。
 own_db() {
@@ -434,8 +385,8 @@ done
 cfg check >/dev/null || die "配置不完整"
 echo "   [通过] 配置已写入 ${DB}"
 
-# 10. 启动并等待 TLS-ALPN-01 证书
-echo "-> [10/11] 启动 nexus 并等待证书..."
+# 9. 启动并等待 TLS-ALPN-01 证书
+echo "-> [9/10] 启动 nexus 并等待证书..."
 systemctl enable nexus >/dev/null 2>&1
 systemctl restart nexus
 sleep 2
@@ -462,8 +413,8 @@ curl -fsS --retry 2 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/" | g
     || die "回落页未通过 HTTPS 返回"
 echo "   [通过] https://${DOMAIN}/ 回落页"
 
-# 11. 汇总
-echo "-> [11/11] 完成"
+# 10. 汇总
+echo "-> [10/10] 完成"
 echo ""
 echo "=========================================="
 echo " 部署全部完成！服务已启动"
@@ -471,7 +422,7 @@ echo "=========================================="
 echo "1. 当前主机名:            $(hostname)"
 echo "2. 域名:                  ${DOMAIN}"
 echo "3. SSH 端口:              ${SSH_PORT} (已禁用密码登录，仅允许密钥)"
-echo "4. 防火墙状态:            nftables 已启用 (仅放行 ${SSH_PORT}/tcp, 443/tcp, 443/udp)"
+echo "4. 防火墙:                本脚本不改动防火墙，请确认已放行 443/tcp 与 443/udp"
 echo "5. 内核:                  bbr / fq，swappiness=20（未禁用 IPv6）"
 echo "6. Nexus:                 ${NEXUS_TAG}  用户 nexus  ${DB}"
 echo "7. 带宽:                  上行 ${BW_UP}  下行 ${BW_DOWN}"
