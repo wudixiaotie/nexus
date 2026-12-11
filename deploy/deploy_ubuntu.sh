@@ -10,7 +10,6 @@
 # nexus 至少需要一个用户才能启动；之后可用 nexus config add user <名字> 再添加。
 # 带宽是整台机器的上限：上行是客户端到 nexus，下行是 nexus 到客户端。
 # 整数单位是字节/秒；kbit / mbit / gbit（以及 kbps / mbps / gbps）是十进制比特/秒。
-# SSH 端口自动检测（sshd -T），不改动端口。
 # 服务是 /etc/systemd/system/nexus.service。注意：nexus upgrade 目前只会用
 # rc-service（OpenRC）重启服务，在 Ubuntu 上替换二进制后要自己 systemctl restart nexus。
 set -euo pipefail
@@ -113,12 +112,6 @@ ACME_DIRECTORY="https://acme-v02.api.letsencrypt.org/directory"
 DB="/var/lib/nexus/nexus.db"
 NEXUS="/usr/local/bin/nexus"
 
-if [ ! -s /root/.ssh/authorized_keys ]; then
-    echo "错误: 未检测到 /root/.ssh/authorized_keys 或文件为空！"
-    echo "为防止禁用密码登录后彻底失去服务器控制权，请先配置 SSH 公钥后再运行此脚本。"
-    exit 1
-fi
-
 ARCH=$(uname -m)
 case "$ARCH" in
     x86_64)  ARCH="amd64" ;;
@@ -127,34 +120,24 @@ case "$ARCH" in
 esac
 
 # 1. 安装基础依赖
-echo "-> [1/10] 安装基础工具与 chrony..."
+echo "-> [1/9] 安装基础工具与 chrony..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq curl ca-certificates chrony iproute2 >/dev/null
 # chrony：Reality 的时间戳和 ACME 都要求时钟正确。
 systemctl enable --now chrony >/dev/null 2>&1 || systemctl restart chrony >/dev/null 2>&1 || true
 
-# SSH 端口：自动检测，不改动。
-SSH_PORT=$(sshd -T 2>/dev/null | awk 'tolower($1) == "port" {print $2; exit}')
-if [ -z "$SSH_PORT" ]; then
-    SSH_PORT=$( { grep -rhoiE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config /etc/ssh/sshd_config.d 2>/dev/null || true; } | awk '{print $2; exit}')
-fi
-[ -n "$SSH_PORT" ] || SSH_PORT=22
-echo "$SSH_PORT" | grep -qE '^[0-9]+$' || die "无法检测到有效的 SSH 端口"
-echo "检测到 SSH 端口: ${SSH_PORT}"
-
 echo "=========================================="
 echo " 开始部署 Ubuntu nexus"
 echo " 系统    : ${PRETTY_NAME:-Ubuntu}"
 echo " 主机名  : ${HOSTNAME}"
 echo " 域名    : ${DOMAIN}"
-echo " SSH端口 : ${SSH_PORT}"
 echo " 带宽    : 上行 ${BW_UP}  下行 ${BW_DOWN}"
 echo "=========================================="
 echo "-> 检测到系统架构: linux-$ARCH"
 
 # 0. 设置登录欢迎界面
-echo "-> [0/10] 设置新的登录欢迎界面..."
+echo "-> [0/9] 设置新的登录欢迎界面..."
 # Ubuntu 的 SSH 登录欢迎词由 PAM 运行 /etc/update-motd.d/* 生成，静态 /etc/motd 也会被显示。
 # 关掉系统自带的欢迎脚本，只留我们自己的。
 : > /etc/motd
@@ -190,7 +173,7 @@ fi
 echo "   [通过] 登录欢迎界面已设置"
 
 # 2. 设置主机名
-echo "-> [2/10] 设置主机名为 ${HOSTNAME}..."
+echo "-> [2/9] 设置主机名为 ${HOSTNAME}..."
 hostnamectl set-hostname "${HOSTNAME}" 2>/dev/null || { echo "${HOSTNAME}" > /etc/hostname; hostname "${HOSTNAME}"; }
 sed -i '/127.0.1.1/d' /etc/hosts
 echo "127.0.1.1 ${HOSTNAME}" >> /etc/hosts
@@ -198,44 +181,8 @@ echo "127.0.1.1 ${HOSTNAME}" >> /etc/hosts
 grep -qx "127.0.1.1 ${HOSTNAME}" /etc/hosts || die "/etc/hosts 中没有 ${HOSTNAME}"
 echo "   [通过] 主机名为 ${HOSTNAME}"
 
-# 3. 补充 SSH 安全配置
-echo "-> [3/10] 补充 SSH 安全配置..."
-mkdir -p /etc/ssh/sshd_config.d
-# sshd 取先读到的值，Include 在主配置开头，所以文件名用 00- 排在 cloud-init 的 50-*.conf 前面。
-cat > /etc/ssh/sshd_config.d/00-nexus-hardening.conf << 'EOF'
-PermitRootLogin prohibit-password
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-EOF
-grep -qE '^Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config \
-    || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
-
-# Ubuntu 的服务名是 ssh（旧版是 sshd）。
-SSH_SVC=ssh
-systemctl list-unit-files ssh.service 2>/dev/null | grep -q '^ssh\.service' || SSH_SVC=sshd
-
-if sshd -t; then
-    # 先 reload；不行再 restart。reload 不会断开当前会话。
-    if ! systemctl reload "$SSH_SVC" >/dev/null 2>&1; then
-        systemctl restart "$SSH_SVC" >/dev/null 2>&1 || die "ssh 服务重载失败，请不要关闭当前会话"
-    fi
-    echo "   已设置 PermitRootLogin prohibit-password、PasswordAuthentication no、KbdInteractiveAuthentication no"
-    echo "   SSH 保持端口 ${SSH_PORT}，仅允许密钥登录。"
-    sshd_t=$(sshd -T 2>/dev/null || true)
-    echo "$sshd_t" | grep -qi "^port ${SSH_PORT}$" || die "sshd 实际端口不是 ${SSH_PORT}"
-    echo "$sshd_t" | grep -qi "^permitrootlogin prohibit-password$" || die "PermitRootLogin 未生效"
-    echo "$sshd_t" | grep -qi "^passwordauthentication no$" || die "PasswordAuthentication 不是 no"
-    if echo "$sshd_t" | grep -qi "^kbdinteractiveauthentication "; then
-        echo "$sshd_t" | grep -qi "^kbdinteractiveauthentication no$" || die "KbdInteractiveAuthentication 未生效"
-    fi
-    require_listen tcp "${SSH_PORT}"
-else
-    echo "错误: SSH 配置测试失败，未修改运行中的服务。"
-    exit 1
-fi
-
-# 4. 配置 512MB Swap
-echo "-> [4/10] 配置 512MB Swap 防内存溢出..."
+# 3. 配置 512MB Swap
+echo "-> [3/9] 配置 512MB Swap 防内存溢出..."
 if [ ! -f /swapfile ]; then
     # 已经有别的交换空间（部分云主机自带）就不再创建。
     if [ -n "$(swapon --noheadings --show 2>/dev/null)" ]; then
@@ -260,8 +207,8 @@ else
     die "Swap 未启用"
 fi
 
-# 5. 内核参数
-echo "-> [5/10] 配置内核参数 (swappiness=20, fq, BBR)..."
+# 4. 内核参数
+echo "-> [4/9] 配置内核参数 (swappiness=20, fq, BBR)..."
 # 单独的 drop-in 文件，整文件覆盖，重复运行结果相同。
 # 不把 net.core.rmem_max / wmem_max 写进 sysctl：进程自己申请约 7 MiB 的 UDP 缓冲。
 cat > /etc/sysctl.d/99-nexus.conf << 'SYSCTL'
@@ -289,16 +236,16 @@ check_sysctl net.ipv4.tcp_congestion_control bbr
 check_sysctl net.ipv4.tcp_rmem "4096 87380 4194304"
 check_sysctl net.ipv4.tcp_wmem "4096 65536 4194304"
 
-# 6. 常用命令别名
-echo "-> [6/10] 配置常用命令别名..."
+# 5. 常用命令别名
+echo "-> [5/9] 配置常用命令别名..."
 mkdir -p /etc/profile.d
 cat > /etc/profile.d/aliases.sh << 'ALIASES'
 alias ll='ls -al'
 ALIASES
 chmod 644 /etc/profile.d/aliases.sh
 
-# 7. 下载官方静态二进制并安装 systemd 服务
-echo "-> [7/10] 下载并校验 nexus ${ARCH}..."
+# 6. 下载官方静态二进制并安装 systemd 服务
+echo "-> [6/9] 下载并校验 nexus ${ARCH}..."
 NEXUS_TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/wudixiaotie/nexus/releases/latest | sed -E 's|.*/tag/||')
 if [ -z "$NEXUS_TAG" ] || [ "$NEXUS_TAG" = "https://github.com/wudixiaotie/nexus/releases/latest" ]; then
     die "获取 Nexus 最新版本号失败，请检查网络连接。"
@@ -356,8 +303,8 @@ chmod 644 /etc/systemd/system/nexus.service
 systemctl daemon-reload
 echo "   [通过] systemd 服务 nexus.service 已安装"
 
-# 8. 只通过 nexus config 写入配置
-echo "-> [8/10] 写入域名、带宽、ACME 与用户..."
+# 7. 只通过 nexus config 写入配置
+echo "-> [7/9] 写入域名、带宽、ACME 与用户..."
 # nexus config 以 root 运行，会新建 root 所有的 <db>.lock。nexus 用户打不开它，
 # 服务启动就会 Permission denied，所以锁文件也要交给 nexus。
 own_db() {
@@ -385,8 +332,8 @@ done
 cfg check >/dev/null || die "配置不完整"
 echo "   [通过] 配置已写入 ${DB}"
 
-# 9. 启动并等待 TLS-ALPN-01 证书
-echo "-> [9/10] 启动 nexus 并等待证书..."
+# 8. 启动并等待 TLS-ALPN-01 证书
+echo "-> [8/9] 启动 nexus 并等待证书..."
 systemctl enable nexus >/dev/null 2>&1
 systemctl restart nexus
 sleep 2
@@ -413,15 +360,15 @@ curl -fsS --retry 2 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/" | g
     || die "回落页未通过 HTTPS 返回"
 echo "   [通过] https://${DOMAIN}/ 回落页"
 
-# 10. 汇总
-echo "-> [10/10] 完成"
+# 9. 汇总
+echo "-> [9/9] 完成"
 echo ""
 echo "=========================================="
 echo " 部署全部完成！服务已启动"
 echo "=========================================="
 echo "1. 当前主机名:            $(hostname)"
 echo "2. 域名:                  ${DOMAIN}"
-echo "3. SSH 端口:              ${SSH_PORT} (已禁用密码登录，仅允许密钥)"
+echo "3. SSH:                   本脚本不改动 SSH 配置"
 echo "4. 防火墙:                本脚本不改动防火墙，请确认已放行 443/tcp 与 443/udp"
 echo "5. 内核:                  bbr / fq，swappiness=20（未禁用 IPv6）"
 echo "6. Nexus:                 ${NEXUS_TAG}  用户 nexus  ${DB}"
@@ -435,4 +382,3 @@ echo "========== 客户端配置（含密钥） =========="
 cfg show --reveal
 echo "要再添加用户: $NEXUS config add user <名字>（修改后重启 nexus 服务生效）"
 echo ""
-echo "注意: 请务必保持当前终端连接，另开一个新终端测试 ssh -p ${SSH_PORT} root@<IP> 登录成功后再退出！"
