@@ -1320,6 +1320,9 @@ async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()
             }
         }
     }
+    // The QUIC connection is gone. Relay tasks still hold `udp`, so release
+    // what counts this connection now instead of whenever the last one ends.
+    udp.release().await;
     Ok(())
 }
 
@@ -1339,6 +1342,15 @@ struct Hy2Udp {
     /// The user this QUIC connection authenticated as. Set once, before the
     /// `authed` flag, so any stream that sees the flag sees the user.
     user: std::sync::Mutex<Option<Arc<UserMeter>>>,
+}
+
+impl Hy2Udp {
+    /// Drop the per-connection slots: client count, device slot, session cap.
+    async fn release(&self) {
+        *self.client_guard.lock().await = None;
+        *self.device_guard.lock().await = None;
+        *self.permit.lock().await = None;
+    }
 }
 
 struct Hy2UdpInner {
@@ -1949,6 +1961,11 @@ async fn relay_quic(
     let (up_res, down_res) = tokio::select! {
         r = both => r,
         _ = idle_wait(&last) => return Err(err!("idle timeout")),
+        // The QUIC connection ended (idle timeout, peer close, reset): its
+        // task dropped the egress receiver. Without this arm an idle origin
+        // kept the relay, and with it the per-connection guards, alive for
+        // the whole 300 s relay idle timeout.
+        _ = egress.closed() => return Err(err!("connection closed")),
     };
     if std::env::var_os("NEXUS_POOL_LOG").is_some() {
         ::log::info!("hy2 relay {id} up {up_res:?} down {down_res:?}");
@@ -2107,6 +2124,53 @@ mod tests {
         assert!(saw_fin);
         assert_eq!(got, 64 * 1024);
         origin.await.unwrap();
+    }
+
+    /// The QUIC connection died (its task dropped the egress receiver) while
+    /// the origin is silent and the client stream was never finished. The
+    /// relay must end at once, not after the 300 s relay idle timeout:
+    /// every task still alive keeps its connection counted in `stat`.
+    #[tokio::test]
+    async fn relay_quic_ends_when_the_quic_connection_is_gone() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accepts and then says nothing, like an idle push connection.
+        let origin = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(sock);
+        });
+        let dest = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (_tx, rx) = tokio::sync::mpsc::channel::<BytesIn>(4);
+        let (etx, erx) = tokio::sync::mpsc::channel(16);
+        let pool = Pool::new(1024 * 1024);
+        let meter =
+            UserMeter::new("t").open(Proto::Hy2, "127.0.0.1:1".parse().unwrap(), "origin:80");
+        let relay = relay_quic(
+            StreamOut {
+                id: 4,
+                recv: rx,
+                backlog: Default::default(),
+            },
+            dest,
+            0,
+            Vec::new(),
+            etx,
+            pool,
+            Bandwidth::new(1 << 30, 1 << 30),
+            &meter,
+        );
+        let mut relay = std::pin::pin!(relay);
+        // Alive while the connection is.
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut relay)
+            .await
+            .is_err());
+        drop(erx); // run_conn returned
+        let res = tokio::time::timeout(Duration::from_secs(5), &mut relay)
+            .await
+            .expect("relay must end once the connection is gone");
+        assert!(res.is_err());
+        origin.abort();
     }
 
     #[test]
