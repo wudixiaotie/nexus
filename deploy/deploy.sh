@@ -3,9 +3,11 @@
 # 只面向刚用 reinstall.sh 重装好的 Alpine：不做旧安装的迁移或修复。
 # 可以单独下载运行，此时 nexus.openrc 从最新 release 的 tag 下载。
 #
-# 用法: sh deploy.sh <名字> <上行带宽> <下行带宽>
-# 例如: ./deploy.sh node1 100mbit 100mbit
-# 主机名 vps-<名字>，域名 <域名>。
+# 用法: sh deploy.sh <名字> <域名> <上行带宽> <下行带宽>
+# 例如: ./deploy.sh node1 proxy.example.com 100mbit 100mbit
+# 主机名 vps-<名字>；<域名> 是完整域名，须已解析到本机。
+# 缺少的参数在终端里会逐项询问。
+# ACME 账户邮箱可选：设置环境变量 NEXUS_ACME_EMAIL 才会写入，否则不登记邮箱。
 # 带宽是整台机器的上限：上行是客户端到 nexus，下行是 nexus 到客户端。
 # 整数单位是字节/秒；kbit / mbit / gbit（以及 kbps / mbps / gbps）是十进制比特/秒。
 # SSH 端口由 reinstall.sh 配好，本脚本自动检测。
@@ -36,7 +38,9 @@ require_listen() {
     echo "   [通过] ${proto}/${port} 正在监听"
 }
 
+USAGE="用法: sh $0 <名字> <域名> <上行带宽> <下行带宽>"
 VPS_NAME=""
+DOMAIN=""
 BW_UP=""
 BW_DOWN=""
 for arg in "$@"; do
@@ -45,6 +49,8 @@ for arg in "$@"; do
         *)
             if [ -z "$VPS_NAME" ]; then
                 VPS_NAME="$arg"
+            elif [ -z "$DOMAIN" ]; then
+                DOMAIN="$arg"
             elif [ -z "$BW_UP" ]; then
                 BW_UP="$arg"
             elif [ -z "$BW_DOWN" ]; then
@@ -56,21 +62,35 @@ for arg in "$@"; do
     esac
 done
 
-if [ -z "$VPS_NAME" ]; then
-    die "用法: sh $0 <名字> <上行带宽> <下行带宽>"
+# 缺少的参数：在终端里询问，否则报用法。
+ask() {
+    # ask <变量名> <提示>
+    if [ -t 0 ]; then
+        printf "%s: " "$2"
+        read -r reply || reply=""
+        eval "$1=\$reply"
+    fi
+}
+[ -n "$VPS_NAME" ] || ask VPS_NAME "名字 (例如 node1)"
+[ -n "$DOMAIN" ] || ask DOMAIN "完整域名 (例如 proxy.example.com)"
+[ -n "$BW_UP" ] || ask BW_UP "上行带宽 (例如 100mbit)"
+[ -n "$BW_DOWN" ] || ask BW_DOWN "下行带宽 (例如 100mbit)"
+if [ -z "$VPS_NAME" ] || [ -z "$DOMAIN" ] || [ -z "$BW_UP" ] || [ -z "$BW_DOWN" ]; then
+    die "$USAGE"
 fi
+
 echo "$VPS_NAME" | grep -qE '^[a-z0-9]([a-z0-9-]{0,20}[a-z0-9])?$' || die "名字只能是小写字母、数字和连字符"
 
-if [ -z "$BW_UP" ] || [ -z "$BW_DOWN" ]; then
-    if [ -t 0 ]; then
-        printf "上行带宽 (例如 100mbit): "
-        read -r BW_UP
-        printf "下行带宽 (例如 100mbit): "
-        read -r BW_DOWN
-    fi
-fi
-if [ -z "$BW_UP" ] || [ -z "$BW_DOWN" ]; then
-    die "必须提供带宽: $0 <名字> <上行带宽> <下行带宽>"
+# 域名：转小写，去掉末尾的点；至少两段，每段为字母数字和内部连字符，末段为字母。
+DOMAIN=$(printf '%s' "$DOMAIN" | tr 'A-Z' 'a-z' | sed 's/\.$//')
+echo "$DOMAIN" | grep -qE '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' \
+    || die "域名格式不对: ${DOMAIN}（要完整域名，例如 proxy.example.com）"
+[ "${#DOMAIN}" -le 253 ] || die "域名太长: ${DOMAIN}"
+
+ACME_EMAIL="${NEXUS_ACME_EMAIL:-}"
+if [ -n "$ACME_EMAIL" ]; then
+    echo "$ACME_EMAIL" | grep -qE '^[^@[:space:]"\\]+@[^@[:space:]"\\]+\.[^@[:space:]"\\]+$' \
+        || die "NEXUS_ACME_EMAIL 格式不对"
 fi
 
 SSH_PORT=$(grep -E '^Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config.d/01-port.conf 2>/dev/null | awk '{print $2}')
@@ -84,8 +104,6 @@ fi
 echo "检测到 SSH 端口: ${SSH_PORT}"
 
 HOSTNAME="vps-${VPS_NAME}"
-DOMAIN="${DOMAIN}"
-ACME_EMAIL="${NEXUS_ACME_EMAIL:-wudixiaotie@users.noreply.github.com}"
 ACME_DIRECTORY="https://acme-v02.api.letsencrypt.org/directory"
 DB="/var/lib/nexus/nexus.db"
 NEXUS="/usr/local/bin/nexus"
@@ -164,7 +182,7 @@ echo "   [通过] 主机名为 ${HOSTNAME}"
 # 3. 配置防火墙
 echo "-> [3/11] 配置并启用 nftables 防火墙规则..."
 # 只放行 SSH/tcp、443/tcp、443/udp。IPv6 邻居发现必须放行，否则出站 AAAA 会坏掉。
-# 不再把 IPv6 协议栈整个关掉：ACME 和 DNS 可能走到 IPv6。
+# 不再把 IPv6 协议栈整个关掉：ACME 和域名解析可能走到 IPv6。
 cat > /etc/nftables.nft << EOF
 #!/usr/sbin/nft -f
 
@@ -367,7 +385,9 @@ cfg() {
 }
 cfg set domain "$DOMAIN"
 cfg set bandwidth "$BW_UP" "$BW_DOWN"
-cfg set acme-email "$ACME_EMAIL"
+if [ -n "$ACME_EMAIL" ]; then
+    cfg set acme-email "$ACME_EMAIL"
+fi
 cfg set acme-directory "$ACME_DIRECTORY"
 cfg gen reality
 cfg add user alice

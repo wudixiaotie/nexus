@@ -13,7 +13,7 @@ The file starts with the magic `NXDB`, a 16-bit format version (`1`), the body l
 ```bash
 nexus --db /var/lib/nexus/nexus.db config set domain example.com
 nexus config set bandwidth 100mbit 100mbit   # up, then down; total for every connection
-nexus config set acme-email wudixiaotie@users.noreply.github.com
+nexus config set acme-email admin@example.com
 nexus config set acme-directory https://acme-v02.api.letsencrypt.org/directory
 nexus config gen reality          # prints the client public key and short id
 nexus config add user alice       # UUID for VLESS, password for Hysteria2
@@ -328,10 +328,10 @@ Confirm the binary is static with `file` and `ldd`. An OpenRC example is `deploy
 On a fresh Alpine host that already has an SSH key in `/root/.ssh/authorized_keys` (the usual `reinstall.sh --ssh-port` result):
 
 ```bash
-./deploy/deploy.sh node1 100mbit 100mbit
+./deploy/deploy.sh node1 proxy.example.com 100mbit 100mbit
 ```
 
-The name becomes hostname `vps-node1` and domain `proxy.example.com`. The two bandwidth arguments are required (or the script prompts on a terminal). Up is client to nexus, down is nexus to client. The script installs the latest GitHub release (`nexus-linux-amd64` or `nexus-linux-arm64`, checked against `SHA256SUMS`), creates the `nexus` user and `/var/lib/nexus` (mode 0700), installs `deploy/nexus.openrc`, and writes the domain, ACME email and directory, bandwidth, Reality key, and the users `alice` and `bob` only through `nexus config`. It is meant for a freshly reinstalled system and has no `--force` option. It then waits for the TLS-ALPN-01 certificate and checks that `https://<domain>/` serves the fallback page.
+The name becomes hostname `vps-node1`, and the domain is given in full as the second argument (it must already resolve to the host). Missing arguments are prompted for on a terminal. The ACME account email is optional: set `NEXUS_ACME_EMAIL` to register one, otherwise no email is stored. Up is client to nexus, down is nexus to client. The script installs the latest GitHub release (`nexus-linux-amd64` or `nexus-linux-arm64`, checked against `SHA256SUMS`), creates the `nexus` user and `/var/lib/nexus` (mode 0700), installs `deploy/nexus.openrc`, and writes the domain, ACME email and directory, bandwidth, Reality key, and the users `alice` and `bob` only through `nexus config`. It is meant for a freshly reinstalled system and has no `--force` option. It then waits for the TLS-ALPN-01 certificate and checks that `https://<domain>/` serves the fallback page.
 
 Hysteria2 salamander obfuscation from the previous sing-box setup is not supported. Client links have no `obfs` parameter.
 

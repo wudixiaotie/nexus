@@ -1798,7 +1798,7 @@ mod tests {
         assert!(Config::load(&path).unwrap().integrity().is_err());
         cmd_set_bandwidth(&path, "100mbit", "100mbit").unwrap();
         cmd_set_limit(&path, "rtt", "250ms").unwrap();
-        cmd_set_acme_email(&path, "wudixiaotie@users.noreply.github.com").unwrap();
+        cmd_set_acme_email(&path, "admin@example.com").unwrap();
         cmd_set_acme_directory(&path, "https://acme-v02.api.letsencrypt.org/directory").unwrap();
         let before = Config::load(&path).unwrap().reality_sk;
         cmd_gen_reality(&path, false).unwrap();
@@ -1809,7 +1809,7 @@ mod tests {
         assert_eq!(cfg.limits.bw_up, Some(12_500_000));
         assert_eq!(cfg.limits.bw_down, Some(12_500_000));
         assert_eq!(cfg.limits.rtt_ms, None);
-        assert_eq!(cfg.acme_email.as_deref(), Some("wudixiaotie@users.noreply.github.com"));
+        assert_eq!(cfg.acme_email.as_deref(), Some("admin@example.com"));
         assert!(cfg
             .acme_directory
             .as_deref()

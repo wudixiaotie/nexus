@@ -551,7 +551,7 @@ check
 示例
   nexus config set domain proxy.example.com
   nexus config set bandwidth 100mbit 100mbit
-  nexus config set acme-email wudixiaotie@users.noreply.github.com
+  nexus config set acme-email admin@example.com
   nexus config gen reality
   nexus config add user alice
   nexus config show --reveal
