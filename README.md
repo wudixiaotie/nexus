@@ -106,25 +106,25 @@ Payload bytes (up = client to server, down = server to client) are counted per u
 └────────────┴──────────────────────────────────────────────────┘
 
 连接
-┌─────────┬────────────┬──────────┬────────────┬───────────────┐
-│ 用户    │ VLESS 代理 │ Hy2 代理 │ Hy2 客户端 │ 来源 IP       │
-├─────────┼────────────┼──────────┼────────────┼───────────────┤
+┌───────┬────────────┬──────────┬────────────┬───────────────┐
+│ 用户  │ VLESS 代理 │ Hy2 代理 │ Hy2 客户端 │ 来源 IP       │
+├───────┼────────────┼──────────┼────────────┼───────────────┤
 │ alice │          3 │        6 │          1 │ 198.51.100.10 │
-│         │          0 │        2 │          1 │ 198.51.100.17  │
-│  合计   │    3 / 512 │        8 │      2 / 5 │               │
-├─────────┼────────────┼──────────┼────────────┼───────────────┤
+│       │          0 │        2 │          1 │ 198.51.100.17 │
+│ 合计  │    3 / 512 │        8 │      2 / 5 │               │
+├───────┼────────────┼──────────┼────────────┼───────────────┤
 │ bob   │    0 / 512 │        0 │      0 / 5 │               │
-└─────────┴────────────┴──────────┴────────────┴───────────────┘
+└───────┴────────────┴──────────┴────────────┴───────────────┘
 
 流量
-┌─────────┬────────────────────────────────┬────────────────────────────────┐
-│ 用户    │          过去 24 小时          │           过去 30 天           │
-│         ├──────────┬──────────┬──────────┼──────────┬──────────┬──────────┤
-│         │     上行 │     下行 │     合计 │     上行 │     下行 │     合计 │
-├─────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+┌───────┬────────────────────────────────┬────────────────────────────────┐
+│ 用户  │          过去 24 小时          │           过去 30 天           │
+│       ├──────────┬──────────┬──────────┼──────────┬──────────┬──────────┤
+│       │     上行 │     下行 │     合计 │     上行 │     下行 │     合计 │
+├───────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
 │ alice │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │
 │ bob   │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │
-└─────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘
+└───────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘
   上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
 ```
 
@@ -140,14 +140,14 @@ Daemon stopped (first table only):
 └──────────┴────────────────────────────┘
 
 流量
-┌─────────┬────────────────────────────────┬────────────────────────────────┐
-│ 用户    │          过去 24 小时          │           过去 30 天           │
-│         ├──────────┬──────────┬──────────┼──────────┬──────────┬──────────┤
-│         │     上行 │     下行 │     合计 │     上行 │     下行 │     合计 │
-├─────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+┌───────┬────────────────────────────────┬────────────────────────────────┐
+│ 用户  │          过去 24 小时          │           过去 30 天           │
+│       ├──────────┬──────────┬──────────┼──────────┬──────────┬──────────┤
+│       │     上行 │     下行 │     合计 │     上行 │     下行 │     合计 │
+├───────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
 │ alice │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │ 18.8 MiB │ 23.5 MiB │ 42.3 MiB │
 │ bob   │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │  2.6 KiB │ 15.3 KiB │ 17.9 KiB │
-└─────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘
+└───────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘
   上行 = 客户端 → 服务器，下行 = 服务器 → 客户端
 ```
 
@@ -331,7 +331,7 @@ On a fresh Alpine host that already has an SSH key in `/root/.ssh/authorized_key
 ./deploy/deploy.sh node1 proxy.example.com 100mbit 100mbit
 ```
 
-The name becomes hostname `vps-node1`, and the domain is given in full as the second argument (it must already resolve to the host). Missing arguments are prompted for on a terminal. The ACME account email is optional: set `NEXUS_ACME_EMAIL` to register one, otherwise no email is stored. Up is client to nexus, down is nexus to client. The script installs the latest GitHub release (`nexus-linux-amd64` or `nexus-linux-arm64`, checked against `SHA256SUMS`), creates the `nexus` user and `/var/lib/nexus` (mode 0700), installs `deploy/nexus.openrc`, and writes the domain, ACME email and directory, bandwidth, Reality key, and the users `alice` and `bob` only through `nexus config`. It is meant for a freshly reinstalled system and has no `--force` option. It then waits for the TLS-ALPN-01 certificate and checks that `https://<domain>/` serves the fallback page.
+The name becomes hostname `vps-node1`, and the domain is given in full as the second argument (it must already resolve to the host). Missing arguments are prompted for on a terminal. The ACME account email is optional: set `NEXUS_ACME_EMAIL` to register one, otherwise no email is stored. Up is client to nexus, down is nexus to client. The script installs the latest GitHub release (`nexus-linux-amd64` or `nexus-linux-arm64`, checked against `SHA256SUMS`), creates the `nexus` user and `/var/lib/nexus` (mode 0700), installs `deploy/nexus.openrc`, and writes the domain, ACME email and directory, bandwidth, Reality key and users only through `nexus config`. The daemon needs at least one user, so give them in `NEXUS_USERS` (space or comma separated, e.g. `NEXUS_USERS="alice bob"`); if it is unset the script asks on a terminal, and without a terminal it stops. No user names are built in. More users can be added later with `nexus config add user NAME` (restart to apply). It is meant for a freshly reinstalled system and has no `--force` option. It then waits for the TLS-ALPN-01 certificate and checks that `https://<domain>/` serves the fallback page.
 
 Hysteria2 salamander obfuscation from the previous sing-box setup is not supported. Client links have no `obfs` parameter.
 

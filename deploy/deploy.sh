@@ -8,6 +8,9 @@
 # 主机名 vps-<名字>；<域名> 是完整域名，须已解析到本机。
 # 缺少的参数在终端里会逐项询问。
 # ACME 账户邮箱可选：设置环境变量 NEXUS_ACME_EMAIL 才会写入，否则不登记邮箱。
+# 用户：nexus 至少需要一个用户才能启动。用环境变量 NEXUS_USERS 给出（空格或逗号分隔，
+# 例如 NEXUS_USERS="alice bob"）；没给且在终端里运行时会询问。之后可用
+# nexus config add user <名字> 再添加。
 # 带宽是整台机器的上限：上行是客户端到 nexus，下行是 nexus 到客户端。
 # 整数单位是字节/秒；kbit / mbit / gbit（以及 kbps / mbps / gbps）是十进制比特/秒。
 # SSH 端口由 reinstall.sh 配好，本脚本自动检测。
@@ -86,6 +89,17 @@ DOMAIN=$(printf '%s' "$DOMAIN" | tr 'A-Z' 'a-z' | sed 's/\.$//')
 echo "$DOMAIN" | grep -qE '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' \
     || die "域名格式不对: ${DOMAIN}（要完整域名，例如 proxy.example.com）"
 [ "${#DOMAIN}" -le 253 ] || die "域名太长: ${DOMAIN}"
+
+# 用户名：与 nexus 的规则一致（字母、数字、下划线、连字符，最长 32 个字符）。
+USERS="${NEXUS_USERS:-}"
+if [ -z "$USERS" ]; then
+    ask USERS "用户名，多个用空格分隔 (例如 alice bob)"
+fi
+USERS=$(printf '%s' "$USERS" | tr ',' ' ')
+[ -n "$(printf '%s' "$USERS" | tr -d ' \t')" ] || die "至少需要一个用户: NEXUS_USERS=\"alice\" sh $0 ..."
+for u in $USERS; do
+    echo "$u" | grep -qE '^[A-Za-z0-9_-]{1,32}$' || die "用户名不合法: ${u}（字母、数字、下划线、连字符，最长 32 个字符）"
+done
 
 ACME_EMAIL="${NEXUS_ACME_EMAIL:-}"
 if [ -n "$ACME_EMAIL" ]; then
@@ -390,8 +404,9 @@ if [ -n "$ACME_EMAIL" ]; then
 fi
 cfg set acme-directory "$ACME_DIRECTORY"
 cfg gen reality
-cfg add user alice
-cfg add user bob
+for u in $USERS; do
+    cfg add user "$u"
+done
 cfg check >/dev/null || die "配置不完整"
 echo "   [通过] 配置已写入 ${DB}"
 
@@ -444,5 +459,6 @@ echo "8. 混淆:                  不支持 Hysteria2 salamander。链接里不�
 echo ""
 echo "========== 客户端配置（含密钥） =========="
 cfg show --reveal
+echo "要再添加用户: $NEXUS config add user <名字>（修改后重启 nexus 服务生效）"
 echo ""
 echo "注意: 请务必保持当前终端连接，另开一个新终端测试 ssh -p ${SSH_PORT} root@<IP> 登录成功后再退出！"
