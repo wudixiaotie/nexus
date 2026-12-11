@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -297,6 +297,7 @@ impl UserMeter {
             up: AtomicU64::new(0),
             down: AtomicU64::new(0),
             fam: fam_of(remote),
+            end: AtomicU8::new(0),
         };
         if kex.is_empty() {
             ::log::info!(
@@ -443,6 +444,143 @@ pub struct Conn {
     /// ` fam=4` / ` fam=6`: the address family of the remote the server
     /// connected to (empty when unknown).
     fam: &'static str,
+    /// Who ended the connection first ([`EndBy`] as u8). Written once, when
+    /// the relay ends; read when the guard drops.
+    end: AtomicU8,
+}
+
+/// What ended a proxied connection, for the `by=` field of `conn close`.
+/// The value names the side that finished first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EndBy {
+    /// Nothing recorded (should not happen).
+    Unknown = 0,
+    /// The origin closed its side (EOF / FIN).
+    Origin,
+    /// The client finished sending (FIN, or TCP EOF for VLESS).
+    Client,
+    /// The client abandoned the stream: STOP_SENDING / RESET_STREAM, or a
+    /// TCP RST from a VLESS client.
+    ClientReset,
+    /// The QUIC connection ended.
+    QuicGone,
+    /// Idle timeout.
+    Idle,
+    /// Reading from or writing to the origin failed.
+    OriginErr,
+    /// Reading from or writing to the client failed.
+    ClientErr,
+    /// Some other error.
+    Err,
+}
+
+impl EndBy {
+    fn from_u8(v: u8) -> EndBy {
+        match v {
+            1 => EndBy::Origin,
+            2 => EndBy::Client,
+            3 => EndBy::ClientReset,
+            4 => EndBy::QuicGone,
+            5 => EndBy::Idle,
+            6 => EndBy::OriginErr,
+            7 => EndBy::ClientErr,
+            8 => EndBy::Err,
+            _ => EndBy::Unknown,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            EndBy::Unknown => "unknown",
+            EndBy::Origin => "origin",
+            EndBy::Client => "client",
+            EndBy::ClientReset => "client-reset",
+            EndBy::QuicGone => "quic-gone",
+            EndBy::Idle => "idle",
+            EndBy::OriginErr => "origin-err",
+            EndBy::ClientErr => "client-err",
+            EndBy::Err => "err",
+        }
+    }
+
+    /// An I/O error from the origin or the client: a reset is reported as
+    /// `client-reset`, anything else as `origin-err:<kind>` / `client-err:<kind>`.
+    pub fn from_io(side: EndBy, e: &std::io::Error) -> (EndBy, &'static str) {
+        use std::io::ErrorKind as K;
+        if side == EndBy::ClientErr && e.kind() == K::ConnectionReset {
+            return (EndBy::ClientReset, "");
+        }
+        let kind = match e.kind() {
+            K::ConnectionReset => "reset",
+            K::ConnectionAborted => "aborted",
+            K::BrokenPipe => "broken-pipe",
+            K::TimedOut => "timeout",
+            K::UnexpectedEof => "eof",
+            K::ConnectionRefused => "refused",
+            K::NotConnected => "not-connected",
+            _ => "io",
+        };
+        (side, kind)
+    }
+
+    /// Like [`EndBy::from_io`] for the crate error type.
+    pub fn from_error(side: EndBy, e: &crate::error::Error) -> (EndBy, &'static str) {
+        // The crate error keeps only the message of the I/O error, so the
+        // kind is recognised from its text (std renders the same text).
+        let m = e.0.as_str();
+        let has = |k: std::io::ErrorKind| {
+            let t = std::io::Error::from(k).to_string();
+            let t = t.split(" (os error").next().unwrap_or("");
+            !t.is_empty() && m.contains(t)
+        };
+        use std::io::ErrorKind as K;
+        if side == EndBy::ClientErr && has(K::ConnectionReset) {
+            return (EndBy::ClientReset, "");
+        }
+        for (k, name) in [
+            (K::ConnectionReset, "reset"),
+            (K::ConnectionAborted, "aborted"),
+            (K::BrokenPipe, "broken-pipe"),
+            (K::TimedOut, "timeout"),
+            (K::UnexpectedEof, "eof"),
+            (K::ConnectionRefused, "refused"),
+            (K::NotConnected, "not-connected"),
+        ] {
+            if has(k) {
+                return (side, name);
+            }
+        }
+        (side, "")
+    }
+}
+
+fn kind_id(k: &str) -> u8 {
+    match k {
+        "reset" => 1,
+        "aborted" => 2,
+        "broken-pipe" => 3,
+        "timeout" => 4,
+        "eof" => 5,
+        "refused" => 6,
+        "not-connected" => 7,
+        "io" => 8,
+        _ => 0,
+    }
+}
+
+fn kind_name(id: u8) -> &'static str {
+    match id {
+        1 => ":reset",
+        2 => ":aborted",
+        3 => ":broken-pipe",
+        4 => ":timeout",
+        5 => ":eof",
+        6 => ":refused",
+        7 => ":not-connected",
+        8 => ":io",
+        _ => "",
+    }
 }
 
 impl Conn {
@@ -451,6 +589,22 @@ impl Conn {
         self.up.fetch_add(n as u64, Ordering::Relaxed);
         self.meter.up.fetch_add(n as u64, Ordering::Relaxed);
         self.meter.total_up.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// Record what ended the connection. Only the first call counts, so the
+    /// log names the side that finished first. One compare-and-swap, called
+    /// once per relay, never per byte.
+    pub fn end(&self, by: impl Into<(EndBy, &'static str)>) {
+        let (by, kind) = by.into();
+        let v = by as u8 | (kind_id(kind) << 4);
+        let _ = self
+            .end
+            .compare_exchange(0, v, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// What was recorded so far.
+    pub fn end_by(&self) -> EndBy {
+        EndBy::from_u8(self.end.load(Ordering::Relaxed) & 0x0f)
     }
 
     /// Server → client payload bytes.
@@ -484,7 +638,7 @@ impl Drop for Conn {
         }
         drop(ips);
         ::log::info!(
-            "conn close proto={} user={} src={} dst={}{} dur={:.1}s up={} down={}",
+            "conn close proto={} user={} src={} dst={}{} dur={:.1}s up={} down={} by={}{}",
             self.proto.as_str(),
             self.meter.name,
             self.peer,
@@ -492,8 +646,16 @@ impl Drop for Conn {
             self.fam,
             self.start.elapsed().as_secs_f64(),
             self.up.load(Ordering::Relaxed),
-            self.down.load(Ordering::Relaxed)
+            self.down.load(Ordering::Relaxed),
+            EndBy::from_u8(self.end.load(Ordering::Relaxed) & 0x0f).name(),
+            kind_name(self.end.load(Ordering::Relaxed) >> 4)
         );
+    }
+}
+
+impl From<EndBy> for (EndBy, &'static str) {
+    fn from(b: EndBy) -> Self {
+        (b, "")
     }
 }
 
@@ -3282,5 +3444,61 @@ mod daily_tests {
         assert_eq!(bar(0, 10, 20), "");
         assert_eq!(bar(10, 10, 20), "█".repeat(20));
         assert_eq!(bar(1, 1000, 20), "▏");
+    }
+}
+
+#[cfg(test)]
+mod end_by_tests {
+    use super::*;
+
+    #[test]
+    fn first_end_wins_and_kinds_are_kept() {
+        let m = UserMeter::new("t");
+        let c = m.open(Proto::Hy2, "127.0.0.1:1".parse().unwrap(), "o:443");
+        assert_eq!(c.end_by(), EndBy::Unknown);
+        c.end(EndBy::Client);
+        c.end(EndBy::Origin);
+        assert_eq!(c.end_by(), EndBy::Client);
+        let c = m.open(Proto::Hy2, "127.0.0.1:1".parse().unwrap(), "o:443");
+        let e = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        c.end(EndBy::from_io(EndBy::OriginErr, &e));
+        assert_eq!(c.end_by(), EndBy::OriginErr);
+        assert_eq!(c.end.load(Ordering::Relaxed) >> 4, kind_id("reset"));
+        // A TCP reset from a VLESS client is a client reset.
+        let c = m.open(Proto::Vless, "127.0.0.1:1".parse().unwrap(), "o:443");
+        c.end(EndBy::from_io(EndBy::ClientErr, &e));
+        assert_eq!(c.end_by(), EndBy::ClientReset);
+        // The crate error keeps only text; the kind is recovered from it.
+        let ce: crate::error::Error = std::io::Error::from(std::io::ErrorKind::BrokenPipe).into();
+        assert_eq!(
+            EndBy::from_error(EndBy::OriginErr, &ce),
+            (EndBy::OriginErr, "broken-pipe")
+        );
+        let ce: crate::error::Error =
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset).into();
+        assert_eq!(
+            EndBy::from_error(EndBy::ClientErr, &ce),
+            (EndBy::ClientReset, "")
+        );
+    }
+
+    #[test]
+    fn end_names_are_short_ascii() {
+        for b in [
+            EndBy::Unknown,
+            EndBy::Origin,
+            EndBy::Client,
+            EndBy::ClientReset,
+            EndBy::QuicGone,
+            EndBy::Idle,
+            EndBy::OriginErr,
+            EndBy::ClientErr,
+            EndBy::Err,
+        ] {
+            assert!(b
+                .name()
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c == b'-'));
+        }
     }
 }

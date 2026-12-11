@@ -450,7 +450,7 @@ stat USER
 
 访问日志（--log 指定的文件）每个代理连接两行：
   conn open  proto=vless|hy2|hy2-udp user=名字 src=来源IP:端口 dst=目标域名或IP:端口 fam=4|6
-  conn close ... dur=时长 up=上行字节 down=下行字节
+  conn close ... dur=时长 up=上行字节 down=下行字节 by=结束原因
 "
     .to_string()
 }

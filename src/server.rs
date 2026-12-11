@@ -1038,7 +1038,10 @@ async fn relay(
                 let mut outbuf = pool.alloc_wait(Class::B16).await;
                 let n = unpad.push_into(&rest, outbuf.buf_mut())?;
                 if n > 0 {
-                    dw.write_all(&outbuf.buf()[..n]).await?;
+                    if let Err(e) = dw.write_all(&outbuf.buf()[..n]).await {
+                        conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+                        return Err(e.into());
+                    }
                     conn.add_up(n);
                     touch.store(millis(), Ordering::Relaxed);
                 }
@@ -1049,25 +1052,38 @@ async fn relay(
             }
             loop {
                 let mut inbuf = [0u8; 8192];
-                let n = read.read_into(&mut inbuf[..cap]).await?;
+                let n = match read.read_into(&mut inbuf[..cap]).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        conn.end(stats::EndBy::from_error(stats::EndBy::ClientErr, &e));
+                        return Err(e);
+                    }
+                };
                 if n == 0 {
                     // Client finished sending: half-close toward the origin
                     // and keep the download running (H12).
                     let _ = dw.shutdown().await;
+                    conn.end(stats::EndBy::Client);
                     return Ok::<(), Error>(());
                 }
                 touch.store(millis(), Ordering::Relaxed);
                 // Charged after the read, for the bytes actually read (M1).
                 pace(&mut up_pacer, &bw, false, n).await;
                 if read.is_direct() {
-                    dw.write_all(&inbuf[..n]).await?;
+                    if let Err(e) = dw.write_all(&inbuf[..n]).await {
+                        conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+                        return Err(e.into());
+                    }
                     conn.add_up(n);
                     continue;
                 }
                 let mut outbuf = pool.alloc_wait(Class::B16).await;
                 let m = unpad.push_into(&inbuf[..n], outbuf.buf_mut())?;
                 if m > 0 {
-                    dw.write_all(&outbuf.buf()[..m]).await?;
+                    if let Err(e) = dw.write_all(&outbuf.buf()[..m]).await {
+                        conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+                        return Err(e.into());
+                    }
                     conn.add_up(m);
                 }
                 drop(outbuf);
@@ -1077,19 +1093,32 @@ async fn relay(
             }
         } else {
             if !rest.is_empty() {
-                dw.write_all(&rest).await?;
+                if let Err(e) = dw.write_all(&rest).await {
+                    conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+                    return Err(e.into());
+                }
                 conn.add_up(rest.len());
             }
             loop {
                 let mut inbuf = [0u8; 8192];
-                let n = read.read_into(&mut inbuf[..cap]).await?;
+                let n = match read.read_into(&mut inbuf[..cap]).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        conn.end(stats::EndBy::from_error(stats::EndBy::ClientErr, &e));
+                        return Err(e);
+                    }
+                };
                 if n == 0 {
                     let _ = dw.shutdown().await;
+                    conn.end(stats::EndBy::Client);
                     return Ok(());
                 }
                 touch.store(millis(), Ordering::Relaxed);
                 pace(&mut up_pacer, &bw, false, n).await;
-                dw.write_all(&inbuf[..n]).await?;
+                if let Err(e) = dw.write_all(&inbuf[..n]).await {
+                    conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+                    return Err(e.into());
+                }
                 conn.add_up(n);
             }
         }
@@ -1107,21 +1136,33 @@ async fn relay(
                 let mut framed = blocks.pop().unwrap();
                 let mut buf = blocks.pop().unwrap();
                 let n = match dr.try_read(&mut buf.buf_mut()[..cap]) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        conn.end(stats::EndBy::Origin);
+                        break;
+                    }
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+                        return Err(e.into());
+                    }
                 };
                 touch.store(millis(), Ordering::Relaxed);
                 pace(&mut down_pacer, &bw, true, n).await;
                 if write_is_direct(&pad) {
-                    write.write_all(&buf.buf()[..n]).await?;
+                    if let Err(e) = write.write_all(&buf.buf()[..n]).await {
+                        conn.end(stats::EndBy::from_error(stats::EndBy::ClientErr, &e));
+                        return Err(e.into());
+                    }
                     conn.add_down(n);
                     continue;
                 }
                 let complete = vision::is_complete_app_record(&buf.buf()[..n]);
                 let m = pad.wrap_into(&buf.buf()[..n], complete, framed.buf_mut())?;
-                write.write_all(&framed.buf()[..m]).await?;
+                if let Err(e) = write.write_all(&framed.buf()[..m]).await {
+                    conn.end(stats::EndBy::from_error(stats::EndBy::ClientErr, &e));
+                    return Err(e.into());
+                }
                 conn.add_down(n);
                 drop(buf);
                 drop(framed);
@@ -1134,14 +1175,23 @@ async fn relay(
                 dr.readable().await?;
                 let mut buf = pool.alloc_wait(Class::B8).await;
                 let n = match dr.try_read(&mut buf.buf_mut()[..cap]) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        conn.end(stats::EndBy::Origin);
+                        break;
+                    }
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+                        return Err(e.into());
+                    }
                 };
                 touch.store(millis(), Ordering::Relaxed);
                 pace(&mut down_pacer, &bw, true, n).await;
-                write.write_all(&buf.buf()[..n]).await?;
+                if let Err(e) = write.write_all(&buf.buf()[..n]).await {
+                    conn.end(stats::EndBy::from_error(stats::EndBy::ClientErr, &e));
+                    return Err(e.into());
+                }
                 conn.add_down(n);
                 drop(buf);
             }
@@ -1156,8 +1206,19 @@ async fn relay(
     // on either side ends both; the idle timer covers a stuck half.
     let idle_task = idle_wait(&idle);
     tokio::select! {
-        r = async { tokio::try_join!(up, down).map(|_| ()) } => r,
-        _ = idle_task => Err(err!("idle timeout")),
+        r = async { tokio::try_join!(up, down).map(|_| ()) } => {
+            // A read error is recorded where it happens. A write error means
+            // the other side of that copy is gone: the upload writes to the
+            // origin, the download writes to the client.
+            if r.is_err() && conn.end_by() == stats::EndBy::Unknown {
+                conn.end(stats::EndBy::ClientErr);
+            }
+            r
+        }
+        _ = idle_task => {
+            conn.end(stats::EndBy::Idle);
+            Err(err!("idle timeout"))
+        }
     }
 }
 
@@ -1492,13 +1553,18 @@ impl Hy2Udp {
                 // fragmented (M8) instead of producing an oversize packet.
                 let mut buf = vec![0u8; 4096];
                 let mut packet_id: u16 = 0;
+                let end;
                 loop {
                     let n = match tokio::time::timeout(HY2_UDP_IDLE, reader.recv(&mut buf)).await {
                         Ok(Ok(n)) => n,
-                        Ok(Err(_)) => break,
+                        Ok(Err(e)) => {
+                            end = stats::EndBy::from_io(stats::EndBy::OriginErr, &e);
+                            break;
+                        }
                         Err(_) => {
                             let idle = millis().saturating_sub(seen.load(Ordering::Relaxed));
                             if idle >= HY2_UDP_IDLE.as_millis() as u64 {
+                                end = (stats::EndBy::Idle, "");
                                 break;
                             }
                             continue;
@@ -1518,9 +1584,11 @@ impl Hy2Udp {
                     }
                     if gone {
                         // The QUIC connection is gone.
+                        end = (stats::EndBy::QuicGone, "");
                         break;
                     }
                 }
+                counted.end(end);
                 if let Some(owner) = owner.upgrade() {
                     let mut g = owner.inner.lock().await;
                     if g.socks
@@ -1887,7 +1955,10 @@ async fn relay_quic(
 ) -> Result<()> {
     let (dr, mut dw) = dest.into_split();
     if first.len() > already {
-        dw.write_all(&first[already..]).await?;
+        if let Err(e) = dw.write_all(&first[already..]).await {
+            conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+            return Err(e.into());
+        }
         conn.add_up(first.len() - already);
     }
     let id = stream.id;
@@ -1901,7 +1972,10 @@ async fn relay_quic(
                 // the chunk here holds QUIC flow-control credit, which is
                 // what slows the client down.
                 pace(&mut up_pacer, &bw, false, chunk.data.len()).await;
-                dw.write_all(&chunk.data).await?;
+                if let Err(e) = dw.write_all(&chunk.data).await {
+                    conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+                    return Err(e.into());
+                }
                 conn.add_up(chunk.data.len());
                 nup += chunk.data.len();
             }
@@ -1913,8 +1987,10 @@ async fn relay_quic(
         if !fin {
             // The client reset its side (or the connection went away): it
             // abandoned the request, so tear the stream down.
+            conn.end(stats::EndBy::ClientReset);
             return Err(err!("stream reset"));
         }
+        conn.end(stats::EndBy::Client);
         // Client FIN: pass the half-close on. An origin that waits for EOF
         // (most servers do, after a keep-alive request) then closes its side
         // and the download below ends; without this the relay sat idle for
@@ -1932,17 +2008,25 @@ async fn relay_quic(
             backlog.wait_below(HY2_STREAM_BACKLOG).await;
             if backlog.is_stopped() {
                 // STOP_SENDING: the client will discard anything more.
+                conn.end(stats::EndBy::ClientReset);
                 break;
             }
             credit.release(credit.bytes().saturating_sub(backlog.unsent()));
-            dr.readable().await?;
+            if let Err(e) = dr.readable().await {
+                conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+                return Err(e.into());
+            }
             let mut buf = pool.alloc_wait(Class::B8).await;
             let n = match dr.try_read(buf.buf_mut()) {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
+                    return Err(e.into());
+                }
             };
             if n == 0 {
+                conn.end(stats::EndBy::Origin);
                 let _ = egress
                     .send(Egress::Stream {
                         id,
@@ -1961,7 +2045,10 @@ async fn relay_quic(
                     fin: false,
                 })
                 .await
-                .map_err(|_| err!("egress"))?;
+                .map_err(|_| {
+                    conn.end(stats::EndBy::QuicGone);
+                    err!("egress")
+                })?;
             conn.add_down(n);
             drop(buf);
             ndown += n;
@@ -1975,7 +2062,18 @@ async fn relay_quic(
     // stream, origin read failed) ends the whole relay at once.
     let both = async { tokio::try_join!(up, down) };
     let (up_res, down_res) = tokio::select! {
-        r = both => r?,
+        r = both => {
+            if let Err(e) = r {
+                // Anything not recorded at the source (a pool or pacer
+                // failure) is reported as an error.
+                if conn.end_by() == stats::EndBy::Unknown {
+                    conn.end(stats::EndBy::from_error(stats::EndBy::Err, &e));
+                }
+                return Err(e);
+            }
+            let (u, d) = r.unwrap();
+            (u, d)
+        }
         // No relay idle timeout (0.8.2): a push connection such as mtalk
         // may stay silent for many minutes. A dead client is caught by the
         // QUIC idle timeout and `egress.closed()`, an abandoned stream by
@@ -1984,11 +2082,17 @@ async fn relay_quic(
         // task dropped the egress receiver. Without this arm an idle origin
         // kept the relay, and with it the per-connection guards, alive for
         // the whole 300 s relay idle timeout.
-        _ = egress.closed() => return Err(err!("connection closed")),
+        _ = egress.closed() => {
+            conn.end(stats::EndBy::QuicGone);
+            return Err(err!("connection closed"));
+        }
         // STOP_SENDING (what sing-box and quic-go send when the app closes
         // its end) or a reset: the client discards anything more, so reading
         // an idle origin only holds the stream and its credit.
-        _ = backlog.stopped() => return Err(err!("stream stopped")),
+        _ = backlog.stopped() => {
+            conn.end(stats::EndBy::ClientReset);
+            return Err(err!("stream stopped"));
+        }
     };
     if std::env::var_os("NEXUS_POOL_LOG").is_some() {
         ::log::info!("hy2 relay {id} up {up_res:?} down {down_res:?}");
