@@ -1890,6 +1890,7 @@ async fn relay_quic(
     let up = async {
         let mut nup = 0usize;
         let mut up_pacer = Pacer::new();
+        let mut fin = false;
         while let Some(chunk) = stream.recv.recv().await {
             last.store(millis(), Ordering::Relaxed);
             if !chunk.data.is_empty() {
@@ -1902,9 +1903,20 @@ async fn relay_quic(
                 nup += chunk.data.len();
             }
             if chunk.fin {
+                fin = true;
                 break;
             }
         }
+        if !fin {
+            // The client reset its side (or the connection went away): it
+            // abandoned the request, so tear the stream down.
+            return Err(err!("stream reset"));
+        }
+        // Client FIN: pass the half-close on. An origin that waits for EOF
+        // (most servers do, after a keep-alive request) then closes its side
+        // and the download below ends; without this the relay sat idle for
+        // the whole 300 s idle timeout and kept its stream credit.
+        let _ = dw.shutdown().await;
         Ok::<usize, Error>(nup)
     };
     let backlog = Arc::clone(&stream.backlog);
@@ -1957,21 +1969,26 @@ async fn relay_quic(
     // A client FIN after the request is normal TCP: the upload is done and
     // the download must still be copied. `select!` would cancel that copy.
     // Hysteria runs the two directions as independent copies.
-    let both = async { tokio::join!(up, down) };
+    // An error in either direction (origin write failed, client reset the
+    // stream, origin read failed) ends the whole relay at once.
+    let both = async { tokio::try_join!(up, down) };
     let (up_res, down_res) = tokio::select! {
-        r = both => r,
+        r = both => r?,
         _ = idle_wait(&last) => return Err(err!("idle timeout")),
         // The QUIC connection ended (idle timeout, peer close, reset): its
         // task dropped the egress receiver. Without this arm an idle origin
         // kept the relay, and with it the per-connection guards, alive for
         // the whole 300 s relay idle timeout.
         _ = egress.closed() => return Err(err!("connection closed")),
+        // STOP_SENDING (what sing-box and quic-go send when the app closes
+        // its end) or a reset: the client discards anything more, so reading
+        // an idle origin only holds the stream and its credit.
+        _ = backlog.stopped() => return Err(err!("stream stopped")),
     };
     if std::env::var_os("NEXUS_POOL_LOG").is_some() {
         ::log::info!("hy2 relay {id} up {up_res:?} down {down_res:?}");
     }
-    up_res?;
-    down_res.map(|_| ())
+    Ok(())
 }
 
 // Pool class is referenced so a full-load path can allocate relay buffers
@@ -2171,6 +2188,139 @@ mod tests {
             .expect("relay must end once the connection is gone");
         assert!(res.is_err());
         origin.abort();
+    }
+
+    /// Runs `relay_quic` against an origin that only answers `origin_fn`'s
+    /// socket and returns the pieces the half-close tests need.
+    async fn relay_pair() -> (
+        tokio::net::TcpListener,
+        TcpStream,
+        tokio::sync::mpsc::Sender<BytesIn>,
+        StreamOut,
+        tokio::sync::mpsc::Sender<Egress>,
+        tokio::sync::mpsc::Receiver<Egress>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dest = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (etx, erx) = tokio::sync::mpsc::channel(16);
+        let stream = StreamOut {
+            id: 4,
+            recv: rx,
+            backlog: Default::default(),
+        };
+        (listener, dest, tx, stream, etx, erx)
+    }
+
+    /// A client FIN must reach the origin as a TCP FIN. An origin that waits
+    /// for EOF (an idle keep-alive server, `nc`) then closes, the relay ends
+    /// by itself, and the stream credit comes back, instead of sitting for
+    /// the 300 s idle timeout.
+    #[tokio::test]
+    async fn client_fin_is_forwarded_to_the_origin_and_ends_the_relay() {
+        let (listener, dest, tx, stream, etx, mut erx) = relay_pair().await;
+        let origin = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            // Returns only when the relay half-closes towards us.
+            sock.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        tx.send(BytesIn {
+            data: b"hello".to_vec(),
+            fin: true,
+        })
+        .await
+        .unwrap();
+        let meter = UserMeter::new("t").open(Proto::Hy2, "127.0.0.1:1".parse().unwrap(), "o:80");
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            relay_quic(
+                stream,
+                dest,
+                0,
+                Vec::new(),
+                etx,
+                Pool::new(1024 * 1024),
+                Bandwidth::new(1 << 30, 1 << 30),
+                &meter,
+            ),
+        )
+        .await
+        .expect("relay must end after the origin saw the FIN and closed");
+        res.unwrap();
+        assert_eq!(origin.await.unwrap(), b"hello");
+        let mut saw_fin = false;
+        while let Ok(msg) = erx.try_recv() {
+            if let Egress::Stream { fin: true, .. } = msg {
+                saw_fin = true;
+            }
+        }
+        assert!(saw_fin, "the client gets the origin's FIN");
+    }
+
+    /// STOP_SENDING from the client (quic-go CancelRead, sent by sing-box on
+    /// every close) ends the relay even though the origin stays silent.
+    #[tokio::test]
+    async fn stop_sending_ends_a_relay_waiting_on_a_silent_origin() {
+        let (listener, dest, _tx, stream, etx, _erx) = relay_pair().await;
+        let _origin = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(sock);
+        });
+        let backlog = Arc::clone(&stream.backlog);
+        let meter = UserMeter::new("t").open(Proto::Hy2, "127.0.0.1:1".parse().unwrap(), "o:80");
+        let relay = relay_quic(
+            stream,
+            dest,
+            0,
+            Vec::new(),
+            etx,
+            Pool::new(1024 * 1024),
+            Bandwidth::new(1 << 30, 1 << 30),
+            &meter,
+        );
+        let mut relay = std::pin::pin!(relay);
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut relay)
+            .await
+            .is_err());
+        backlog.stop();
+        let res = tokio::time::timeout(Duration::from_secs(5), &mut relay)
+            .await
+            .expect("stopped stream must end the relay");
+        assert!(res.is_err());
+    }
+
+    /// A client RESET_STREAM (the receive channel closes without a FIN)
+    /// abandons the request: tear the relay down.
+    #[tokio::test]
+    async fn client_reset_ends_the_relay() {
+        let (listener, dest, tx, stream, etx, _erx) = relay_pair().await;
+        let _origin = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(sock);
+        });
+        let meter = UserMeter::new("t").open(Proto::Hy2, "127.0.0.1:1".parse().unwrap(), "o:80");
+        drop(tx);
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            relay_quic(
+                stream,
+                dest,
+                0,
+                Vec::new(),
+                etx,
+                Pool::new(1024 * 1024),
+                Bandwidth::new(1 << 30, 1 << 30),
+                &meter,
+            ),
+        )
+        .await
+        .expect("reset stream must end the relay");
+        assert!(res.is_err());
     }
 
     #[test]

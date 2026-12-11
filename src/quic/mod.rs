@@ -117,6 +117,15 @@ impl Backlog {
         self.notify.notify_one();
     }
 
+    /// Resolve once the stream is stopped (STOP_SENDING, reset, or the
+    /// connection closing). Shares the wakeup with [`Backlog::wait_below`]:
+    /// a spurious wake only costs one more check.
+    pub async fn stopped(&self) {
+        while !self.is_stopped() {
+            self.notify.notified().await;
+        }
+    }
+
     /// Wait until the backlog is below `limit` or the stream is stopped.
     /// `notify_one` stores a permit, so a wakeup between the check and the
     /// await is not lost.
