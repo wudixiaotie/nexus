@@ -26,7 +26,7 @@ use crate::pool::{Class, Pool};
 use crate::quic::{self, CertSnap, Egress, Ingress, QuicSession};
 use crate::reality::{self, Identity, Replay};
 use crate::stats::{self, Conn, Proto, Stats, UserMeter};
-use crate::timer::{HANDSHAKE_TIMEOUT, IDLE_TIMEOUT};
+use crate::timer::HANDSHAKE_TIMEOUT;
 use crate::tls::clienthello::{self, ClientHello};
 use crate::tls::handshake::{self, ServerIdentity};
 use crate::tls::record::{read_handshake_message, TlsRead, TlsWrite};
@@ -173,6 +173,10 @@ pub async fn serve(opts: Opts) -> Result<()> {
         let (sock, peer) = match tcp.accept().await {
             Ok(v) => {
                 backoff = Duration::ZERO;
+                // TCP keepalive on the client side: a client that vanished
+                // without a FIN or RST is detected after about 2 minutes.
+                // There is no relay idle timeout for VLESS any more.
+                client_keepalive(&v.0);
                 v
             }
             Err(e) => {
@@ -660,6 +664,14 @@ fn ip_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// TCP keepalive (60 s idle, 15 s interval, 4 probes) on an accepted
+/// client socket, so a client that vanished without a FIN or RST is
+/// detected after about 2 minutes.
+fn client_keepalive(sock: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let _ = udpbuf::keepalive(sock.as_raw_fd());
+}
+
 async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> Result<()> {
     let Some(ip_slot) = IpSlot::take(&shared, peer.ip()) else {
         return Ok(());
@@ -1022,11 +1034,8 @@ async fn relay(
     let pool = &shared.vless_pool;
     let read_cap = shared.per_conn.clamp(1024, 8192);
     let (dr, mut dw) = dest.into_split();
-    let last = Arc::new(std::sync::atomic::AtomicU64::new(millis()));
-    let idle = Arc::clone(&last);
     let bw = Arc::clone(&shared.bw);
     let up = async {
-        let touch = Arc::clone(&last);
         let bw = Arc::clone(&bw);
         let mut up_pacer = Pacer::new();
         let cap = read_cap.min(8192);
@@ -1043,7 +1052,6 @@ async fn relay(
                         return Err(e.into());
                     }
                     conn.add_up(n);
-                    touch.store(millis(), Ordering::Relaxed);
                 }
                 drop(outbuf);
                 if unpad.direct {
@@ -1066,7 +1074,6 @@ async fn relay(
                     conn.end(stats::EndBy::Client);
                     return Ok::<(), Error>(());
                 }
-                touch.store(millis(), Ordering::Relaxed);
                 // Charged after the read, for the bytes actually read (M1).
                 pace(&mut up_pacer, &bw, false, n).await;
                 if read.is_direct() {
@@ -1113,7 +1120,6 @@ async fn relay(
                     conn.end(stats::EndBy::Client);
                     return Ok(());
                 }
-                touch.store(millis(), Ordering::Relaxed);
                 pace(&mut up_pacer, &bw, false, n).await;
                 if let Err(e) = dw.write_all(&inbuf[..n]).await {
                     conn.end(stats::EndBy::from_io(stats::EndBy::OriginErr, &e));
@@ -1124,7 +1130,6 @@ async fn relay(
         }
     };
     let down = async {
-        let touch = Arc::clone(&last);
         let bw = Arc::clone(&bw);
         let mut down_pacer = Pacer::new();
         let cap = read_cap.min(8192);
@@ -1147,7 +1152,6 @@ async fn relay(
                         return Err(e.into());
                     }
                 };
-                touch.store(millis(), Ordering::Relaxed);
                 pace(&mut down_pacer, &bw, true, n).await;
                 if write_is_direct(&pad) {
                     if let Err(e) = write.write_all(&buf.buf()[..n]).await {
@@ -1186,7 +1190,6 @@ async fn relay(
                         return Err(e.into());
                     }
                 };
-                touch.store(millis(), Ordering::Relaxed);
                 pace(&mut down_pacer, &bw, true, n).await;
                 if let Err(e) = write.write_all(&buf.buf()[..n]).await {
                     conn.end(stats::EndBy::from_error(stats::EndBy::ClientErr, &e));
@@ -1203,35 +1206,19 @@ async fn relay(
     };
     // Both directions run to their own end, like Xray's two copies: one
     // side's EOF half-closes the other instead of cancelling it. An error
-    // on either side ends both; the idle timer covers a stuck half.
-    let idle_task = idle_wait(&idle);
-    tokio::select! {
-        r = async { tokio::try_join!(up, down).map(|_| ()) } => {
+    // on either side ends both. There is no idle timeout (0.8.4): a
+    // silently vanished client is detected by TCP keepalive on its socket,
+    // and a vanished origin by keepalive on the origin socket.
+    match tokio::try_join!(up, down) {
+        Ok(_) => Ok(()),
+        Err(e) => {
             // A read error is recorded where it happens. A write error means
-            // the other side of that copy is gone: the upload writes to the
-            // origin, the download writes to the client.
-            if r.is_err() && conn.end_by() == stats::EndBy::Unknown {
+            // the other side of that copy is gone.
+            if conn.end_by() == stats::EndBy::Unknown {
                 conn.end(stats::EndBy::ClientErr);
             }
-            r
+            Err(e)
         }
-        _ = idle_task => {
-            conn.end(stats::EndBy::Idle);
-            Err(err!("idle timeout"))
-        }
-    }
-}
-
-/// Resolves once `last` (millis) is older than `IDLE_TIMEOUT`.
-async fn idle_wait(last: &std::sync::atomic::AtomicU64) {
-    loop {
-        let idle = millis().saturating_sub(last.load(Ordering::Relaxed));
-        let limit = IDLE_TIMEOUT.as_millis() as u64;
-        if idle > limit {
-            return;
-        }
-        let left = (limit - idle).clamp(1000, 30_000);
-        tokio::time::sleep(Duration::from_millis(left)).await;
     }
 }
 
@@ -2181,22 +2168,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_wait_fires_only_after_the_idle_timeout() {
-        let old = std::sync::atomic::AtomicU64::new(0);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), idle_wait(&old))
-                .await
-                .is_ok()
-        );
-        let fresh = std::sync::atomic::AtomicU64::new(millis());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), idle_wait(&fresh))
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
     async fn upload_fin_does_not_cancel_the_hy2_download() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2430,6 +2401,28 @@ mod tests {
         .await
         .expect("reset stream must end the relay");
         assert!(res.is_err());
+    }
+
+    /// An accepted client socket gets the keepalive schedule, which is what
+    /// replaces the removed 300 s VLESS relay idle timeout.
+    #[tokio::test]
+    async fn accepted_client_sockets_get_tcp_keepalive() {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (sock, _) = listener.accept().await.unwrap();
+        assert_eq!(udpbuf::keepalive_settings(sock.as_raw_fd()).unwrap().0, 0);
+        client_keepalive(&sock);
+        assert_eq!(
+            udpbuf::keepalive_settings(sock.as_raw_fd()).unwrap(),
+            (
+                1,
+                udpbuf::KEEPALIVE_IDLE_SECS,
+                udpbuf::KEEPALIVE_INTVL_SECS,
+                udpbuf::KEEPALIVE_COUNT
+            )
+        );
     }
 
     #[test]
