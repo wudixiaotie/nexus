@@ -357,6 +357,15 @@ On a fresh Alpine host that already has an SSH key in `/root/.ssh/authorized_key
 
 The script takes no arguments and asks for six things in order, each prompt with an example: the name (becomes hostname `vps-node1`; e.g. `node1`), the full domain (e.g. `proxy.example.com`; it must already resolve to the host), the up bandwidth (e.g. `100mbit`), the down bandwidth (e.g. `100mbit`), the user names separated by spaces (e.g. `alice bob`; the daemon needs at least one, and no names are built in), and an optional ACME account email (e.g. `admin@example.com`; press Enter to store none). Each answer is checked before anything is changed. It needs a terminal (it reads `/dev/tty` when run through a pipe). More users can be added later with `nexus config add user NAME` (restart to apply). Up is client to nexus, down is nexus to client. The script installs the latest GitHub release (`nexus-linux-amd64` or `nexus-linux-arm64`, checked against `SHA256SUMS`), creates the `nexus` user and `/var/lib/nexus` (mode 0700), installs `deploy/nexus.openrc`, and writes the domain, ACME email and directory, bandwidth, Reality key and users only through `nexus config`. It is meant for a freshly reinstalled system and has no `--force` option. It then waits for the TLS-ALPN-01 certificate and checks that `https://<domain>/` serves the fallback page.
 
+On a fresh Ubuntu host (22.04 / 24.04 or later, systemd) that already has an SSH key in `/root/.ssh/authorized_keys`, use the Ubuntu counterpart instead. It asks the same six questions and does the same steps, with `apt-get`, a systemd unit `/etc/systemd/system/nexus.service` (user `nexus`, `CAP_NET_ADMIN` and `CAP_NET_BIND_SERVICE`, `LimitNOFILE=65536`, restart on failure), nftables through `nftables.service` (an active `ufw` is disabled first), `/etc/sysctl.d/99-nexus.conf`, and the login banner in `/etc/update-motd.d/00-nexus` (the default Ubuntu MOTD scripts are made non-executable). The SSH port is detected and left unchanged. It stops if the system is not Ubuntu or Debian, or if systemd is not running. The script can also be piped, since the prompts are read from `/dev/tty`:
+
+```bash
+./deploy/deploy_ubuntu.sh
+curl -fsSL https://raw.githubusercontent.com/wudixiaotie/nexus/master/deploy/deploy_ubuntu.sh | sudo bash
+```
+
+`nexus upgrade` restarts the service only through OpenRC (`rc-service`). On Ubuntu it replaces the binary but does not restart it, so run `systemctl restart nexus` afterwards.
+
 Hysteria2 salamander obfuscation from the previous sing-box setup is not supported. Client links have no `obfs` parameter.
 
 The first release is published by pushing a `v*` tag. Do not invent extra assets; the workflow uploads `nexus-linux-amd64`, `nexus-linux-arm64`, and `SHA256SUMS`.
