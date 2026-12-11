@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: heapcount::CountingMiMalloc = heapcount::CountingMiMalloc;
 
 #[macro_use]
 pub mod error;

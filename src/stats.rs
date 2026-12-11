@@ -710,6 +710,7 @@ impl Stats {
         let mut r = Resources {
             version: env!("CARGO_PKG_VERSION").to_string(),
             rss,
+            heap: Some(heapcount::live_bytes() as u64),
             rate_up,
             rate_down,
             ..Resources::default()
@@ -1002,6 +1003,12 @@ pub fn encode_reply(rows: &[UserRow], res: &Resources) -> String {
             s.push_str(&format!("C\t{}\t{}\n", r.name, r.hy2_clients));
         }
     }
+    // v0.8.0: heap in use. The `R` line's trailing fields already carry the
+    // per-IP detail, so this is its own line; a reader skips line types it
+    // does not know, so older CLIs are unaffected.
+    if let Some(h) = res.heap {
+        s.push_str(&format!("M\t{h}\n"));
+    }
     s
 }
 
@@ -1037,6 +1044,7 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                 bw_up: num(f[7])?,
                 bw_down: num(f[8])?,
                 cert_not_after: opt(f[9])?,
+                heap: None,
                 caps: if f.len() >= 16 {
                     let n = |i: usize| num(f[i]);
                     Some((
@@ -1066,6 +1074,12 @@ pub fn parse_reply(text: &str) -> Result<(Vec<UserRow>, Option<Resources>)> {
                 if let Some(d) = parse_ip_detail(part) {
                     detail.push(d);
                 }
+            }
+            continue;
+        }
+        if f.len() == 2 && f[0] == "M" {
+            if let (Ok(h), Some(r)) = (num(f[1]), res.as_mut()) {
+                r.heap = Some(h);
             }
             continue;
         }
@@ -1532,6 +1546,9 @@ pub struct Resources {
     /// Memory-derived VLESS cap, a 17th field of the `R` line (older CLIs
     /// ignore trailing fields); `None` from a daemon older than 0.5.1.
     pub vless_mem_cap: Option<u32>,
+    /// Heap bytes the program holds (live allocations), from the counting
+    /// allocator. `None` from a daemon older than 0.8.0.
+    pub heap: Option<u64>,
 }
 
 /// What `nexus stat` shows about the certificate, read from the database
@@ -1603,15 +1620,21 @@ fn status_table(
 
     if let Some(r) = live {
         let rss = r.rss.map(size_text).unwrap_or_else(|| "未知".to_string());
-        groups.push(vec![
-            (
-                "内存",
-                format!(
-                    "{rss}（上限 {}，{}）",
-                    size_text(r.ceiling),
-                    percent(r.rss, r.ceiling)
-                ),
+        let mem = match r.heap {
+            Some(h) => format!(
+                "实际 {} / 占用 {rss}（上限 {}，{}）",
+                size_text(h),
+                size_text(r.ceiling),
+                percent(r.rss, r.ceiling)
             ),
+            None => format!(
+                "{rss}（上限 {}，{}）",
+                size_text(r.ceiling),
+                percent(r.rss, r.ceiling)
+            ),
+        };
+        groups.push(vec![
+            ("内存", mem),
             (
                 "缓冲池",
                 format!(
@@ -2394,6 +2417,7 @@ mod tests {
     fn example_resources() -> Resources {
         Resources {
             rss: Some(14 * 1024 * 1024 + 3 * 1024 * 1024 / 10),
+            heap: Some(3 * 1024 * 1024 + 1024 * 1024 / 10),
             ceiling: 200 * 1024 * 1024,
             pool_used: 0,
             pool_budget: 96 * 1024 * 1024,
@@ -2434,24 +2458,24 @@ mod tests {
     fn render_user_example_running_and_stopped() {
         let running = "\
 守护进程
-┌────────────┬─────────────────────────────────────────┐
-│ 状态       │ 运行中（v0.5.1）                        │
-│ 在线用户   │ 1 人（共 2 人）                         │
-├────────────┼─────────────────────────────────────────┤
-│ 内存       │ 14.3 MiB（上限 200 MiB，7%）            │
-│ 缓冲池     │ 0 B（上限 96 MiB，0%）                  │
-├────────────┼─────────────────────────────────────────┤
-│ VLESS 代理 │ 3（峰值 9）                             │
-│ Hy2 代理   │ 12 个（每客户端上限 1024 TCP、256 UDP） │
-│ Hy2 客户端 │ 2（峰值 4）                             │
-│ 内存可承载 │ 每用户 1895 个 VLESS 代理               │
-├────────────┼─────────────────────────────────────────┤
-│ 上行速率   │ 1.2 Mbps（上限 300 Mbps）               │
-│ 下行速率   │ 18.6 Mbps（上限 300 Mbps）              │
-├────────────┼─────────────────────────────────────────┤
-│ 证书       │ 还剩 61 天                              │
-│ 上次续期   │ 成功，2026-12-01 03:12 UTC              │
-└────────────┴─────────────────────────────────────────┘
+┌────────────┬──────────────────────────────────────────────────┐
+│ 状态       │ 运行中（v0.5.1）                                 │
+│ 在线用户   │ 1 人（共 2 人）                                  │
+├────────────┼──────────────────────────────────────────────────┤
+│ 内存       │ 实际 3.1 MiB / 占用 14.3 MiB（上限 200 MiB，7%） │
+│ 缓冲池     │ 0 B（上限 96 MiB，0%）                           │
+├────────────┼──────────────────────────────────────────────────┤
+│ VLESS 代理 │ 3（峰值 9）                                      │
+│ Hy2 代理   │ 12 个（每客户端上限 1024 TCP、256 UDP）          │
+│ Hy2 客户端 │ 2（峰值 4）                                      │
+│ 内存可承载 │ 每用户 1895 个 VLESS 代理                        │
+├────────────┼──────────────────────────────────────────────────┤
+│ 上行速率   │ 1.2 Mbps（上限 300 Mbps）                        │
+│ 下行速率   │ 18.6 Mbps（上限 300 Mbps）                       │
+├────────────┼──────────────────────────────────────────────────┤
+│ 证书       │ 还剩 61 天                                       │
+│ 上次续期   │ 成功，2026-12-01 03:12 UTC                       │
+└────────────┴──────────────────────────────────────────────────┘
 
 连接
 ┌─────────┬────────────┬──────────┬────────────┬───────────────┐
@@ -2816,6 +2840,34 @@ mod tests {
             .unwrap()
             .1
             .is_some());
+    }
+
+    #[test]
+    fn heap_line_roundtrips_and_is_optional() {
+        let r = example_resources();
+        let text = encode_reply(&sample(), &r);
+        assert!(
+            text.contains(&format!("\nM\t{}\n", r.heap.unwrap())),
+            "{text}"
+        );
+        assert_eq!(parse_reply(&text).unwrap().1.unwrap().heap, r.heap);
+        // A daemon older than 0.8.0 sends no `M` line: heap unknown, and
+        // the 内存 row keeps the old form.
+        let old: String = text
+            .lines()
+            .filter(|l| !l.starts_with("M\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let res = parse_reply(&old).unwrap().1.unwrap();
+        assert_eq!(res.heap, None);
+        let t = render(&sample(), true, Some(&res), &CertView::default());
+        assert!(
+            t.contains("│ 内存       │ 14.3 MiB（上限 200 MiB，7%）"),
+            "{t}"
+        );
+        // A malformed `M` line costs the heap value, not the reply.
+        let bad = format!("{old}M\tx\n");
+        assert_eq!(parse_reply(&bad).unwrap().1.unwrap().heap, None);
     }
 
     #[test]

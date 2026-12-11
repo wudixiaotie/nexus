@@ -1,6 +1,6 @@
 [package]
 name = "nexus"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2021"
 publish = false
 description = "Single-binary VLESS Reality Vision and Hysteria2 server"
@@ -38,6 +38,8 @@ webpki-roots = "0.26"
 log = "0.4"
 # SO_RCVBUF then SO_RCVBUFFORCE. The syscall is isolated in udpbuf.
 udpbuf = { path = "udpbuf" }
+# Counting wrapper around mimalloc (heap in use for `stat`).
+heapcount = { path = "heapcount" }
 # Non-pooled allocations (connection objects, header maps). See README.
 mimalloc = { version = "0.1", default-features = false }
 # X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem), server side only: validate
