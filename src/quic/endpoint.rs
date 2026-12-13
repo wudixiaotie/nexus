@@ -75,6 +75,12 @@ pub async fn endpoint(
     let (gone_tx, mut gone_rx) = mpsc::unbounded_channel::<(Cid, Cid)>();
     let half = Arc::new(HalfOpen::default());
     let unauth = UnauthTable::default();
+    // Connections that have not passed Hy2 /auth charge this small pool, not
+    // `quic_pool`, so probes cannot take memory from authenticated clients.
+    // Same window limits as `quic_pool`: what is advertised in the handshake
+    // does not change when the connection moves over.
+    let preauth_pool =
+        Pool::with_windows(PREAUTH_POOL, quic_pool.window_cap(), quic_pool.stream_cap());
     let tokens = TokenKey::random();
     let mut recv_errors: u64 = 0;
     let mut buf = vec![0u8; 2048];
@@ -194,9 +200,10 @@ pub async fn endpoint(
             scid.clone(),
             Vec::new(),
             ingress_tx,
-            Arc::clone(&quic_pool),
+            Arc::clone(&preauth_pool),
             Arc::clone(&bw),
         );
+        conn.auth_pool = Some(Arc::clone(&quic_pool));
         conn.half_open = Some(slot);
         conn.rx_stamp = last_rx;
         if let Some(r) = retried {
@@ -220,13 +227,21 @@ pub async fn endpoint(
 const MIN_INITIAL: usize = 1200;
 /// Handshakes in progress at once, and from one source.
 const HALF_OPEN_MAX: usize = 256;
-const HALF_OPEN_PER_IP: u32 = 16;
+const HALF_OPEN_PER_IP: u32 = 1;
 /// Above this many open handshakes new clients get a Retry first.
 const RETRY_ABOVE: usize = 32;
 /// Connections not yet past Hy2 /auth (handshake included), in total and
 /// from one source (IPv4 address or IPv6 /64).
-pub(crate) const UNAUTH_MAX: usize = 1024;
-pub(crate) const UNAUTH_PER_IP: u32 = 32;
+///
+/// One per source, fixed: a client that is not authenticated yet needs one
+/// connection, and a second from the same address before /auth is a probe.
+/// The total stays at the half-open limit so several sources cannot easily
+/// fill it and starve a legitimate new connection.
+pub(crate) const UNAUTH_MAX: usize = HALF_OPEN_MAX;
+pub(crate) const UNAUTH_PER_IP: u32 = 1;
+/// Memory for connections before /auth: the advertised receive window and
+/// held retransmissions, 32 KiB each, plus the packet scratch.
+pub(crate) const PREAUTH_POOL: usize = UNAUTH_MAX * 32 * 1024 + crate::pool::QUIC_SCRATCH;
 
 fn take_egress(conn: &mut Conn, msg: Egress) {
     match msg {
@@ -242,6 +257,7 @@ fn take_egress(conn: &mut Conn, msg: Egress) {
         }
         Egress::Rate(r) => conn.set_rate(r),
         Egress::Abort { id } => conn.abort_stream(id),
+        Egress::Authed => conn.promote(),
         Egress::Close => conn.fail(super::conn::code::NO_ERROR),
         Egress::CloseApp(code) => conn.fail_app(code),
     }
@@ -363,4 +379,46 @@ pub(crate) async fn run_conn(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_auth_limits_are_the_fixed_values() {
+        assert_eq!(UNAUTH_PER_IP, 1);
+        assert_eq!(HALF_OPEN_PER_IP, 1);
+        assert_eq!(UNAUTH_MAX, 256);
+        assert_eq!(UNAUTH_MAX, HALF_OPEN_MAX);
+        assert_eq!(
+            PREAUTH_POOL,
+            256 * 32 * 1024 + crate::pool::QUIC_SCRATCH,
+            "the pre-auth pool is small and separate"
+        );
+    }
+
+    #[test]
+    fn one_unauthenticated_connection_per_source_and_the_total_is_capped() {
+        let t = UnauthTable::default();
+        let a: SocketAddr = "198.51.100.1:1000".parse().unwrap();
+        let a2: SocketAddr = "198.51.100.1:2000".parse().unwrap();
+        let s = t.take(a, UNAUTH_MAX, UNAUTH_PER_IP).expect("first");
+        assert!(t.take(a2, UNAUTH_MAX, UNAUTH_PER_IP).is_none());
+        drop(s);
+        assert!(t.take(a2, UNAUTH_MAX, UNAUTH_PER_IP).is_some());
+        let mut held = Vec::new();
+        for i in 0..UNAUTH_MAX {
+            let p: SocketAddr = format!("10.1.{}.{}:1", i / 200, i % 200 + 1)
+                .parse()
+                .unwrap();
+            held.push(
+                t.take(p, UNAUTH_MAX, UNAUTH_PER_IP)
+                    .expect("distinct source"),
+            );
+        }
+        assert!(held.len() >= UNAUTH_MAX - 1);
+        let extra: SocketAddr = "203.0.113.1:1".parse().unwrap();
+        assert!(t.take(extra, UNAUTH_MAX, UNAUTH_PER_IP).is_none());
+    }
 }

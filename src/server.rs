@@ -58,11 +58,19 @@ pub struct Shared {
     pub per_ip: std::sync::Mutex<HashMap<IpAddr, u32>>,
     /// Failed Hy2 logins per source (/64 for IPv6), for backoff (M6).
     pub auth_fail: std::sync::Mutex<AuthBackoff>,
-    /// Decoy-page exchanges in progress, separate from handshake slots.
-    pub fallback: Arc<Semaphore>,
+    /// TCP decoy-page exchanges: at most FALLBACK_SLOTS at once, whoever
+    /// asks, and a global rate limit. Separate from handshake slots.
+    pub fallback: DecoyGate,
     /// Blocks for decoy-page exchanges, apart from the VLESS pool (C6), so
     /// probes cannot eat into proxy memory: FALLBACK_SLOTS x 4 blocks.
     pub fallback_pool: Arc<Pool>,
+    /// Blocks for reading a ClientHello before anything is authenticated,
+    /// apart from the VLESS pool: an unauthenticated peer never draws on
+    /// proxy memory. HELLO_POOL bytes at most.
+    pub hello_pool: Arc<Pool>,
+    /// Hy2 decoy answers: at most HY2_DECOY_SLOTS at once, whoever asks, and
+    /// a global rate limit.
+    pub hy2_decoy: DecoyGate,
     /// VLESS sessions (one per authenticated Reality TCP connection).
     pub vless: Arc<stats::SessionCap>,
     /// Hy2 clients (one per authenticated QUIC connection; its streams and
@@ -328,8 +336,10 @@ impl Shared {
             hs: Arc::new(Semaphore::new(HS_SLOTS)),
             per_ip: std::sync::Mutex::new(HashMap::new()),
             auth_fail: std::sync::Mutex::new(AuthBackoff::default()),
-            fallback: Arc::new(Semaphore::new(FALLBACK_SLOTS)),
+            fallback: DecoyGate::new(FALLBACK_SLOTS),
             fallback_pool: Pool::new(FALLBACK_SLOTS * 4 * 16 * 1024),
+            hello_pool: Pool::new(HELLO_POOL),
+            hy2_decoy: DecoyGate::new(HY2_DECOY_SLOTS),
             vless,
             hy2,
             devices,
@@ -530,8 +540,46 @@ async fn run_issue(shared: &Shared) -> Result<()> {
 const HS_SLOTS: usize = 256;
 /// Handshakes plus decoy pages from one source address.
 const PER_IP_SLOTS: u32 = 16;
-/// Decoy pages served at once.
-const FALLBACK_SLOTS: usize = 32;
+/// TCP decoy pages served at once, from every source together. A decoy
+/// visitor already failed Reality, so it is never a legitimate user.
+const FALLBACK_SLOTS: usize = 2;
+/// Hy2 decoy answers in flight at once, from every source together.
+const HY2_DECOY_SLOTS: usize = 2;
+/// Decoy handshakes and answers allowed in a burst, and refilled per second,
+/// across all sources: bounds the P-384 work a probe flood can cause.
+const DECOY_BURST: u32 = 10;
+const DECOY_PER_SEC: u32 = 5;
+/// Most a Hy2 decoy answer keeps its slot while its bytes wait to be sent.
+const HY2_DECOY_HOLD: Duration = Duration::from_secs(2);
+/// ClientHello buffers: one 16 KiB block plus the 4 KiB one it grew from,
+/// for every handshake slot.
+const HELLO_POOL: usize = HS_SLOTS * 20 * 1024;
+
+/// Global limit on decoy pages: concurrent slots plus a token bucket. Both
+/// refuse silently; neither looks at the source address.
+pub struct DecoyGate {
+    slots: Arc<Semaphore>,
+    rate: util::RateGate,
+}
+
+impl DecoyGate {
+    fn new(slots: usize) -> Self {
+        DecoyGate {
+            slots: Arc::new(Semaphore::new(slots)),
+            rate: util::RateGate::new(DECOY_BURST, DECOY_PER_SEC),
+        }
+    }
+
+    /// A slot and one token, or nothing.
+    fn admit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let slot = Arc::clone(&self.slots).try_acquire_owned().ok()?;
+        if self.rate.try_take() {
+            Some(slot)
+        } else {
+            None
+        }
+    }
+}
 /// A scanner that connects and sends nothing is dropped after this.
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -685,7 +733,7 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
     }
     let incoming = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        clienthello::take_hello(sock, peer, &shared.vless_pool),
+        clienthello::take_hello(sock, peer, &shared.hello_pool),
     )
     .await
     {
@@ -769,7 +817,7 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
     // and has one deadline for the whole exchange, so idle probes cannot
     // pile up or hold handshake slots.
     drop(permit);
-    let Ok(_fb) = shared.fallback.clone().try_acquire_owned() else {
+    let Some(_fb) = shared.fallback.admit() else {
         return Ok(());
     };
     let _ip_slot = ip_slot;
@@ -782,7 +830,7 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
 }
 
 /// Whole-exchange deadline for the decoy page (TLS plus one request).
-const FALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
+const FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn serve_fallback(
     sock: TcpStream,
@@ -1258,6 +1306,10 @@ async fn pace(pacer: &mut Pacer, bw: &Arc<Bandwidth>, down: bool, n: usize) {
         .await;
 }
 
+/// Bytes of an h2 decoy client's input held beyond the frame being read,
+/// the same bound as the HTTP/1.1 request.
+const H2_REST_MAX: usize = 8192;
+
 async fn serve_page(alpn: &[u8], read: &mut TlsRead, write: &mut TlsWrite) -> Result<()> {
     if alpn == b"h2" {
         let mut got = Vec::new();
@@ -1309,7 +1361,7 @@ async fn serve_page(alpn: &[u8], read: &mut TlsRead, write: &mut TlsWrite) -> Re
                 write.write_all(&h2_frame(0x0, 0x01, stream, PAGE)).await?;
                 return Ok(());
             }
-            if rest.len() > 65536 {
+            if rest.len() > H2_REST_MAX {
                 return Err(err!("h2"));
             }
         }
@@ -1342,7 +1394,7 @@ fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
 /// A QUIC connection that has not passed Hy2 /auth by this long after it
 /// was accepted is closed. Without it, a peer could finish the handshake and
 /// keep the connection alive with PINGs forever.
-const HY2_AUTH_DEADLINE: Duration = Duration::from_secs(20);
+const HY2_AUTH_DEADLINE: Duration = Duration::from_secs(5);
 /// Whole deadline for a client stream's request (the frame type, the Hy2
 /// TCP request or the HTTP/3 headers) to arrive. The stream is reset after.
 const HY2_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1436,6 +1488,8 @@ struct Hy2Udp {
     /// Its place in the per-source limit on unauthenticated connections,
     /// given back when /auth succeeds.
     unauth: std::sync::Mutex<Option<crate::quic::UnauthSlot>>,
+    /// Decoy requests seen before /auth (see [`HY2_UNAUTH_DECOYS`]).
+    decoys: std::sync::atomic::AtomicU32,
     /// Last-packet clock of the QUIC connection, for the device limit.
     last_rx: Arc<std::sync::atomic::AtomicU64>,
     /// QUIC peer address, for the access log.
@@ -1485,6 +1539,7 @@ impl Hy2Udp {
         Hy2Udp {
             peer,
             last_rx,
+            decoys: std::sync::atomic::AtomicU32::new(0),
             unauth: std::sync::Mutex::new(unauth),
             device_guard: Mutex::new(None),
             user: std::sync::Mutex::new(None),
@@ -1915,8 +1970,10 @@ async fn hy2_bidi(
                 }
                 if !authed.swap(true, Ordering::AcqRel) {
                     // Authenticated: no longer counts against the source's
-                    // unauthenticated-connection limit.
+                    // unauthenticated-connection limit, and its memory moves
+                    // from the small pre-auth pool to the QUIC pool.
                     udp.unauth.lock().unwrap_or_else(|p| p.into_inner()).take();
+                    let _ = egress.send(Egress::Authed).await;
                     // Count this client connection for its user too, for the
                     // 连接 table; both live until the QUIC connection ends.
                     if let Some(m) = udp.user() {
@@ -1966,24 +2023,53 @@ async fn hy2_bidi(
                         .await
                         .ok();
                 } else {
-                    serve_h3_page(
-                        &egress,
-                        stream.id,
-                        &shared.stats.decoy_hy2,
-                        buf.len() as u64,
-                    )
-                    .await?;
+                    hy2_decoy(&stream, buf.len() as u64, &shared, &egress, &authed, &udp).await?;
                 }
             }
         }
     } else {
-        serve_h3_page(
-            &egress,
-            stream.id,
-            &shared.stats.decoy_hy2,
-            buf.len() as u64,
-        )
-        .await?;
+        hy2_decoy(&stream, buf.len() as u64, &shared, &egress, &authed, &udp).await?;
+    }
+    Ok(())
+}
+
+/// Decoy answers an unauthenticated Hy2 connection gets before it is closed:
+/// a browser asks for `/` and `/favicon.ico`, a probe asks for more.
+const HY2_UNAUTH_DECOYS: u32 = 2;
+
+/// Answer one non-/auth request with the decoy page. On a connection that
+/// has not authenticated, only the first HY2_UNAUTH_DECOYS requests count as
+/// answers: later streams are reset, and the connection is closed once the
+/// last answer has been handed to the QUIC layer.
+async fn hy2_decoy(
+    stream: &quic::StreamOut,
+    request_bytes: u64,
+    shared: &Shared,
+    egress: &tokio::sync::mpsc::Sender<Egress>,
+    authed: &AtomicBool,
+    udp: &Hy2Udp,
+) -> Result<()> {
+    let nth = if authed.load(Ordering::Acquire) {
+        0
+    } else {
+        udp.decoys.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+    };
+    if nth > HY2_UNAUTH_DECOYS {
+        let _ = egress.send(Egress::Abort { id: stream.id }).await;
+        return Ok(());
+    }
+    serve_h3_page(
+        egress,
+        stream.id,
+        &shared.stats.decoy_hy2,
+        request_bytes,
+        &shared.hy2_decoy,
+        &stream.backlog,
+        HY2_DECOY_HOLD,
+    )
+    .await?;
+    if nth == HY2_UNAUTH_DECOYS && !authed.load(Ordering::Acquire) {
+        let _ = egress.send(Egress::Close).await;
     }
     Ok(())
 }
@@ -1994,12 +2080,24 @@ async fn hy2_bidi(
 /// `伪装 Hy2`: counted here, once per decoy answer, after it is queued. The
 /// bytes are the HTTP/3 request the client sent and the response frames
 /// (QUIC and UDP overhead excluded).
+///
+/// At most HY2_DECOY_SLOTS answers are in flight at once, from all sources
+/// together, and they are rate limited; a request over either limit has its
+/// stream reset instead. A slot is kept until the answer has been packetized
+/// (or `hold` passes), so it is the bytes on the wire that are bounded.
 async fn serve_h3_page(
     egress: &tokio::sync::mpsc::Sender<Egress>,
     id: u64,
     decoy: &crate::stats::DecoyMeter,
     request_bytes: u64,
+    gate: &DecoyGate,
+    backlog: &quic::Backlog,
+    hold: Duration,
 ) -> Result<()> {
+    let Some(_slot) = gate.admit() else {
+        let _ = egress.send(Egress::Abort { id }).await;
+        return Ok(());
+    };
     let hdr = crate::h3::headers_frame(&[
         (b":status", b"200"),
         (b"content-type", b"text/html; charset=utf-8"),
@@ -2009,6 +2107,7 @@ async fn serve_h3_page(
     let mut body = hdr;
     body.extend(data);
     let sent = body.len() as u64;
+    backlog.add(body.len());
     egress
         .send(Egress::Stream {
             id,
@@ -2018,6 +2117,7 @@ async fn serve_h3_page(
         .await
         .map_err(|_| err!("egress"))?;
     decoy.add(request_bytes, sent);
+    let _ = tokio::time::timeout(hold, backlog.wait_below(1)).await;
     Ok(())
 }
 
@@ -2272,8 +2372,13 @@ mod tests {
     #[tokio::test]
     async fn hy2_decoy_counts_each_answer_with_its_bytes() {
         let meter = crate::stats::DecoyMeter::default();
+        let gate = DecoyGate::new(2);
+        let backlog = quic::Backlog::default();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        serve_h3_page(&tx, 0, &meter, 77).await.unwrap();
+        let hold = Duration::ZERO;
+        serve_h3_page(&tx, 0, &meter, 77, &gate, &backlog, hold)
+            .await
+            .unwrap();
         let sent = match rx.recv().await.unwrap() {
             Egress::Stream { data, fin, .. } => {
                 assert!(fin);
@@ -2281,12 +2386,16 @@ mod tests {
             }
             _ => panic!("expected a stream write"),
         };
-        serve_h3_page(&tx, 4, &meter, 23).await.unwrap();
+        serve_h3_page(&tx, 4, &meter, 23, &gate, &backlog, hold)
+            .await
+            .unwrap();
         let _ = rx.recv().await.unwrap();
         let d = meter.load();
         assert_eq!((d.count, d.up, d.down), (2, 100, sent * 2));
         drop(rx);
-        assert!(serve_h3_page(&tx, 8, &meter, 5).await.is_err());
+        assert!(serve_h3_page(&tx, 8, &meter, 5, &gate, &backlog, hold)
+            .await
+            .is_err());
         assert_eq!(meter.load().count, 2, "a failed answer is not counted");
     }
 
@@ -2336,6 +2445,179 @@ mod tests {
             assert!(matches!(r, Admission::Full { .. }));
         }
         assert!(!backoff.blocked(ip, now));
+    }
+
+    /// The decoy and pre-auth limits are fixed numbers, not settings.
+    #[test]
+    fn decoy_limits_are_the_fixed_values() {
+        assert_eq!(FALLBACK_SLOTS, 2);
+        assert_eq!(HY2_DECOY_SLOTS, 2);
+        assert_eq!(PER_IP_SLOTS, 16, "browsers open many VLESS handshakes");
+        assert_eq!(FALLBACK_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(HY2_AUTH_DEADLINE, Duration::from_secs(5));
+        assert_eq!(HY2_DECOY_HOLD, Duration::from_secs(2));
+        assert_eq!(H2_REST_MAX, 8192);
+        assert_eq!(HY2_UNAUTH_DECOYS, 2);
+        let shared = decoy_test_shared("limits");
+        assert_eq!(shared.fallback_pool.limit(), 128 * 1024);
+        assert_eq!(shared.hello_pool.limit(), HELLO_POOL);
+    }
+
+    #[test]
+    fn decoy_gate_caps_concurrency_for_everyone_and_the_rate() {
+        let gate = DecoyGate::new(2);
+        let a = gate.admit().expect("first");
+        let _b = gate.admit().expect("second");
+        assert!(gate.admit().is_none(), "a third at once is refused");
+        drop(a);
+        assert!(gate.admit().is_some(), "a freed slot is usable again");
+        // Rate: the burst, then refusals, even with every slot free.
+        let gate = DecoyGate::new(1);
+        for i in 0..DECOY_BURST {
+            assert!(gate.admit().is_some(), "burst {i}");
+        }
+        assert!(gate.admit().is_none(), "the burst is spent");
+    }
+
+    /// An unauthenticated ClientHello is read in `hello_pool`: the VLESS and
+    /// QUIC pools are never charged, and a full hello pool refuses without
+    /// touching them.
+    #[tokio::test]
+    async fn client_hello_reads_use_their_own_pool() {
+        let shared = decoy_test_shared("hellopool");
+        let hello = crate::tls::clienthello::build_client_hello(
+            &[3u8; 32],
+            &[4u8; 32],
+            &[5u8; 32],
+            "proxy.example.com",
+            &[b"h2"],
+            None,
+        );
+        let mut wire = vec![0x16, 3, 1];
+        wire.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&hello);
+        let mut rd = &wire[..];
+        let (parsed, rest) = clienthello::read_records(&mut rd, &shared.hello_pool)
+            .await
+            .unwrap();
+        assert_eq!(parsed.sni.as_deref(), Some("proxy.example.com"));
+        assert!(rest.is_empty());
+        assert!(
+            shared.hello_pool.used() <= 4096,
+            "at most the one cached block"
+        );
+        assert_eq!(shared.vless_pool.used(), 0);
+        assert_eq!(shared.quic_pool.used(), 0);
+        // Exhaust the hello pool: reads fail, proxy memory is untouched.
+        let mut held = Vec::new();
+        while let Some(b) = shared.hello_pool.alloc(Class::B4) {
+            held.push(b);
+        }
+        let mut rd = &wire[..];
+        assert!(clienthello::read_records(&mut rd, &shared.hello_pool)
+            .await
+            .is_err());
+        assert_eq!(shared.vless_pool.used(), 0);
+        assert!(shared.vless_pool.alloc(Class::B16).is_some());
+    }
+
+    #[tokio::test]
+    async fn hy2_decoy_over_the_gate_resets_the_stream_and_counts_nothing() {
+        let meter = crate::stats::DecoyMeter::default();
+        let gate = DecoyGate::new(1);
+        let _busy = gate.admit().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let backlog = quic::Backlog::default();
+        serve_h3_page(&tx, 4, &meter, 9, &gate, &backlog, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Egress::Abort { id: 4 })));
+        assert!(rx.try_recv().is_err(), "no page was queued");
+        assert_eq!(meter.load().count, 0);
+    }
+
+    /// An unauthenticated Hy2 connection gets two decoy answers (`/` and
+    /// `/favicon.ico`), is closed after the second, and later streams are
+    /// reset. An authenticated one is never limited this way.
+    #[tokio::test]
+    async fn unauthenticated_hy2_connection_is_closed_after_two_decoys() {
+        let shared = decoy_test_shared("twodecoys");
+        let peer: SocketAddr = "198.51.100.8:4433".parse().unwrap();
+        let (etx, mut erx) = tokio::sync::mpsc::channel(32);
+        let backlog = Arc::new(quic::Backlog::default());
+        // Stand in for the connection task: packetizing frees the backlog.
+        let pump_backlog = Arc::clone(&backlog);
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(msg) = erx.recv().await {
+                let what = match msg {
+                    Egress::Stream { id, data, .. } => {
+                        pump_backlog.sent(data.len());
+                        format!("stream {id}")
+                    }
+                    Egress::Abort { id } => format!("abort {id}"),
+                    Egress::Close => "close".to_string(),
+                    _ => "other".to_string(),
+                };
+                let _ = log_tx.send(what);
+            }
+        });
+        let udp = Hy2Udp::new(
+            etx.clone(),
+            Arc::clone(&shared),
+            peer,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            None,
+        );
+        let mk = |id: u64| {
+            let (_t, rx) = tokio::sync::mpsc::channel::<BytesIn>(1);
+            StreamOut {
+                id,
+                recv: rx,
+                backlog: Arc::clone(&backlog),
+            }
+        };
+        let authed = AtomicBool::new(false);
+        for id in [0u64, 4, 8, 12] {
+            let st = mk(id);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                hy2_decoy(&st, 10, &shared, &etx, &authed, &udp),
+            )
+            .await
+            .expect("not held for the hold time: the answer was packetized")
+            .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut got = Vec::new();
+        while let Ok(s) = log_rx.try_recv() {
+            got.push(s);
+        }
+        assert_eq!(
+            got,
+            ["stream 0", "stream 4", "close", "abort 8", "abort 12"]
+        );
+        // Authenticated: unlimited by this rule.
+        let udp2 = Hy2Udp::new(
+            etx.clone(),
+            Arc::clone(&shared),
+            peer,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            None,
+        );
+        let authed = AtomicBool::new(true);
+        for id in [0u64, 4, 8] {
+            let st = mk(id);
+            hy2_decoy(&st, 10, &shared, &etx, &authed, &udp2)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut got = Vec::new();
+        while let Ok(s) = log_rx.try_recv() {
+            got.push(s);
+        }
+        assert_eq!(got, ["stream 0", "stream 4", "stream 8"]);
     }
 
     /// H2: a QUIC connection that never sends a successful /auth is closed

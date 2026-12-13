@@ -157,6 +157,9 @@ pub enum Egress {
         id: u64,
     },
     Close,
+    /// Hy2 /auth succeeded: move the connection's memory from the small
+    /// pre-auth pool to the QUIC pool.
+    Authed,
     /// Close with an application error code (CONNECTION_CLOSE type 0x1d).
     CloseApp(u64),
 }

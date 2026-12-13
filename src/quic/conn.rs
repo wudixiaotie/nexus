@@ -188,6 +188,9 @@ pub struct Conn {
     pub(crate) data_delivered: u64,
     pub(crate) recv_credit: Option<Reservation>,
     pool: Arc<Pool>,
+    /// Where the connection's memory moves once Hy2 /auth succeeds (see
+    /// [`Conn::promote`]). `None`: `pool` is already the final one.
+    pub(crate) auth_pool: Option<Arc<Pool>>,
     /// Held while the handshake is in progress (endpoint half-open limits).
     pub(crate) half_open: Option<super::retry::HalfOpenSlot>,
     /// After a Retry: (original DCID, Retry source CID) for the transport
@@ -323,6 +326,7 @@ impl Conn {
             data_delivered: 0,
             recv_credit,
             pool: Arc::clone(&pool),
+            auth_pool: None,
             half_open: None,
             retry: None,
             win_sample_at: Instant::now(),
@@ -1391,6 +1395,34 @@ impl Conn {
             self.bidi_limit = limit;
             self.sendq.push_back(Frame::MaxStreamsBidi(limit));
         }
+    }
+
+    /// Hy2 /auth succeeded: charge everything the connection holds to its
+    /// final pool and give the pre-auth pool back what it was charged. The
+    /// new charge is made first, so a failure leaves the old one intact and
+    /// the connection is closed (the final pool has no room for it).
+    pub(crate) fn promote(&mut self) {
+        let Some(pool) = self.auth_pool.take() else {
+            return;
+        };
+        let recv = match &self.recv_credit {
+            Some(c) if c.bytes() > 0 => match pool.reserve(c.bytes()) {
+                Some(r) => Some(r),
+                None => return self.fail(code::REFUSED),
+            },
+            Some(_) => Some(pool.reservation()),
+            None => None,
+        };
+        let tx = pool.reservation();
+        if !tx.grow(self.tx_credit.bytes()) {
+            return self.fail(code::REFUSED);
+        }
+        // Replacing drops the old reservations, which uncharge the old pool.
+        self.recv_credit = recv;
+        self.tx_credit = tx;
+        self.window_cap = pool.window_cap();
+        self.stream_cap = pool.stream_cap();
+        self.pool = pool;
     }
 
     /// Handshake done: leave the half-open table and reserve the receive
@@ -2794,6 +2826,61 @@ mod tests {
         let mut conn = app_conn();
         conn.on_ack(super::Level::App, &[(5, 9)], 0);
         assert_eq!(conn.close_code, Some(super::code::PROTOCOL));
+    }
+
+    fn promotable() -> (Conn, std::sync::Arc<Pool>, std::sync::Arc<Pool>) {
+        let (ingress, _rx) = mpsc::channel(4);
+        let pre = Pool::new(1024 * 1024);
+        let fin = Pool::new(1024 * 1024);
+        let mut conn = Conn::new(
+            "127.0.0.1:1".parse().unwrap(),
+            Cid::new(&[9, 9, 9, 9, 9, 9, 9, 9]).unwrap(),
+            Vec::new(),
+            ingress,
+            std::sync::Arc::clone(&pre),
+            Bandwidth::new(1_000_000, 1_000_000),
+        );
+        conn.auth_pool = Some(std::sync::Arc::clone(&fin));
+        conn.on_established();
+        (conn, pre, fin)
+    }
+
+    #[test]
+    fn promote_moves_every_charge_from_the_preauth_pool_to_the_final_pool() {
+        let (mut conn, pre, fin) = promotable();
+        assert!(conn.tx_credit.grow(3000));
+        let recv = conn.recv_credit.as_ref().unwrap().bytes();
+        assert!(recv > 0);
+        assert_eq!(pre.used(), recv + 3000);
+        assert_eq!(fin.used(), 0);
+        conn.promote();
+        assert_eq!(pre.used(), 0, "the pre-auth pool is given everything back");
+        assert_eq!(fin.used(), recv + 3000);
+        assert!(std::sync::Arc::ptr_eq(&conn.pool, &fin));
+        assert!(conn.auth_pool.is_none());
+        assert!(conn.close_code.is_none());
+        // Later releases go to the new pool, once.
+        conn.tx_credit.release(3000);
+        assert_eq!(fin.used(), recv);
+        conn.promote();
+        assert_eq!(fin.used(), recv, "a second promote changes nothing");
+        drop(conn);
+        assert_eq!(fin.used(), 0);
+        assert_eq!(pre.used(), 0);
+    }
+
+    #[test]
+    fn promote_into_a_full_pool_closes_and_leaves_the_old_charge_to_be_released() {
+        let (mut conn, pre, _fin) = promotable();
+        let tiny = Pool::new(100);
+        conn.auth_pool = Some(std::sync::Arc::clone(&tiny));
+        let recv = conn.recv_credit.as_ref().unwrap().bytes();
+        conn.promote();
+        assert_eq!(conn.close_code, Some(super::code::REFUSED));
+        assert_eq!(tiny.used(), 0, "nothing is half-charged");
+        assert_eq!(pre.used(), recv);
+        drop(conn);
+        assert_eq!(pre.used(), 0, "the connection's end releases it");
     }
 
     #[test]

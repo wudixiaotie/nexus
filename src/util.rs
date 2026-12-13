@@ -10,6 +10,44 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Global token bucket: at most `burst` events at once, refilled at
+/// `per_sec` tokens a second. Lock-light and allocation-free; used to bound
+/// how often decoy pages may spend CPU, whoever asks.
+pub struct RateGate {
+    burst: f64,
+    per_sec: f64,
+    state: std::sync::Mutex<(f64, std::time::Instant)>,
+}
+
+impl RateGate {
+    pub fn new(burst: u32, per_sec: u32) -> Self {
+        RateGate {
+            burst: burst as f64,
+            per_sec: per_sec as f64,
+            state: std::sync::Mutex::new((burst as f64, std::time::Instant::now())),
+        }
+    }
+
+    /// Take one token now; false when the bucket is empty.
+    pub fn try_take(&self) -> bool {
+        self.take_at(std::time::Instant::now())
+    }
+
+    /// [`RateGate::try_take`] at a given instant (tests drive the clock).
+    pub fn take_at(&self, now: std::time::Instant) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dt = now.saturating_duration_since(g.1).as_secs_f64();
+        g.0 = (g.0 + dt * self.per_sec).min(self.burst);
+        g.1 = g.1.max(now);
+        if g.0 >= 1.0 {
+            g.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     getrandom::getrandom(&mut b).expect("getrandom");
@@ -345,6 +383,29 @@ mod tests {
             assert_eq!(got, v);
             assert_eq!(gn, n);
         }
+    }
+
+    #[test]
+    fn rate_gate_allows_a_burst_then_refills_at_its_rate() {
+        use std::time::{Duration, Instant};
+        let g = RateGate::new(3, 2);
+        let t0 = Instant::now();
+        assert!(g.take_at(t0));
+        assert!(g.take_at(t0));
+        assert!(g.take_at(t0));
+        assert!(!g.take_at(t0), "the burst is spent");
+        // 2 tokens a second: half a second brings one back, no more.
+        let t1 = t0 + Duration::from_millis(500);
+        assert!(g.take_at(t1));
+        assert!(!g.take_at(t1));
+        // A long pause refills to the burst and no further.
+        let t2 = t1 + Duration::from_secs(60);
+        for _ in 0..3 {
+            assert!(g.take_at(t2));
+        }
+        assert!(!g.take_at(t2));
+        // A clock that steps back neither panics nor mints tokens.
+        assert!(!g.take_at(t0));
     }
 
     #[test]
