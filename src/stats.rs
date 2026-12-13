@@ -3607,7 +3607,10 @@ pub fn cmd_user_stats(db: &Path, user: &str) -> Result<()> {
         .as_ref()
         .map(|c| c.users.iter().any(|u| u.name == user))
         .unwrap_or(false);
-    let offset = cfg.as_ref().map(|c| c.tz_offset_min()).unwrap_or(8 * 60);
+    let offset = cfg
+        .as_ref()
+        .map(|c| c.tz_offset_min())
+        .unwrap_or_else(crate::config::default_tz_offset_min);
     // The daemon has the counters that are not flushed yet; without it the
     // traffic file is the source.
     let (hist, live) = match query_history(db)? {
@@ -3754,7 +3757,10 @@ pub fn render_decoy_daily(days: &[DecoyDay], offset_min: i16) -> String {
 /// it the traffic file is the source, as for `nexus stat USER`.
 pub fn cmd_decoy_stats(db: &Path) -> Result<()> {
     let cfg = crate::config::Config::load(db).ok();
-    let offset = cfg.as_ref().map(|c| c.tz_offset_min()).unwrap_or(8 * 60);
+    let offset = cfg
+        .as_ref()
+        .map(|c| c.tz_offset_min())
+        .unwrap_or_else(crate::config::default_tz_offset_min);
     let (hist, live) = match query_decoy_history(db)? {
         Some(h) => (h, true),
         None => (load_history(&traffic_path(db))?, false),

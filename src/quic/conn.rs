@@ -166,6 +166,9 @@ pub struct Conn {
     pub(crate) app_ingress: mpsc::Sender<Ingress>,
     /// Pending app chunks that did not fit in the last packet.
     pub(crate) sendq: VecDeque<Frame>,
+    /// DATAGRAMs refused by [`Conn::enqueue_datagram`] because the queue
+    /// was full.
+    pub(crate) dropped_datagrams: u64,
     pub(crate) server_in_keys: Option<TrafficKeys>,
     pub(crate) server_hs_keys: Option<TrafficKeys>,
     pub(crate) server_ap_keys: Option<TrafficKeys>,
@@ -213,6 +216,10 @@ pub struct Conn {
 }
 
 /// Bytes of application payload a packet holds for retransmission.
+/// Server -> client DATAGRAMs (Hy2 UDP replies) that may wait in `sendq`
+/// at once, about 300 KB at the 1100-byte packet budget.
+pub(crate) const MAX_QUEUED_DATAGRAMS: usize = 256;
+
 fn held_bytes(frames: &[Frame]) -> usize {
     frames
         .iter()
@@ -301,6 +308,7 @@ impl Conn {
             close_app: false,
             app_ingress: ingress,
             sendq: VecDeque::new(),
+            dropped_datagrams: 0,
             server_in_keys,
             server_hs_keys: None,
             server_ap_keys: None,
@@ -352,6 +360,29 @@ impl Conn {
         } else {
             advertised
         }
+    }
+
+    /// Queue one server -> client DATAGRAM. Returns false (and drops it)
+    /// when [`MAX_QUEUED_DATAGRAMS`] are already waiting: the application
+    /// always drains its egress channel into `sendq`, so without a cap a
+    /// remote UDP source faster than the client's path would grow it without
+    /// bound. Dropping the newest is what a full router queue does to UDP.
+    /// The datagrams are only counted when the queue is long, so the common
+    /// case is O(1).
+    pub(crate) fn enqueue_datagram(&mut self, d: Vec<u8>) -> bool {
+        if self.sendq.len() >= MAX_QUEUED_DATAGRAMS {
+            let queued = self
+                .sendq
+                .iter()
+                .filter(|f| matches!(f, Frame::Datagram(_)))
+                .count();
+            if queued >= MAX_QUEUED_DATAGRAMS {
+                self.dropped_datagrams = self.dropped_datagrams.saturating_add(1);
+                return false;
+            }
+        }
+        self.sendq.push_back(Frame::Datagram(d));
+        true
     }
 
     pub(crate) fn enqueue_stream(&mut self, id: u64, data: Vec<u8>, fin: bool) {
@@ -1740,7 +1771,7 @@ impl Conn {
             return pkts;
         }
         self.sync_down_demand();
-        if std::env::var_os("NEXUS_POOL_LOG").is_some()
+        if crate::util::pool_log()
             && now.saturating_duration_since(self.stat_at) >= Duration::from_secs(2)
             && !self.sendq.is_empty()
         {
@@ -2238,6 +2269,44 @@ mod tests {
         );
         assert!(conn.in_flight > 0);
         assert!(conn.in_flight <= conn.cwnd());
+    }
+
+    #[test]
+    fn queued_datagrams_are_capped_and_drop_the_newest() {
+        let mut conn = app_conn();
+        for i in 0..super::MAX_QUEUED_DATAGRAMS {
+            assert!(conn.enqueue_datagram(vec![i as u8; 100]));
+        }
+        assert!(!conn.enqueue_datagram(vec![0xee; 100]));
+        assert!(!conn.enqueue_datagram(vec![0xef; 100]));
+        assert_eq!(conn.dropped_datagrams, 2);
+        let queued = conn
+            .sendq
+            .iter()
+            .filter(|f| matches!(f, Frame::Datagram(_)))
+            .count();
+        assert_eq!(queued, super::MAX_QUEUED_DATAGRAMS);
+        // The oldest are kept: the head is still the first one queued.
+        assert!(matches!(conn.sendq.front(), Some(Frame::Datagram(d)) if d[0] == 0));
+        // Once the connection drains, datagrams are accepted again.
+        let _ = conn.drain_output();
+        assert!(conn.sendq.len() < super::MAX_QUEUED_DATAGRAMS);
+        assert!(conn.enqueue_datagram(vec![1; 100]));
+    }
+
+    #[test]
+    fn stream_frames_alone_never_refuse_a_datagram() {
+        let mut conn = app_conn();
+        for i in 0..(super::MAX_QUEUED_DATAGRAMS as u64 * 2) {
+            conn.sendq.push_back(Frame::Stream {
+                id: 0,
+                offset: i * 10,
+                data: vec![0; 10],
+                fin: false,
+            });
+        }
+        assert!(conn.enqueue_datagram(vec![1; 100]));
+        assert_eq!(conn.dropped_datagrams, 0);
     }
 
     #[test]

@@ -103,8 +103,80 @@ pub struct Config {
     pub ipv6_outbound: bool,
 }
 
-/// Default day boundary offset: Beijing time.
+/// Day boundary offset when none is set and the host's local offset cannot
+/// be read: Beijing time.
 pub const DEFAULT_TZ_OFFSET_MIN: i16 = 8 * 60;
+
+/// The host's current UTC offset in minutes, from the TZif file
+/// `/etc/localtime` (systemd and most distributions; Alpine without tzdata
+/// has none). None when it is missing or unreadable.
+pub fn host_tz_offset_min() -> Option<i16> {
+    let data = fs::read("/etc/localtime").ok()?;
+    tzif_offset_at(&data, util::now_unix() as i64).map(|s| (s / 60) as i16)
+}
+
+/// Offset used when `timezone` is unset: the host's, else +08:00.
+pub fn default_tz_offset_min() -> i16 {
+    static TZ: std::sync::OnceLock<i16> = std::sync::OnceLock::new();
+    *TZ.get_or_init(|| host_tz_offset_min().unwrap_or(DEFAULT_TZ_OFFSET_MIN))
+}
+
+/// UTC offset in seconds in effect at unix time `t` according to a TZif
+/// file (RFC 8536): the type of the last transition at or before `t`, or the
+/// first type before any transition. Version 2+ files use their 64-bit
+/// block. The POSIX footer rule beyond the last transition is not evaluated
+/// (zone files carry explicit transitions well past today). Offsets outside
+/// ±14 h are rejected.
+pub fn tzif_offset_at(data: &[u8], t: i64) -> Option<i32> {
+    fn counts(h: &[u8]) -> Option<[usize; 6]> {
+        if h.len() < 44 || &h[..4] != b"TZif" {
+            return None;
+        }
+        let mut c = [0usize; 6];
+        for (i, v) in c.iter_mut().enumerate() {
+            let o = 20 + 4 * i;
+            *v = u32::from_be_bytes(h[o..o + 4].try_into().ok()?) as usize;
+        }
+        Some(c)
+    }
+    // [isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt]
+    let c1 = counts(data)?;
+    let v1_len = |c: [usize; 6], tsize: usize| {
+        c[3] * tsize + c[3] + c[4] * 6 + c[5] + c[2] * (tsize + 4) + c[1] + c[0]
+    };
+    let (block, c, tsize) = if data[4] >= b'2' {
+        let second = 44 + v1_len(c1, 4);
+        let c2 = counts(data.get(second..)?)?;
+        (data.get(second + 44..)?, c2, 8)
+    } else {
+        (&data[44..], c1, 4)
+    };
+    let (timecnt, typecnt) = (c[3], c[4]);
+    if typecnt == 0 || block.len() < timecnt * tsize + timecnt + typecnt * 6 {
+        return None;
+    }
+    let time = |i: usize| -> i64 {
+        let b = &block[i * tsize..(i + 1) * tsize];
+        if tsize == 8 {
+            i64::from_be_bytes(b.try_into().unwrap())
+        } else {
+            i32::from_be_bytes(b.try_into().unwrap()) as i64
+        }
+    };
+    let idx_base = timecnt * tsize;
+    let types = &block[idx_base + timecnt..idx_base + timecnt + typecnt * 6];
+    let mut ty = 0usize;
+    for i in 0..timecnt {
+        if time(i) <= t {
+            ty = block[idx_base + i] as usize;
+        } else {
+            break;
+        }
+    }
+    let rec = types.get(ty * 6..ty * 6 + 6)?;
+    let off = i32::from_be_bytes(rec[..4].try_into().ok()?);
+    (off.abs() <= 14 * 3600).then_some(off)
+}
 
 impl Config {
     pub fn vless_sessions(&self) -> u32 {
@@ -117,7 +189,7 @@ impl Config {
     }
 
     pub fn tz_offset_min(&self) -> i16 {
-        self.tz_offset_min.unwrap_or(DEFAULT_TZ_OFFSET_MIN)
+        self.tz_offset_min.unwrap_or_else(default_tz_offset_min)
     }
 }
 
@@ -553,7 +625,7 @@ impl Config {
         }
         if self.users.is_empty() {
             return Err(err!(
-                "at least one user is required (nexus config gen user <name>)"
+                "at least one user is required (nexus config add user <name>)"
             ));
         }
         self.require_bandwidth()?;
@@ -598,16 +670,6 @@ impl Config {
         self.reality_sk.map(|sk| x25519_public(&sk))
     }
 
-    pub fn user_by_uuid(&self, uuid: &[u8; 16]) -> Option<&User> {
-        self.users.iter().find(|u| &u.uuid == uuid)
-    }
-
-    pub fn user_by_auth(&self, name: &str, password: &str) -> Option<&User> {
-        self.users
-            .iter()
-            .find(|u| u.name == name && u.password == password)
-    }
-
     pub fn cert_valid(&self, now: u64) -> bool {
         match (
             self.cert_not_before,
@@ -622,15 +684,17 @@ impl Config {
 
     /// Renew when remaining lifetime is under one third of the total.
     pub fn cert_needs_renewal(&self, now: u64) -> bool {
-        match (self.cert_not_before, self.cert_not_after) {
-            (Some(b), Some(a)) if a > b && a > now => {
-                let total = a - b;
-                let left = a - now;
-                left * 3 < total
-            }
-            (None, None) => true,
-            _ => true,
-        }
+        renewal_due(self.cert_not_before, self.cert_not_after, now)
+    }
+}
+
+/// The renewal rule the daemon's ACME loop and [`Config::cert_needs_renewal`]
+/// share: renew when less than one third of the lifetime is left, and
+/// whenever the times are missing, inconsistent or already past.
+pub fn renewal_due(not_before: Option<u64>, not_after: Option<u64>, now: u64) -> bool {
+    match (not_before, not_after) {
+        (Some(b), Some(a)) if a > b && a > now => (a - now) * 3 < (a - b),
+        _ => true,
     }
 }
 
@@ -995,15 +1059,20 @@ pub fn cmd_set_timezone(path: &Path, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// `+00:00，取自本机时区` or `+08:00，北京时间` (no local zone found).
+fn default_tz_label() -> String {
+    match host_tz_offset_min() {
+        Some(tz) => format!("{}，取自本机时区", format_tz_offset(tz)),
+        None => format!("{}，北京时间", format_tz_offset(DEFAULT_TZ_OFFSET_MIN)),
+    }
+}
+
 pub fn cmd_del_timezone(path: &Path) -> Result<()> {
     let _lock = DbLock::acquire(path)?;
     let mut cfg = Config::load(path)?;
     cfg.tz_offset_min = None;
     cfg.store(path)?;
-    println!(
-        "timezone {}（默认，北京时间）",
-        format_tz_offset(DEFAULT_TZ_OFFSET_MIN)
-    );
+    println!("timezone {}（默认）", default_tz_label());
     Ok(())
 }
 
@@ -1361,19 +1430,10 @@ pub fn show_text(path: &Path, reveal: bool) -> Result<String> {
             .unwrap_or_else(|| "默认 Let's Encrypt".into()),
         "",
     ));
-    let tz = cfg.tz_offset_min();
-    let tz_text = if tz == DEFAULT_TZ_OFFSET_MIN {
-        format!(
-            "{}（北京时间{}）",
-            format_tz_offset(tz),
-            if cfg.tz_offset_min.is_some() {
-                ""
-            } else {
-                "，默认"
-            }
-        )
-    } else {
-        format_tz_offset(tz)
+    let tz_text = match cfg.tz_offset_min {
+        Some(tz) if tz == DEFAULT_TZ_OFFSET_MIN => format!("{}（北京时间）", format_tz_offset(tz)),
+        Some(tz) => format_tz_offset(tz),
+        None => format!("{}（默认）", default_tz_label()),
     };
     rows.push(r3("时区 timezone", tz_text, "stat <用户> 按此切分每天"));
     rows.push(r3(
@@ -1668,6 +1728,44 @@ mod tests {
     }
 
     #[test]
+    fn tzif_offset_follows_transitions() {
+        // A v1 TZif: types +01:00 (0) and +02:00 (1), transitions at 1000
+        // (to +02:00) and 2000 (back to +01:00).
+        let mut d = b"TZif".to_vec();
+        d.push(0);
+        d.extend_from_slice(&[0u8; 15]);
+        for n in [0u32, 0, 0, 2, 2, 4] {
+            d.extend_from_slice(&n.to_be_bytes());
+        }
+        d.extend_from_slice(&1000i32.to_be_bytes());
+        d.extend_from_slice(&2000i32.to_be_bytes());
+        d.extend_from_slice(&[1, 0]);
+        d.extend_from_slice(&3600i32.to_be_bytes());
+        d.extend_from_slice(&[0, 0]);
+        d.extend_from_slice(&7200i32.to_be_bytes());
+        d.extend_from_slice(&[1, 0]);
+        d.extend_from_slice(b"AB\0\0");
+        assert_eq!(tzif_offset_at(&d, 500), Some(3600), "before any transition");
+        assert_eq!(tzif_offset_at(&d, 1500), Some(7200));
+        assert_eq!(tzif_offset_at(&d, 2500), Some(3600));
+        assert_eq!(tzif_offset_at(&d[..30], 1500), None, "truncated");
+        assert_eq!(
+            tzif_offset_at(b"not a tzif file at all, really not one....", 0),
+            None
+        );
+        // The real zone files, when this machine has them.
+        for (zone, want) in [
+            ("Asia/Shanghai", 8 * 3600),
+            ("UTC", 0),
+            ("Asia/Kolkata", 19800),
+        ] {
+            if let Ok(data) = std::fs::read(format!("/usr/share/zoneinfo/{zone}")) {
+                assert_eq!(tzif_offset_at(&data, 1_800_000_000), Some(want), "{zone}");
+            }
+        }
+    }
+
+    #[test]
     fn timezone_offset_roundtrips_and_parses() {
         assert_eq!(parse_tz_offset("+08:00").unwrap(), 480);
         assert_eq!(parse_tz_offset("-5").unwrap(), -300);
@@ -1683,7 +1781,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.domain = "example.com".into();
         cfg.acme_last = Some(AcmeAttempt::success(5));
-        assert_eq!(cfg.tz_offset_min(), DEFAULT_TZ_OFFSET_MIN);
+        assert_eq!(cfg.tz_offset_min(), default_tz_offset_min());
         let plain = cfg.encode().unwrap();
         cfg.tz_offset_min = Some(-330);
         let with = cfg.encode().unwrap();

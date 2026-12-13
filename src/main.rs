@@ -110,7 +110,10 @@ fn dispatch_config(opts: &Opts) -> nexus::Result<()> {
         Command::Check | Command::Show { .. } | Command::SetTimezone(_) | Command::DelTimezone
     );
     if res.is_ok() && changes {
-        eprintln!("nexus: saved; restart the service to apply (rc-service nexus restart)");
+        eprintln!(
+            "nexus: saved; restart the service to apply ({})",
+            nexus::service::likely().hint("restart")
+        );
     }
     res
 }
@@ -136,8 +139,8 @@ fn dispatch_config_inner(opts: &Opts) -> nexus::Result<()> {
         Command::DelAcmeEmail => config::cmd_del_acme_email(&opts.db),
         Command::DelAcmeDirectory => config::cmd_del_acme_directory(&opts.db),
         Command::GenReality { force } => config::cmd_gen_reality(&opts.db, *force),
-        Command::GenUser { name, force } => config::cmd_gen_user(&opts.db, name, *force),
-        Command::RmUser(n) => config::cmd_rm_user(&opts.db, n),
+        Command::AddUser { name, force } => config::cmd_gen_user(&opts.db, name, *force),
+        Command::DelUser(n) => config::cmd_rm_user(&opts.db, n),
         Command::Check => config::cmd_check(&opts.db),
         Command::Show { reveal } => config::cmd_show(&opts.db, *reveal),
         Command::Help(_)

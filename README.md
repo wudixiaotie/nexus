@@ -34,7 +34,7 @@ nexus stat alice                  # one user's traffic for each of the last 30 d
 nexus upgrade                     # replace this binary with the latest GitHub release (root)
 nexus version
 nexus                             # prints this help, exit 0
-nexus run                         # runs the server in the foreground (OpenRC uses this)
+nexus run                         # runs the server in the foreground (the OpenRC and systemd services use this)
 nexus -h
 nexus config -h
 ```
@@ -44,6 +44,16 @@ nexus config -h
 Global flags: `--db`, `--log` (default `/var/log/nexus/nexus.log`), `--listen` (default `0.0.0.0:443`), `--acme-directory`, and the test-only `--allow-loopback`. `--allow-loopback` is not stored in the database.
 
 The log implements `log::Log`. It buffers writes and, at 32 MiB, renames `nexus.log` to `nexus.log.1` and starts again.
+
+## Backup and restore
+
+All settings, users, keys and the certificate are in the one file `nexus.db` (default `/var/lib/nexus/nexus.db`); the traffic history is in `nexus.db.traffic` next to it and is optional. Both are replaced atomically (temporary file, fsync, rename), so copying them is a consistent backup even while the daemon runs:
+
+```bash
+cp -p /var/lib/nexus/nexus.db /var/lib/nexus/nexus.db.traffic /root/
+```
+
+To restore, stop the service, put the files back in `/var/lib/nexus/` owned by the daemon's user with mode 0600 (`chown nexus:nexus`, `chmod 600`), and start it again. `nexus.db.lock` and `nexus.db.sock` are recreated and never need to be copied.
 
 ## Before the first certificate
 
@@ -78,6 +88,8 @@ Any of these knobs can be overridden with `nexus config set limit KEY VALUE`:
 
 `nexus config show` prints the inputs and the derived values in sections (server and certificate, Reality, bandwidth and memory, users), with aligned columns and a short Chinese note on the important rows. Without `--reveal` the Reality public key, short id, user UUIDs and passwords are hidden. `--reveal` shows them. The Reality private key and the `vless://` / `hy2://` client links are never printed. The Reality public key is printed as unpadded base64url (43 characters), the form Xray and sing-box take as `publicKey` / `password`; `short_id` is hex. For Hysteria2, the client `auth` field must be `username:password`.
 QUIC `max_idle_timeout` is 30 seconds, the same default Hysteria uses; clients keepalive. A Hy2 UDP session still closes after 60 seconds with no payload in either direction. VLESS tunnels (since 0.8.4) and Hy2 TCP streams (since 0.8.2) have no idle timeout, so a long-lived push connection (for example Chrome/FCM `mtalk.google.com:5228`, which is silent for about 5 minutes between heartbeats) is not cut and reopened. It ends when either side closes, when the client sends STOP_SENDING or RESET_STREAM, when the QUIC connection ends (a dead client is dropped after the 30 s QUIC idle timeout), or when a peer is dead: every accepted TCP socket (VLESS clients, including the Reality fallback path) and every outbound TCP socket to the origin enable TCP keepalive (first probe after 60 s of silence, then every 15 s, 4 unanswered probes, so a peer that vanished without a FIN or RST is noticed after about 2 minutes). Before 0.8.4 a VLESS tunnel was also closed after 300 s with no payload. Connections that never finish the handshake or the VLESS request are still bounded by timeouts (3 s for the first byte, 5 s for the handshake, 15 s for the VLESS request, 10 s for the whole decoy-page exchange), and the number of sessions is bounded by the session caps. A client FIN is passed to the origin as a TCP FIN (the origin's reply is still delivered).
+
+On UDP 443 (since 0.11.0): a QUIC connection that has not passed Hy2 `/auth` within 20 seconds of being accepted is closed, whatever PINGs keep it alive, and at most 32 such not-yet-authenticated connections per source (IPv4 address or IPv6 /64), 1024 in total, exist at once, handshakes included. A client stream must deliver its complete request (frame type, Hy2 TCP request or HTTP/3 headers) within 10 seconds or it is reset. Hy2 UDP replies count against the global down bandwidth like uploads count against the up bandwidth (over the cap a datagram is dropped), and at most 256 server-to-client datagrams wait in a connection's send queue; further ones are dropped, as a full router queue drops UDP. A Reality session id is remembered until its hello timestamp plus 61 seconds (the ±60 s window), at most 4096 at once; when that cache is full a new valid client gets the decoy page and the log says `reality replay cache full` (at most once a minute).
 
 Client-initiated QUIC unidirectional streams are limited to three: the HTTP/3 control stream and the two QPACK streams. Any other unidirectional stream type is ignored.
 
@@ -208,7 +220,7 @@ When a connection authenticates and its user is already at N, nexus looks at tha
 
 The 20 s threshold is twice the client keepalive. sing-box's hysteria2 outbound (sing-quic, which NekoBox uses; the official Hysteria client has the same defaults) runs quic-go with `KeepAlivePeriod` 10 s and `MaxIdleTimeout` 30 s (`DefaultKeepAlivePeriod` / `DefaultMaxIdleTimeout` in sing-quic `hysteria/protocol.go`, used by `hysteria2/client.go`). A live client sends something at least every ~10 s, so 20 s means two keepalives in a row were lost, and it is still below our 30 s idle timeout.
 
-Days are cut at midnight in a configurable offset, Beijing time (UTC+08:00) by default. `nexus config set timezone OFFSET` takes `+08:00`, `-05:00`, `+05:30`, `utc`; `nexus config del timezone` restores the default. The title says which one is used (「按北京时间」 or 「按 UTC+05:30」). The offset is stored in an extension section at the end of the database body (a count of fields, then type/length/value entries; unknown types are skipped), so databases without it read as before.
+Days are cut at midnight in a configurable offset. When none is set, the host's current local offset from `/etc/localtime` is used, and Beijing time (UTC+08:00) when that file is missing (Alpine without `tzdata`). `nexus config set timezone OFFSET` takes `+08:00`, `-05:00`, `+05:30`, `utc`; `nexus config del timezone` restores the default. The title says which one is used (「按北京时间」 or 「按 UTC+05:30」). The offset is stored in an extension section at the end of the database body (a count of fields, then type/length/value entries; unknown types are skipped), so databases without it read as before.
 
 A user that was deleted but still has history works and is marked （已删除）. An unknown user is an error (exit 1): 「没有这个用户：NAME」. With the daemon running the CLI asks it for the hourly history (control socket request `history`), which includes counters not yet written to `<db>.traffic`; without the daemon it reads the file.
 
@@ -270,7 +282,7 @@ nexus config set ipv6 off    # never dial global IPv6 (default)
 nexus config del ipv6        # same as off
 ```
 
-The default is off: VLESS TCP, Hysteria2 TCP streams and Hysteria2 UDP sessions never connect to a global IPv6 address, whether or not the host has an IPv6 route. A target that only has AAAA records then fails with `ipv6 disabled` (one `conn fail` line). Turn it on with `nexus config set ipv6 on` to get the automatic behavior described next. The setting is stored in the database extension section (absent means off, so older databases read as off), and the daemon reads it at startup, so a change needs a restart (`rc-service nexus restart`), like the other config keys. `nexus config show` has a row `IPv6 出站 ipv6`. The startup log says `ipv6=disabled (config)` when the switch is off; otherwise `ipv6=on` or `ipv6=off (no route)`.
+The default is off: VLESS TCP, Hysteria2 TCP streams and Hysteria2 UDP sessions never connect to a global IPv6 address, whether or not the host has an IPv6 route. A target that only has AAAA records then fails with `ipv6 disabled` (one `conn fail` line). Turn it on with `nexus config set ipv6 on` to get the automatic behavior described next. The setting is stored in the database extension section (absent means off, so older databases read as off), and the daemon reads it at startup, so a change needs a restart (`rc-service nexus restart`, or `systemctl restart nexus` on systemd), like the other config keys. `nexus config show` has a row `IPv6 出站 ipv6`. The startup log says `ipv6=disabled (config)` when the switch is off; otherwise `ipv6=on` or `ipv6=off (no route)`.
 
 > **注意：开启 IPv6 出站有很大风险被谷歌判定为中国（送中），除非确认 IPv6 网段干净，否则建议保持关闭。**
 >
@@ -303,7 +315,7 @@ nexus upgrade --no-restart    # replace the binary, leave the service alone
 
 The latest tag comes from the redirect of `https://github.com/wudixiaotie/nexus/releases/latest` (no API, no rate limit). `nexus upgrade` downloads `nexus-linux-amd64` or `nexus-linux-arm64` (by CPU) and `SHA256SUMS` from that release over HTTPS with the built-in rustls client, checks the SHA-256, runs the new binary once (`nexus version` must print the release's version), copies the old binary to `<path>.bak` (normally `/usr/local/bin/nexus.bak`), and renames the new file over the old one from a temporary file in the same directory. The version comparison is plain `major.minor.patch`; if the release is not newer it prints 已是最新 and stops.
 
-When the daemon is running it is restarted with `rc-service nexus restart` (when the openrc service exists; otherwise the command says to restart it yourself). A stopped daemon is left stopped. Then it waits up to 10 seconds for the daemon to answer on `<db>.sock` with the new version. If it does not, the `.bak` binary is put back, the service is restarted again, and the command exits with 1. It needs root and prints the steps in Chinese:
+When the daemon is running it is restarted through the service manager that has the `nexus` service: `systemctl restart nexus` on a systemd host that has the unit (`deploy_ubuntu.sh`), otherwise `rc-service nexus restart` when the OpenRC service exists (`deploy.sh`); with neither, the command says to restart it yourself. The rollback and the status hints use the same manager. A stopped daemon is left stopped. Then it waits up to 10 seconds for the daemon to answer on `<db>.sock` with the new version. If it does not, the `.bak` binary is put back, the service is restarted again, and the command exits with 1. It needs root and prints the steps in Chinese:
 
 ```
 当前版本  v0.3.0
@@ -364,9 +376,7 @@ On a fresh Ubuntu host (22.04 / 24.04 or later, systemd), use the Ubuntu counter
 curl -fsSL https://raw.githubusercontent.com/wudixiaotie/nexus/master/deploy/deploy_ubuntu.sh | sudo bash
 ```
 
-`nexus upgrade` restarts the service only through OpenRC (`rc-service`). On Ubuntu it replaces the binary but does not restart it, so run `systemctl restart nexus` afterwards.
-
-Hysteria2 salamander obfuscation from the previous sing-box setup is not supported. Client links have no `obfs` parameter.
+`nexus upgrade` restarts the systemd unit itself (`systemctl restart nexus`), the same way it restarts the OpenRC service on Alpine.
 
 The first release is published by pushing a `v*` tag. Do not invent extra assets; the workflow uploads `nexus-linux-amd64`, `nexus-linux-arm64`, and `SHA256SUMS`.
 

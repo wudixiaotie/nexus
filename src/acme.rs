@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 use crate::crypto;
 use crate::dns::Resolver;
 use crate::guard::Guard;
-use crate::tls::der::{self, Alg, CertSpec, Spki};
+use crate::tls::der::{self, Spki};
 use crate::tls::handshake::{self, p384_from_pkcs8, p384_to_pkcs8, p384_xy};
 use crate::util::{self, b64url_decode, b64url_encode};
 use crate::Result;
@@ -43,7 +43,34 @@ fn acme_account_body(email: &str) -> String {
     format!(r#"{{"termsOfServiceAgreed":true,"contact":["mailto:{email}"]}}"#)
 }
 
+/// Order a certificate for `domain`. The tls-alpn-01 challenge certificate
+/// is published in `challenge` while the order runs and is cleared on every
+/// way out, an early error included. (A caller that drops this future on a
+/// timeout clears it itself, see `server::run_issue`.)
 pub async fn issue(
+    directory: &str,
+    domain: &str,
+    account_pkcs8: Option<Vec<u8>>,
+    persist_account: impl FnMut(&[u8]) -> Result<()>,
+    challenge: Arc<Mutex<Option<ChallengeCert>>>,
+    allow_loopback: bool,
+    email: &str,
+) -> Result<Issued> {
+    let res = issue_inner(
+        directory,
+        domain,
+        account_pkcs8,
+        persist_account,
+        Arc::clone(&challenge),
+        allow_loopback,
+        email,
+    )
+    .await;
+    *challenge.lock().await = None;
+    res
+}
+
+async fn issue_inner(
     directory: &str,
     domain: &str,
     account_pkcs8: Option<Vec<u8>>,
@@ -124,19 +151,7 @@ pub async fn issue(
         .ok_or_else(|| err!("order finalize"))?
         .to_string();
 
-    let authz = http_json(
-        &resolver,
-        &guard,
-        &host,
-        port,
-        "POST",
-        &authz_path(&host, &authz_url)?,
-        Some((&key, kid.as_str(), &mut nonce)),
-        &[],
-    )
-    .await?;
-    // authz GET is actually POST-as-GET. http_json with an account does that.
-    let _ = authz;
+    // The authorization is read with POST-as-GET (RFC 8555 6.3).
     let authz_json = post_as_get(
         &resolver, &guard, &host, port, &authz_url, &key, &kid, &mut nonce,
     )
@@ -265,18 +280,6 @@ pub async fn issue(
     };
     let (nb, na) = cert_times(chain.first().map(Vec::as_slice).unwrap_or(&[]))
         .unwrap_or((util::now_unix(), util::now_unix() + 90 * 24 * 3600));
-    let _ = (
-        Alg::EcdsaP384,
-        CertSpec {
-            serial: &[1],
-            not_before: nb,
-            not_after: na,
-            spki: &spki,
-            alg: Alg::EcdsaP384,
-            dns: &[domain],
-            acme: None,
-        },
-    );
     Ok(Issued {
         account_pkcs8: account,
         chain,
@@ -437,10 +440,6 @@ async fn http_json(
 ) -> Result<String> {
     let (_st, _h, resp) = https(resolver, guard, host, port, method, path, &[], body).await?;
     Ok(String::from_utf8_lossy(&resp).into_owned())
-}
-
-fn authz_path(host: &str, url: &str) -> Result<String> {
-    url_path(host, url)
 }
 
 /// One ACME HTTPS exchange.
@@ -917,6 +916,36 @@ mod tests {
     }
 
     use super::*;
+
+    /// M5: an order that fails before it gets anywhere (here the directory
+    /// cannot be reached) still clears the challenge slot.
+    #[tokio::test]
+    async fn challenge_slot_is_cleared_when_the_order_fails_early() {
+        let challenge = Arc::new(Mutex::new(Some(ChallengeCert {
+            domain: "proxy.example.com".into(),
+            cert: vec![1, 2, 3],
+            key_pkcs8: vec![4, 5, 6],
+        })));
+        // Bind and close a port so nothing listens on it.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let account =
+            p384_to_pkcs8(&p384::ecdsa::SigningKey::random(&mut rand_core::OsRng)).unwrap();
+        let res = issue(
+            &format!("https://127.0.0.1:{port}/directory"),
+            "proxy.example.com",
+            Some(account),
+            |_| Ok(()),
+            Arc::clone(&challenge),
+            true,
+            "",
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(challenge.lock().await.is_none(), "challenge left published");
+    }
 
     #[test]
     fn jws_is_three_part() {

@@ -17,10 +17,9 @@ use crate::util;
 use crate::Result;
 
 use super::conn::Conn;
-use super::frame::Frame;
 use super::packet::{peek_dcid, Cid};
 use super::retry::{self, HalfOpen, TokenKey};
-use super::{CertSnap, Egress, QuicSession};
+use super::{CertSnap, Egress, QuicSession, UnauthTable};
 use crate::obfs::{Salamander, SaltRng};
 
 pub async fn endpoint(
@@ -75,6 +74,7 @@ pub async fn endpoint(
     // does not grow forever (quic-go connIDManager / packetHandlerMap).
     let (gone_tx, mut gone_rx) = mpsc::unbounded_channel::<(Cid, Cid)>();
     let half = Arc::new(HalfOpen::default());
+    let unauth = UnauthTable::default();
     let tokens = TokenKey::random();
     let mut recv_errors: u64 = 0;
     let mut buf = vec![0u8; 2048];
@@ -161,6 +161,13 @@ pub async fn endpoint(
         let Some(slot) = half.take(peer, HALF_OPEN_MAX, HALF_OPEN_PER_IP) else {
             continue;
         };
+        // Held past the handshake until Hy2 /auth succeeds or the
+        // connection ends, so finished-but-unauthenticated connections are
+        // bounded per source too (the server also closes them after
+        // AUTH_DEADLINE).
+        let Some(unauth_slot) = unauth.take(peer, UNAUTH_MAX, UNAUTH_PER_IP) else {
+            continue;
+        };
         let scid = Cid::new(&util::random::<8>()).unwrap();
         let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
         let (ingress_tx, ingress_rx) = mpsc::channel(128);
@@ -171,6 +178,7 @@ pub async fn endpoint(
             egress: egress_tx,
             peer,
             last_rx: Arc::clone(&last_rx),
+            unauth: Some(unauth_slot),
         };
         // A full session queue used to leave the route installed and
         // the connection task unspawned, so every later packet for
@@ -215,11 +223,23 @@ const HALF_OPEN_MAX: usize = 256;
 const HALF_OPEN_PER_IP: u32 = 16;
 /// Above this many open handshakes new clients get a Retry first.
 const RETRY_ABOVE: usize = 32;
+/// Connections not yet past Hy2 /auth (handshake included), in total and
+/// from one source (IPv4 address or IPv6 /64).
+pub(crate) const UNAUTH_MAX: usize = 1024;
+pub(crate) const UNAUTH_PER_IP: u32 = 32;
 
 fn take_egress(conn: &mut Conn, msg: Egress) {
     match msg {
         Egress::Stream { id, data, fin } => conn.enqueue_stream(id, data, fin),
-        Egress::Datagram(d) => conn.sendq.push_back(Frame::Datagram(d)),
+        Egress::Datagram(d) => {
+            if !conn.enqueue_datagram(d) && conn.dropped_datagrams % 1000 == 1 {
+                ::log::debug!(
+                    "quic {} datagram queue full; {} dropped",
+                    conn.peer,
+                    conn.dropped_datagrams
+                );
+            }
+        }
         Egress::Rate(r) => conn.set_rate(r),
         Egress::Abort { id } => conn.abort_stream(id),
         Egress::Close => conn.fail(super::conn::code::NO_ERROR),
@@ -276,7 +296,7 @@ pub(crate) async fn run_conn(
             }
             else => break,
         }
-        if std::env::var_os("NEXUS_POOL_LOG").is_some()
+        if crate::util::pool_log()
             && wake_log.elapsed() >= Duration::from_secs(2)
             && (!conn.sendq.is_empty() || !pending.is_empty())
         {

@@ -170,4 +170,32 @@ pub struct QuicSession {
     /// client, kept current by the connection task. The device limit reads it
     /// to tell a live client from one that went silent.
     pub last_rx: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// This connection's place in the per-source limit on connections that
+    /// have not authenticated yet. The server drops it when Hy2 /auth
+    /// succeeds; otherwise it goes with the connection.
+    pub unauth: Option<UnauthSlot>,
+}
+
+/// One slot of the per-source unauthenticated-connection limit; released on
+/// drop.
+pub struct UnauthSlot(#[allow(dead_code)] retry::HalfOpenSlot);
+
+/// Connections that have not passed Hy2 /auth yet, counted in total and per
+/// source (IPv4 address or IPv6 /64), like the half-open handshake table.
+#[derive(Default)]
+pub struct UnauthTable(std::sync::Arc<retry::HalfOpen>);
+
+impl UnauthTable {
+    pub fn take(
+        &self,
+        peer: std::net::SocketAddr,
+        max_total: usize,
+        max_ip: u32,
+    ) -> Option<UnauthSlot> {
+        self.0.take(peer, max_total, max_ip).map(UnauthSlot)
+    }
+
+    pub fn total(&self) -> usize {
+        self.0.total()
+    }
 }

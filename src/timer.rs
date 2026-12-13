@@ -17,7 +17,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const REASSEMBLY_TTL: Duration = Duration::from_millis(500);
 pub const ACME_CHECK: Duration = Duration::from_secs(6 * 60 * 60);
-pub const REPLAY_TTL_SECS: u64 = 120;
+/// How long an accepted Reality session id is remembered: the ±60 s
+/// timestamp window plus one second.
+pub const REPLAY_TTL_SECS: u64 = 61;
 
 /// Backoff after a failed ACME order: 1h, 2h, 4h, 8h, then 12h repeating.
 /// `NEXUS_ACME_BACKOFF_DIV` shortens that schedule for a local test. Unset, the

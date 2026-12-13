@@ -82,24 +82,82 @@ struct Entry {
 }
 
 pub struct Resolver {
-    servers: Vec<SocketAddr>,
+    servers: Servers,
     cache: Mutex<HashMap<(String, u16), Entry>>,
     /// Identical concurrent lookups share one query.
     inflight: Mutex<HashMap<(String, u16), Arc<OnceCell<Answer>>>>,
 }
 
+/// Where the name servers come from.
+enum Servers {
+    /// Given by the caller (tests).
+    Fixed(Arc<Vec<SocketAddr>>),
+    /// A resolv.conf, read again whenever its mtime or size changes (a DHCP
+    /// renewal or systemd-resolved rewriting it), like `/etc/hosts`.
+    File {
+        path: std::path::PathBuf,
+        seen: Mutex<Option<(FileKey, Arc<Vec<SocketAddr>>)>>,
+    },
+}
+
+type FileKey = (Option<std::time::SystemTime>, u64);
+
+/// Used when resolv.conf is missing or names no server.
+fn fallback_servers() -> Vec<SocketAddr> {
+    vec![
+        SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)),
+        SocketAddr::from((Ipv4Addr::new(9, 9, 9, 9), 53)),
+    ]
+}
+
+impl Servers {
+    fn current(&self) -> Arc<Vec<SocketAddr>> {
+        match self {
+            Servers::Fixed(v) => Arc::clone(v),
+            Servers::File { path, seen } => {
+                let key: FileKey = match std::fs::metadata(path) {
+                    Ok(m) => (m.modified().ok(), m.len()),
+                    Err(_) => (None, u64::MAX),
+                };
+                let mut g = seen.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((k, v)) = g.as_ref() {
+                    if *k == key {
+                        return Arc::clone(v);
+                    }
+                }
+                let servers = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|t| parse_resolv(&t))
+                    .unwrap_or_else(fallback_servers);
+                if g.is_some() {
+                    ::log::info!("{} changed; dns servers {:?}", path.display(), servers);
+                }
+                let servers = Arc::new(servers);
+                *g = Some((key, Arc::clone(&servers)));
+                servers
+            }
+        }
+    }
+}
+
 impl Resolver {
     pub fn from_system() -> Self {
-        let servers = read_resolv().unwrap_or_else(|| {
-            vec![
-                SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)),
-                SocketAddr::from((Ipv4Addr::new(9, 9, 9, 9), 53)),
-            ]
-        });
-        Self::with_servers(servers)
+        Self::from_resolv_file("/etc/resolv.conf")
+    }
+
+    /// Name servers from `path`, reloaded when the file changes.
+    pub fn from_resolv_file(path: impl Into<std::path::PathBuf>) -> Self {
+        Self::with(Servers::File {
+            path: path.into(),
+            seen: Mutex::new(None),
+        })
     }
 
     pub fn with_servers(servers: Vec<SocketAddr>) -> Self {
+        Self::with(Servers::Fixed(Arc::new(servers)))
+    }
+
+    fn with(servers: Servers) -> Self {
         Resolver {
             servers,
             cache: Mutex::new(HashMap::new()),
@@ -196,7 +254,8 @@ impl Resolver {
     /// until the deadline, as in Go's dnsPacketRoundTrip.
     async fn query(&self, host: &str, qtype: u16) -> Result<Vec<IpAddr>> {
         let mut last = err!("dns: no server");
-        for server in &self.servers {
+        let servers = self.servers.current();
+        for server in servers.iter() {
             let id = u16::from_be_bytes(util::random::<2>());
             let pkt = build_query(id, host, qtype)?;
             match timeout(SERVER_TIMEOUT, exchange(*server, &pkt, id, qtype)).await {
@@ -241,8 +300,7 @@ fn same_question(query: &[u8], resp: &[u8]) -> bool {
         && resp[12..12 + q.len()].eq_ignore_ascii_case(q)
 }
 
-fn read_resolv() -> Option<Vec<SocketAddr>> {
-    let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+fn parse_resolv(text: &str) -> Option<Vec<SocketAddr>> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -363,6 +421,26 @@ fn skip_name(buf: &[u8], mut i: usize) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolv_conf_is_read_again_when_it_changes() {
+        let dir = std::env::temp_dir().join(format!("nexus-resolv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resolv.conf");
+        std::fs::write(&path, "# dhcp\nnameserver 192.0.2.1\n").unwrap();
+        let r = Resolver::from_resolv_file(&path);
+        let a: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        assert_eq!(*r.servers.current(), vec![a]);
+        // Unchanged file: the same parsed list is reused.
+        assert!(Arc::ptr_eq(&r.servers.current(), &r.servers.current()));
+        std::fs::write(&path, "nameserver 192.0.2.22\nnameserver 2001:db8::53\n").unwrap();
+        let b: SocketAddr = "192.0.2.22:53".parse().unwrap();
+        let c: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
+        assert_eq!(*r.servers.current(), vec![b, c]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(*r.servers.current(), fallback_servers());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_a_record() {

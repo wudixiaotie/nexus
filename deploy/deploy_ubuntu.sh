@@ -10,8 +10,7 @@
 # nexus 至少需要一个用户才能启动；之后可用 nexus config add user <名字> 再添加。
 # 带宽是整台机器的上限：上行是客户端到 nexus，下行是 nexus 到客户端。
 # 整数单位是字节/秒；kbit / mbit / gbit（以及 kbps / mbps / gbps）是十进制比特/秒。
-# 服务是 /etc/systemd/system/nexus.service。注意：nexus upgrade 目前只会用
-# rc-service（OpenRC）重启服务，在 Ubuntu 上替换二进制后要自己 systemctl restart nexus。
+# 服务是 /etc/systemd/system/nexus.service；nexus upgrade 会用 systemctl restart nexus 重启它。
 set -euo pipefail
 unset CDPATH
 
@@ -373,10 +372,9 @@ echo "4. 防火墙:                本脚本不改动防火墙，请确认已放
 echo "5. 内核:                  bbr / fq，swappiness=20（未禁用 IPv6）"
 echo "6. Nexus:                 ${NEXUS_TAG}  用户 nexus  ${DB}"
 echo "7. 带宽:                  上行 ${BW_UP}  下行 ${BW_DOWN}"
-echo "8. 混淆:                  不支持 Hysteria2 salamander。链接里不要加 obfs。"
 echo ""
 echo "常用命令: systemctl status nexus | systemctl restart nexus | journalctl -u nexus"
-echo "升级:     nexus upgrade 会替换二进制，但在 Ubuntu 上不会自动重启，之后请执行 systemctl restart nexus"
+echo "升级:     nexus upgrade（替换二进制后自动 systemctl restart nexus，失败自动回滚）"
 echo ""
 echo "========== 客户端配置（含密钥） =========="
 cfg show --reveal

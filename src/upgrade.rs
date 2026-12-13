@@ -19,10 +19,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::{acme, crypto, stats, Result};
+use crate::{acme, crypto, service, stats, Result};
 
 const DEFAULT_BASE: &str = "https://github.com/wudixiaotie/nexus/releases";
-const SERVICE: &str = "nexus";
 /// How long the restarted daemon has to answer before we roll back.
 const HEALTH_WAIT: Duration = Duration::from_secs(10);
 const MAX_BINARY: usize = 64 * 1024 * 1024;
@@ -220,18 +219,16 @@ fn probe_version(exe: &Path) -> Result<String> {
         .ok_or_else(|| err!("新二进制输出异常：{}", text.trim()))
 }
 
-/// How to restart the daemon, if we know how.
-fn restart_command() -> Option<Vec<String>> {
+/// How to restart the daemon, if we know how: `systemctl restart nexus`
+/// when systemd has the unit (deploy_ubuntu.sh), `rc-service nexus restart`
+/// when OpenRC has the service (deploy.sh). Also the matching status command
+/// for messages.
+fn restart_command() -> Option<(Vec<String>, String)> {
     // NEXUS_UPGRADE_RESTART is a shell command, for the end-to-end test only.
     if let Ok(cmd) = std::env::var("NEXUS_UPGRADE_RESTART") {
-        return Some(vec!["sh".into(), "-c".into(), cmd]);
+        return Some((vec!["sh".into(), "-c".into(), cmd], "nexus stat".into()));
     }
-    let exists = Command::new("rc-service")
-        .args(["-e", SERVICE])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    exists.then(|| vec!["rc-service".into(), SERVICE.into(), "restart".into()])
+    service::detect().map(|m| (m.command("restart"), m.hint("status")))
 }
 
 fn restart(cmd: &[String]) -> Result<()> {
@@ -389,11 +386,14 @@ pub fn run(db: &Path, opts: Options) -> Result<()> {
         return Ok(());
     }
     if !was_running {
-        println!("未重启    守护进程当前没有运行；需要时手动启动：rc-service nexus start");
+        println!(
+            "未重启    守护进程当前没有运行；需要时手动启动：{}",
+            service::likely().hint("start")
+        );
         return Ok(());
     }
-    let Some(cmd) = restart_command() else {
-        println!("未重启    没有找到 openrc 服务 nexus，请手动重启后新版本才生效");
+    let Some((cmd, status)) = restart_command() else {
+        println!("未重启    没有找到 nexus 服务（systemd 或 OpenRC），请手动重启后新版本才生效");
         return Ok(());
     };
     let started = restart(&cmd);
@@ -408,13 +408,13 @@ pub fn run(db: &Path, opts: Options) -> Result<()> {
         }
     }
     println!("守护进程  重启后 {} 秒内没有就绪", HEALTH_WAIT.as_secs());
-    rollback(db, &exe, &bak, &cmd)?;
+    rollback(db, &exe, &bak, &cmd, &status)?;
     Err(err!(
         "升级到 {tag} 失败，已回滚到 v{CURRENT}；请查看日志 /var/log/nexus/nexus.log"
     ))
 }
 
-fn rollback(db: &Path, exe: &Path, bak: &Path, cmd: &[String]) -> Result<()> {
+fn rollback(db: &Path, exe: &Path, bak: &Path, cmd: &[String], status: &str) -> Result<()> {
     copy_atomic(bak, exe).map_err(|e| {
         err!(
             "回滚失败：无法恢复 {}（{e}）。请手动执行：cp {} {}",
@@ -427,7 +427,7 @@ fn rollback(db: &Path, exe: &Path, bak: &Path, cmd: &[String]) -> Result<()> {
     match restart(cmd) {
         Ok(()) => match wait_healthy(db, None, HEALTH_WAIT) {
             Some(_) => println!("守护进程  旧版本已重新运行"),
-            None => println!("守护进程  旧版本也没有就绪，请检查：rc-service nexus status"),
+            None => println!("守护进程  旧版本也没有就绪，请检查：{status}"),
         },
         Err(e) => println!("重启旧版本失败：{e}"),
     }

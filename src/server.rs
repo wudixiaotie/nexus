@@ -15,7 +15,7 @@ use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
-use crate::acme::{self, ChallengeCert, Issued};
+use crate::acme::{self, ChallengeCert};
 use crate::bw::{Bandwidth, Pacer};
 use crate::cli::Opts;
 use crate::config::Config;
@@ -41,7 +41,8 @@ pub struct Shared {
     pub domain: String,
     pub reality_sk: [u8; 32],
     pub short_id: [u8; 8],
-    pub users: RwLock<Vec<crate::config::User>>,
+    /// Read-only: users change only with a restart (no hot reload).
+    pub users: Arc<[crate::config::User]>,
     pub reality: Identity,
     pub replay: Mutex<Replay>,
     pub vless_pool: Arc<Pool>,
@@ -79,7 +80,6 @@ pub struct Shared {
     pub cert: RwLock<Option<Arc<CertSnap>>>,
     pub cert_times: RwLock<(Option<u64>, Option<u64>)>,
     pub challenge: Arc<Mutex<Option<ChallengeCert>>>,
-    pub acme_lock: Mutex<()>,
     pub udp_started: AtomicBool,
     pub udp_addr: SocketAddr,
     /// Copies for `nexus stat` (certificate expiry, last ACME attempt).
@@ -152,7 +152,7 @@ pub async fn serve(opts: Opts) -> Result<()> {
             ::log::logger().flush();
         }
     });
-    if std::env::var_os("NEXUS_POOL_LOG").is_some() {
+    if util::pool_log() {
         let watch = Arc::clone(&shared);
         tokio::spawn(async move {
             loop {
@@ -314,7 +314,7 @@ impl Shared {
             domain: cfg.domain,
             reality_sk,
             short_id,
-            users: RwLock::new(cfg.users),
+            users: cfg.users.into(),
             reality: Identity::generate(),
             replay: Mutex::new(Replay::new()),
             vless_pool,
@@ -342,7 +342,6 @@ impl Shared {
             cert: RwLock::new(cert),
             cert_times: RwLock::new((cfg.cert_not_before, cfg.cert_not_after)),
             challenge: Arc::new(Mutex::new(None)),
-            acme_lock: Mutex::new(()),
             udp_started: AtomicBool::new(false),
             stats,
             plan_line: plan.line(),
@@ -442,12 +441,8 @@ async fn acme_loop(shared: Arc<Shared>, udp_addr: SocketAddr) {
     loop {
         let (nb, na) = *shared.cert_times.read().await;
         let now = util::now_unix();
-        let due = match (nb, na) {
-            (Some(b), Some(a)) if a > b && a > now => (a - now) * 3 < (a - b),
-            _ => true,
-        };
+        let due = crate::config::renewal_due(nb, na, now);
         if due {
-            let _guard = shared.acme_lock.lock().await;
             let result = run_issue(&shared).await;
             // Success is recorded by run_issue together with the certificate.
             if let Err(e) = &result {
@@ -484,7 +479,7 @@ async fn run_issue(shared: &Shared) -> Result<()> {
     let mut cfg = Config::load(&shared.db_path)?;
     let account = cfg.acme_sk_pkcs8.clone();
     let path = shared.db_path.clone();
-    let issued: Issued = tokio::time::timeout(
+    let issued = tokio::time::timeout(
         acme::ORDER_TIMEOUT,
         acme::issue(
             &shared.acme_directory,
@@ -505,8 +500,11 @@ async fn run_issue(shared: &Shared) -> Result<()> {
             &shared.acme_email,
         ),
     )
-    .await
-    .map_err(|_| err!("acme order timeout"))??;
+    .await;
+    // A timeout drops the order mid-way, past acme::issue's own cleanup:
+    // never leave a challenge certificate published (M5).
+    *shared.challenge.lock().await = None;
+    let issued = issued.map_err(|_| err!("acme order timeout"))??;
     let _lock = crate::config::DbLock::acquire(&shared.db_path)?;
     let mut cfg = Config::load(&shared.db_path)?;
     cfg.acme_sk_pkcs8 = Some(issued.account_pkcs8);
@@ -725,12 +723,16 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
     // X25519 and the AEAD check run without the replay lock (L1); the
     // check-and-insert below is one critical section.
     let auth = if sni_ok {
-        reality::authenticate(&shared.reality_sk, &shared.short_id, &hello, now)
+        reality::authenticate_ts(&shared.reality_sk, &shared.short_id, &hello, now)
     } else {
         None
     };
-    if let Some(auth_key) = auth {
-        let fresh = shared.replay.lock().await.remember(&hello.session_id, now);
+    if let Some((auth_key, ts)) = auth {
+        let fresh = shared
+            .replay
+            .lock()
+            .await
+            .remember_ts(&hello.session_id, now, ts);
         if fresh {
             drop(permit);
             drop(ip_slot);
@@ -941,8 +943,8 @@ async fn vless_session(
     if !req.flow.is_empty() && req.flow != "xtls-rprx-vision" {
         return Err(err!("unsupported flow"));
     }
-    let users = shared.users.read().await;
-    let user = users
+    let user = shared
+        .users
         .iter()
         .find(|u| ct_eq(&u.uuid, &req.uuid))
         .ok_or_else(|| err!("vless user"))?;
@@ -951,7 +953,6 @@ async fn vless_session(
         .stats
         .meter(&user.name)
         .ok_or_else(|| err!("vless user has no meter"))?;
-    drop(users);
     let host = match &req.addr {
         Addr::Domain(d) => d.clone(),
         other => other.host(),
@@ -1071,8 +1072,9 @@ async fn relay(
                     read.start_direct();
                 }
             }
+            // Zeroed once, not on every read.
+            let mut inbuf = [0u8; 8192];
             loop {
-                let mut inbuf = [0u8; 8192];
                 let n = match read.read_into(&mut inbuf[..cap]).await {
                     Ok(n) => n,
                     Err(e) => {
@@ -1119,8 +1121,9 @@ async fn relay(
                 }
                 conn.add_up(rest.len());
             }
+            // Zeroed once, not on every read.
+            let mut inbuf = [0u8; 8192];
             loop {
-                let mut inbuf = [0u8; 8192];
                 let n = match read.read_into(&mut inbuf[..cap]).await {
                     Ok(n) => n,
                     Err(e) => {
@@ -1166,7 +1169,7 @@ async fn relay(
                     }
                 };
                 pace(&mut down_pacer, &bw, true, n).await;
-                if write_is_direct(&pad) {
+                if pad.direct {
                     if let Err(e) = write.write_all(&buf.buf()[..n]).await {
                         conn.end(stats::EndBy::from_error(stats::EndBy::ClientErr, &e));
                         return Err(e);
@@ -1235,10 +1238,6 @@ async fn relay(
     }
 }
 
-fn write_is_direct(pad: &Pad) -> bool {
-    pad.direct
-}
-
 async fn pace(pacer: &mut Pacer, bw: &Arc<Bandwidth>, down: bool, n: usize) {
     // Counted only for this write. A connection blocked on the pool, the
     // origin, or an idle socket is not in the denominator.
@@ -1257,12 +1256,6 @@ async fn pace(pacer: &mut Pacer, bw: &Arc<Bandwidth>, down: bool, n: usize) {
             n,
         )
         .await;
-}
-
-/// Monotonic milliseconds since the first call (M17): a wall-clock step
-/// (NTP, manual date) must not fire or postpone the idle timeout.
-fn millis() -> u64 {
-    util::mono_ms()
 }
 
 async fn serve_page(alpn: &[u8], read: &mut TlsRead, write: &mut TlsWrite) -> Result<()> {
@@ -1346,7 +1339,24 @@ fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     o
 }
 
-async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()> {
+/// A QUIC connection that has not passed Hy2 /auth by this long after it
+/// was accepted is closed. Without it, a peer could finish the handshake and
+/// keep the connection alive with PINGs forever.
+const HY2_AUTH_DEADLINE: Duration = Duration::from_secs(20);
+/// Whole deadline for a client stream's request (the frame type, the Hy2
+/// TCP request or the HTTP/3 headers) to arrive. The stream is reset after.
+const HY2_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn hy2_session(session: QuicSession, shared: Arc<Shared>) -> Result<()> {
+    hy2_session_until(session, shared, HY2_AUTH_DEADLINE).await
+}
+
+async fn hy2_session_until(
+    mut session: QuicSession,
+    shared: Arc<Shared>,
+    auth_deadline: Duration,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + auth_deadline;
     // HTTP/3 requires a control stream and the two QPACK streams. The client
     // is allowed exactly those three unidirectional streams (ids 2, 6, 10);
     // anything further is rejected by the QUIC layer.
@@ -1364,9 +1374,30 @@ async fn hy2_session(mut session: QuicSession, shared: Arc<Shared>) -> Result<()
         Arc::clone(&shared),
         session.peer,
         Arc::clone(&session.last_rx),
+        session.unauth.take(),
     ));
     let peer_ip = session.peer.ip();
-    while let Some(ev) = session.ingress.recv().await {
+    loop {
+        let ev = if authed.load(Ordering::Acquire) {
+            session.ingress.recv().await
+        } else {
+            tokio::select! {
+                ev = session.ingress.recv() => ev,
+                _ = tokio::time::sleep_until(deadline) => {
+                    if authed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    ::log::debug!(
+                        "hy2 {} no auth within {} s; closing",
+                        session.peer,
+                        auth_deadline.as_secs()
+                    );
+                    let _ = session.egress.send(Egress::Close).await;
+                    break;
+                }
+            }
+        };
+        let Some(ev) = ev else { break };
         match ev {
             Ingress::Bidi(stream) => {
                 let s = Arc::clone(&shared);
@@ -1402,6 +1433,9 @@ struct Hy2Udp {
     client_guard: Mutex<Option<stats::Hy2ClientGuard>>,
     /// This connection's slot in the per-user device limit.
     device_guard: Mutex<Option<crate::devices::DeviceGuard>>,
+    /// Its place in the per-source limit on unauthenticated connections,
+    /// given back when /auth succeeds.
+    unauth: std::sync::Mutex<Option<crate::quic::UnauthSlot>>,
     /// Last-packet clock of the QUIC connection, for the device limit.
     last_rx: Arc<std::sync::atomic::AtomicU64>,
     /// QUIC peer address, for the access log.
@@ -1414,6 +1448,7 @@ struct Hy2Udp {
 impl Hy2Udp {
     /// Drop the per-connection slots: client count, device slot, session cap.
     async fn release(&self) {
+        self.unauth.lock().unwrap_or_else(|p| p.into_inner()).take();
         *self.client_guard.lock().await = None;
         *self.device_guard.lock().await = None;
         *self.permit.lock().await = None;
@@ -1445,10 +1480,12 @@ impl Hy2Udp {
         shared: Arc<Shared>,
         peer: SocketAddr,
         last_rx: Arc<std::sync::atomic::AtomicU64>,
+        unauth: Option<crate::quic::UnauthSlot>,
     ) -> Self {
         Hy2Udp {
             peer,
             last_rx,
+            unauth: std::sync::Mutex::new(unauth),
             device_guard: Mutex::new(None),
             user: std::sync::Mutex::new(None),
             egress,
@@ -1488,7 +1525,7 @@ impl Hy2Udp {
         let sock = {
             let g = self.inner.lock().await;
             g.socks.get(&session).map(|s| {
-                s.last.store(millis(), Ordering::Relaxed);
+                s.last.store(util::mono_ms(), Ordering::Relaxed);
                 (s.sock.clone(), Arc::clone(&s.conn))
             })
         };
@@ -1542,12 +1579,13 @@ impl Hy2Udp {
             let reader = Arc::clone(&sock);
             let egress = self.egress.clone();
             let addr_owned = addr.to_string();
-            let last = Arc::new(std::sync::atomic::AtomicU64::new(millis()));
+            let last = Arc::new(std::sync::atomic::AtomicU64::new(util::mono_ms()));
             let seen = Arc::clone(&last);
             let remote = sock.peer_addr().ok().map(|a| a.ip()).or(Some(ip));
             let conn = Arc::new(meter.open_kex(Proto::Hy2Udp, self.peer, addr, "", remote));
             let counted = Arc::clone(&conn);
             let owner = Arc::downgrade(self);
+            let bw = Arc::clone(&self.shared.bw);
             tokio::spawn(async move {
                 // hysteria's udpBufferSize. Replies above one datagram are
                 // fragmented (M8) instead of producing an oversize packet.
@@ -1562,7 +1600,7 @@ impl Hy2Udp {
                             break;
                         }
                         Err(_) => {
-                            let idle = millis().saturating_sub(seen.load(Ordering::Relaxed));
+                            let idle = util::mono_ms().saturating_sub(seen.load(Ordering::Relaxed));
                             if idle >= HY2_UDP_IDLE.as_millis() as u64 {
                                 end = (stats::EndBy::Idle, "");
                                 break;
@@ -1570,7 +1608,13 @@ impl Hy2Udp {
                             continue;
                         }
                     };
-                    seen.store(millis(), Ordering::Relaxed);
+                    seen.store(util::mono_ms(), Ordering::Relaxed);
+                    // H15, the download half: a reply over the global down
+                    // cap is dropped, as a congested link would, the same as
+                    // the upload in `push_client`.
+                    if !bw.down.try_take(n) {
+                        continue;
+                    }
                     counted.add_down(n);
                     packet_id = packet_id.wrapping_add(1).max(1);
                     let parts =
@@ -1628,6 +1672,30 @@ async fn send_uni(tx: &tokio::sync::mpsc::Sender<Egress>, id: u64, data: &[u8]) 
     Ok(())
 }
 
+/// The next chunk of a client stream's request, or None when the stream
+/// ended or `by` passed. On the deadline the stream is reset in both
+/// directions so its MAX_STREAMS slot comes back.
+async fn recv_request_chunk(
+    stream: &mut quic::StreamOut,
+    egress: &tokio::sync::mpsc::Sender<Egress>,
+    by: tokio::time::Instant,
+    have: &[u8],
+) -> Option<crate::quic::BytesIn> {
+    match tokio::time::timeout_at(by, stream.recv.recv()).await {
+        Ok(chunk) => chunk,
+        Err(_) => {
+            ::log::debug!(
+                "hy2 stream {} request incomplete after {} s ({} bytes); reset",
+                stream.id,
+                HY2_REQUEST_TIMEOUT.as_secs(),
+                have.len()
+            );
+            let _ = egress.send(Egress::Abort { id: stream.id }).await;
+            None
+        }
+    }
+}
+
 async fn hy2_bidi(
     mut stream: quic::StreamOut,
     shared: Arc<Shared>,
@@ -1637,18 +1705,13 @@ async fn hy2_bidi(
     peer_ip: IpAddr,
 ) -> Result<()> {
     let mut buf = Vec::new();
+    // One deadline for everything before the request is complete.
+    let request_by = tokio::time::Instant::now() + HY2_REQUEST_TIMEOUT;
     let (typ, n) = loop {
         if let Some(v) = crate::hy2::complete_varint(&buf) {
             break v;
         }
-        let chunk = tokio::time::timeout(Duration::from_secs(2), stream.recv.recv()).await;
-        let Some(chunk) = (match chunk {
-            Ok(c) => c,
-            Err(_) => {
-                ::log::info!("hy2 varint {} waiting, have {} bytes", stream.id, buf.len());
-                stream.recv.recv().await
-            }
-        }) else {
+        let Some(chunk) = recv_request_chunk(&mut stream, &egress, request_by, &buf).await else {
             return Ok(());
         };
         buf.extend_from_slice(&chunk.data);
@@ -1678,14 +1741,8 @@ async fn hy2_bidi(
         }
         // Wait until more bytes arrive, then proxy.
         while crate::hy2::parse_tcp_request(&buf)?.is_none() {
-            let chunk = tokio::time::timeout(Duration::from_secs(2), stream.recv.recv()).await;
-            let Some(chunk) = (match chunk {
-                Ok(c) => c,
-                Err(_) => {
-                    ::log::info!("hy2 tcp {} waiting, have {} bytes", stream.id, buf.len());
-                    stream.recv.recv().await
-                }
-            }) else {
+            let Some(chunk) = recv_request_chunk(&mut stream, &egress, request_by, &buf).await
+            else {
                 return Ok(());
             };
             buf.extend_from_slice(&chunk.data);
@@ -1695,7 +1752,7 @@ async fn hy2_bidi(
         }
         let req = crate::hy2::parse_tcp_request(&buf)?.unwrap();
         let (host, port) = crate::hy2::split_host_port(&req.addr)?;
-        if std::env::var_os("NEXUS_POOL_LOG").is_some() {
+        if util::pool_log() {
             ::log::info!("hy2 tcp {} {host}:{port} buffered {}", stream.id, buf.len());
         }
         let meter = udp.user().ok_or_else(|| err!("hy2 stream without user"))?;
@@ -1712,7 +1769,7 @@ async fn hy2_bidi(
                     })
                     .await
                     .map_err(|_| err!("egress"))?;
-                if std::env::var_os("NEXUS_POOL_LOG").is_some() {
+                if util::pool_log() {
                     ::log::info!("hy2 resp {}", stream.id);
                 }
                 let id = stream.id;
@@ -1758,7 +1815,7 @@ async fn hy2_bidi(
         if let Ok(Some(h)) = crate::h3::parse_headers(&buf) {
             break h;
         }
-        let Some(chunk) = stream.recv.recv().await else {
+        let Some(chunk) = recv_request_chunk(&mut stream, &egress, request_by, &buf).await else {
             return Ok(());
         };
         buf.extend_from_slice(&chunk.data);
@@ -1778,7 +1835,7 @@ async fn hy2_bidi(
             .unwrap_or(false);
     let who: Option<String> = if is_auth && !backing_off {
         // Constant-time on both fields, and every user is compared (M6).
-        let users = shared.users.read().await;
+        let users = &shared.users;
         crate::hy2::auth_index(
             &req,
             users.iter().map(|u| (u.name.as_str(), u.password.as_str())),
@@ -1857,6 +1914,9 @@ async fn hy2_bidi(
                     }
                 }
                 if !authed.swap(true, Ordering::AcqRel) {
+                    // Authenticated: no longer counts against the source's
+                    // unauthenticated-connection limit.
+                    udp.unauth.lock().unwrap_or_else(|p| p.into_inner()).take();
                     // Count this client connection for its user too, for the
                     // 连接 table; both live until the QUIC connection ends.
                     if let Some(m) = udp.user() {
@@ -2117,7 +2177,7 @@ async fn relay_quic(
             return Err(err!("stream stopped"));
         }
     };
-    if std::env::var_os("NEXUS_POOL_LOG").is_some() {
+    if util::pool_log() {
         ::log::info!("hy2 relay {id} up {up_res:?} down {down_res:?}");
     }
     Ok(())
@@ -2276,6 +2336,63 @@ mod tests {
             assert!(matches!(r, Admission::Full { .. }));
         }
         assert!(!backoff.blocked(ip, now));
+    }
+
+    /// H2: a QUIC connection that never sends a successful /auth is closed
+    /// at the auth deadline (PINGs do not reach this layer and cannot keep
+    /// it), and its unauthenticated slot goes back to the source's limit.
+    #[tokio::test]
+    async fn unauthenticated_hy2_connection_is_closed_at_the_deadline() {
+        let shared = decoy_test_shared("authdeadline");
+        let table = crate::quic::UnauthTable::default();
+        let peer: SocketAddr = "198.51.100.7:4433".parse().unwrap();
+        let slot = table.take(peer, 8, 1).unwrap();
+        assert!(table.take(peer, 8, 1).is_none(), "per-source cap holds");
+        let (_itx, irx) = tokio::sync::mpsc::channel(4);
+        let (etx, mut erx) = tokio::sync::mpsc::channel(16);
+        let session = QuicSession {
+            ingress: irx,
+            egress: etx,
+            peer,
+            last_rx: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            unauth: Some(slot),
+        };
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            hy2_session_until(session, Arc::clone(&shared), Duration::from_millis(150)),
+        )
+        .await
+        .expect("the session must end at the deadline")
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        let mut closed = false;
+        while let Ok(msg) = erx.try_recv() {
+            if matches!(msg, Egress::Close) {
+                closed = true;
+            }
+        }
+        assert!(closed, "the connection is closed, not left open");
+        assert_eq!(table.total(), 0, "the slot is released");
+        assert!(table.take(peer, 8, 1).is_some());
+    }
+
+    /// M3: a client stream that never completes its request is reset after
+    /// the request deadline instead of waiting forever.
+    #[tokio::test]
+    async fn incomplete_request_chunk_times_out_and_resets_the_stream() {
+        let (_tx, rx) = tokio::sync::mpsc::channel::<crate::quic::BytesIn>(4);
+        let mut stream = crate::quic::StreamOut {
+            id: 8,
+            recv: rx,
+            backlog: Default::default(),
+        };
+        let (etx, mut erx) = tokio::sync::mpsc::channel(4);
+        let by = tokio::time::Instant::now() + Duration::from_millis(50);
+        assert!(recv_request_chunk(&mut stream, &etx, by, b"")
+            .await
+            .is_none());
+        assert!(matches!(erx.try_recv(), Ok(Egress::Abort { id: 8 })));
     }
 
     #[test]

@@ -24,11 +24,11 @@ pub enum Command {
     GenReality {
         force: bool,
     },
-    GenUser {
+    AddUser {
         name: String,
         force: bool,
     },
-    RmUser(String),
+    DelUser(String),
     Check,
     Show {
         reveal: bool,
@@ -244,13 +244,13 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
         {
             Ok(Command::GenReality { force: true })
         }
-        Some("gen") if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 4 => {
-            Ok(Command::GenUser {
+        Some("add") if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 4 => {
+            Ok(Command::AddUser {
                 name: rest[3].clone(),
                 force: false,
             })
         }
-        Some("gen")
+        Some("add")
             if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 5 && force =>
         {
             let name = rest[3..]
@@ -258,18 +258,10 @@ fn parse_cmd(rest: &[String]) -> Result<Command> {
                 .find(|s| s.as_str() != "--force")
                 .cloned()
                 .unwrap_or_default();
-            Ok(Command::GenUser { name, force: true })
+            Ok(Command::AddUser { name, force: true })
         }
-        Some("add") if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 4 => {
-            Ok(Command::GenUser {
-                name: rest[3].clone(),
-                force: false,
-            })
-        }
-        Some("rm") | Some("del")
-            if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 4 =>
-        {
-            Ok(Command::RmUser(rest[3].clone()))
+        Some("del") if rest.get(2).map(String::as_str) == Some("user") && rest.len() == 4 => {
+            Ok(Command::DelUser(rest[3].clone()))
         }
         Some("del") if rest.get(2).map(String::as_str) == Some("limit") && rest.len() == 4 => {
             Ok(Command::DelLimit(rest[3].clone()))
@@ -347,10 +339,11 @@ nexus — VLESS Reality 与 Hysteria2 服务器
 
 用法
   nexus                            显示本说明，退出码 0
-  nexus [全局选项] run             前台运行服务器（OpenRC 使用这一条）
+  nexus [全局选项] run             前台运行服务器（OpenRC 与 systemd 服务都用这一条）
   nexus [全局选项] config ...      读写二进制数据库
   nexus [全局选项] stat            在线用户、连接数与 24 小时 / 30 天流量
   nexus [全局选项] stat USER       某个用户最近 30 天每天的流量
+  nexus [全局选项] stat --decoy    伪装页最近 30 天每天的访问次数与流量
   nexus [全局选项] upgrade         升级到 GitHub 上的最新版本（需要 root）
   nexus version | --version        显示版本
   nexus -h | --help | help         本说明，退出码 0
@@ -399,8 +392,9 @@ nexus upgrade — 升级到 GitHub 上的最新发行版
   3. 运行一次新程序确认它能启动且版本号正确
   4. 旧程序备份为 <程序路径>.bak（通常 /usr/local/bin/nexus.bak），
      新程序先写到同目录的临时文件，再用 rename 原子替换
-  5. 守护进程在运行时，用 rc-service nexus restart 重启（没有 openrc 服务就
-     提示手动重启）；守护进程没在运行则不去启动它
+  5. 守护进程在运行时重启服务：systemd 主机用 systemctl restart nexus，
+     OpenRC 主机用 rc-service nexus restart（两者都没有 nexus 服务就提示手动
+     重启）；守护进程没在运行则不去启动它
   6. 最多等 10 秒，看守护进程是否通过 <db>.sock 报告了新版本；
      没有就把 .bak 放回原处、再重启旧版本，并以退出码 1 结束
 
@@ -453,15 +447,8 @@ nexus stat — 谁在线、各有多少连接、各用了多少流量
 stat USER
   某个用户最近 30 天每天的上行、下行、合计，新的一天在上，最后一行是 30 天合计，
   每天后面有按合计比例画的小条。没有流量的日子显示 0 B；今天和最早一天可能不满一天。
-  按天切分用的时区默认是北京时间（UTC+08:00），可用
-  nexus config set timezone +05:30 之类修改（-14:00 到 +14:00）。
-  已删除但还有历史的用户也能查，标题会标“（已删除）”；没有这个用户则报错。
-  守护进程在运行时包含还没落盘的流量；没运行时只统计已落盘的（每分钟落盘一次）。
-
-  某个用户最近 30 天每天的上行、下行、合计，新的一天在上，最后一行是 30 天合计，
-  每天后面有按合计比例画的小条。没有流量的日子显示 0 B；今天和最早一天可能不满一天。
-  按天切分用的时区默认是北京时间（UTC+08:00），可用
-  nexus config set timezone +05:30 之类修改（-14:00 到 +14:00）。
+  按天切分用的时区默认取本机时区（/etc/localtime），读不到时用北京时间（UTC+08:00），
+  可用 nexus config set timezone +05:30 之类修改（-14:00 到 +14:00）。
   已删除但还有历史的用户也能查，标题会标“（已删除）”；没有这个用户则报错。
   守护进程在运行时包含还没落盘的流量；没运行时只统计已落盘的（每分钟落盘一次）。
 
@@ -492,11 +479,9 @@ nexus config — 唯一允许的配置入口。状态在一个二进制库里，
   nexus config set vless-sessions N
   nexus config set obfs on|off
   nexus config set ipv6 on|off
-  nexus config add user NAME
-  nexus config gen user NAME [--force]
+  nexus config add user NAME [--force]
   nexus config gen reality [--force]
   nexus config del user NAME
-  nexus config rm user NAME
   nexus config del limit KEY
   nexus config del acme-email
   nexus config del acme-directory
@@ -515,7 +500,8 @@ set / add / del
   acme-email        写入 ACME 账户 contact（mailto:）
   acme-directory    覆盖 --acme-directory，必须是 https URL
   timezone OFFSET   stat USER 按天切分用的时区偏移，如 +08:00、-05:00、+05:30、utc；
-                    默认 +08:00（北京时间）。del timezone 恢复默认
+                    默认取本机时区（/etc/localtime），读不到时用 +08:00（北京时间）。
+                    del timezone 恢复默认
   hy2-devices N     每个用户同时在线的 Hy2 客户端（QUIC 连接）上限，1 到 255，默认 5。
                     满额后新连接到来时，只顶掉已经静默超过 20 秒（两个 10 秒心跳都没到）
                     的旧连接；心跳正常的连接不会被顶掉，新连接被拒绝（连接关闭，
@@ -550,11 +536,11 @@ set / add / del
                     未设置的项由启动时的内存与带宽推导：
                     预算 = min(可用内存的 30%, 200 MiB) − 基线；
                     缓冲池 = min(带宽 × 250ms × 2, 预算)，每侧至少留 15%。
-  add user NAME     新建用户（已存在则失败）。打印 UUID 与 Hy2 密码
-  gen user NAME     同 add；--force 则更换该用户的 UUID 与密码
+  add user NAME     新建用户（已存在则失败）。打印 UUID 与 Hy2 密码；
+                    --force 则更换已有用户的 UUID 与密码
   gen reality       生成 Reality 私钥与 short_id。已存在则只打印公钥；
                     --force 重新生成
-  del/rm user NAME  删除用户
+  del user NAME     删除用户
   del limit KEY     去掉一项覆盖，恢复推导值
   del acme-email / del acme-directory
                     清除对应字段
@@ -689,10 +675,15 @@ mod tests {
         let o = Opts::parse(&args("run --db /tmp/n.db")).unwrap();
         assert!(matches!(o.cmd, Command::Run));
         assert_eq!(o.db, PathBuf::from("/tmp/n.db"));
-        let o = Opts::parse(&args("config gen user ada")).unwrap();
-        assert!(matches!(o.cmd, Command::GenUser { name, force } if name == "ada" && !force));
         let o = Opts::parse(&args("config add user ada")).unwrap();
-        assert!(matches!(o.cmd, Command::GenUser { force: false, .. }));
+        assert!(matches!(o.cmd, Command::AddUser { name, force } if name == "ada" && !force));
+        let o = Opts::parse(&args("config add user ada --force")).unwrap();
+        assert!(matches!(o.cmd, Command::AddUser { name, force } if name == "ada" && force));
+        let o = Opts::parse(&args("config del user ada")).unwrap();
+        assert!(matches!(o.cmd, Command::DelUser(n) if n == "ada"));
+        // The old aliases are gone (one spelling per action).
+        assert!(Opts::parse(&args("config gen user ada")).is_err());
+        assert!(Opts::parse(&args("config rm user ada")).is_err());
         let o = Opts::parse(&args("config gen reality --force")).unwrap();
         assert!(matches!(o.cmd, Command::GenReality { force: true }));
         let o = Opts::parse(&args("config show --reveal")).unwrap();

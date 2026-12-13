@@ -22,7 +22,7 @@ use ed25519_dalek::SigningKey;
 use crate::crypto::{self, aes256_open};
 use crate::tls::clienthello::ClientHello;
 use crate::tls::der;
-use crate::util::{self, ct_eq};
+use crate::util::ct_eq;
 
 pub struct Identity {
     key: SigningKey,
@@ -57,27 +57,35 @@ impl Identity {
 }
 
 /// 120-second replay window, capped at 4096 entries. A hit forces fallback.
-/// Expiries are kept in insertion order, so pruning pops from the front
-/// instead of scanning the whole map on every hello (L1).
+/// Expiries are kept in a min-heap, so pruning pops the earliest instead of
+/// scanning the whole map on every hello (L1). Each id is kept until it can
+/// no longer authenticate: its hello timestamp plus 61 s.
 pub struct Replay {
     map: HashMap<[u8; 32], u64>,
-    order: std::collections::VecDeque<(u64, [u8; 32])>,
+    order: std::collections::BinaryHeap<std::cmp::Reverse<(u64, [u8; 32])>>,
+    /// Unix second of the last "cache full" warning (0: never).
+    warned: u64,
 }
+
+/// Session ids remembered at once. Full, a new valid client is refused
+/// (treated as a replay) and a warning is logged.
+pub const REPLAY_CAP: usize = 4096;
 
 impl Replay {
     pub fn new() -> Self {
         Replay {
             map: HashMap::new(),
-            order: std::collections::VecDeque::new(),
+            order: std::collections::BinaryHeap::new(),
+            warned: 0,
         }
     }
 
     fn prune(&mut self, now: u64) {
-        while let Some(&(exp, key)) = self.order.front() {
+        while let Some(&std::cmp::Reverse((exp, key))) = self.order.peek() {
             if exp > now {
                 break;
             }
-            self.order.pop_front();
+            self.order.pop();
             if self.map.get(&key) == Some(&exp) {
                 self.map.remove(&key);
             }
@@ -95,21 +103,39 @@ impl Replay {
         self.map.get(&key).map(|&exp| exp > now).unwrap_or(false)
     }
 
-    /// Remember a session id that just authenticated. False when it was
-    /// already seen (a replay) or the cache is full; the caller treats both
-    /// as a replay.
+    /// [`Replay::remember_ts`] for a hello stamped `now`.
     pub fn remember(&mut self, id: &[u8], now: u64) -> bool {
+        self.remember_ts(id, now, now)
+    }
+
+    /// Remember a session id that just authenticated with hello timestamp
+    /// `ts`. False when it was already seen (a replay) or the cache is full;
+    /// the caller treats both as a replay.
+    pub fn remember_ts(&mut self, id: &[u8], now: u64, ts: u64) -> bool {
         if id.len() != 32 || self.contains(id, now) {
             return false;
         }
-        if self.map.len() >= 4096 {
+        if self.map.len() >= REPLAY_CAP {
+            // A valid client is being refused: say so, at most once a minute.
+            if self.warned == 0 || now >= self.warned.saturating_add(60) {
+                self.warned = now;
+                ::log::warn!(
+                    "reality replay cache full ({REPLAY_CAP} session ids in {} s); new VLESS connections get the decoy page",
+                    crate::timer::REPLAY_TTL_SECS
+                );
+            }
             return false;
         }
         let mut key = [0u8; 32];
         key.copy_from_slice(id);
-        let exp = now.saturating_add(120);
+        // A hello is accepted only within ±60 s of its timestamp, so the id
+        // cannot authenticate again from ts + 61 on and need not be kept
+        // longer (at least one second, whatever the client's clock says).
+        let exp = ts
+            .saturating_add(crate::timer::REPLAY_TTL_SECS)
+            .max(now.saturating_add(1));
         self.map.insert(key, exp);
-        self.order.push_back((exp, key));
+        self.order.push(std::cmp::Reverse((exp, key)));
         true
     }
 }
@@ -127,6 +153,17 @@ pub fn authenticate(
     hello: &ClientHello,
     now: u64,
 ) -> Option<[u8; 32]> {
+    authenticate_ts(reality_sk, short_id, hello, now).map(|(k, _)| k)
+}
+
+/// `Some((auth_key, hello_timestamp))` when the ClientHello passes Reality
+/// checks. The timestamp tells the replay cache how long to keep the id.
+pub fn authenticate_ts(
+    reality_sk: &[u8; 32],
+    short_id: &[u8; 8],
+    hello: &ClientHello,
+    now: u64,
+) -> Option<([u8; 32], u64)> {
     if hello.session_id.len() != 32 {
         return None;
     }
@@ -150,8 +187,7 @@ pub fn authenticate(
     if !ct_eq(&plain[8..16], short_id) {
         return None;
     }
-    let _ = util::now_unix();
-    Some(auth)
+    Some((auth, ts as u64))
 }
 
 #[cfg(test)]
@@ -159,6 +195,7 @@ mod tests {
     use super::*;
     use crate::crypto::aes256_seal;
     use crate::tls::clienthello::{build_client_hello, ClientHello};
+    use crate::util;
 
     #[test]
     fn roundtrip_matches_xray_layout() {
@@ -265,6 +302,43 @@ mod tests {
         assert!(!r.contains(&id, 1000));
         assert!(r.remember(&id, 1000));
         assert!(r.contains(&id, 1000));
-        assert!(!r.contains(&id, 1000 + 121));
+        assert!(r.contains(&id, 1000 + 60));
+        assert!(
+            !r.contains(&id, 1000 + 61),
+            "kept 61 s, matching the ±60 s drift"
+        );
+        assert!(r.remember(&id, 1000 + 61), "accepted again once expired");
+    }
+
+    /// A client clock 60 s ahead: its hello still authenticates until the
+    /// server reaches ts + 60, so the id is kept that long, not 61 s from now.
+    #[test]
+    fn replay_window_follows_the_hello_timestamp() {
+        let mut r = Replay::new();
+        let id = [2u8; 32];
+        assert!(r.remember_ts(&id, 1000, 1060));
+        assert!(r.contains(&id, 1120), "drift at 1120 is 60: still valid");
+        assert!(!r.contains(&id, 1121));
+        // A clock 60 s behind: kept only until 940 + 61, at least one second.
+        let old = [3u8; 32];
+        assert!(r.remember_ts(&old, 1000, 940));
+        assert!(r.contains(&old, 1000));
+        assert!(!r.contains(&old, 1001));
+    }
+
+    #[test]
+    fn full_replay_cache_refuses_and_recovers_after_expiry() {
+        let mut r = Replay::new();
+        for i in 0..REPLAY_CAP as u32 {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            assert!(r.remember(&id, 1000));
+        }
+        let fresh = [0xffu8; 32];
+        assert!(!r.remember(&fresh, 1000), "full: refused");
+        assert_eq!(r.warned, 1000, "the refusal is logged");
+        assert!(!r.remember(&fresh, 1030));
+        assert_eq!(r.warned, 1000, "at most one warning a minute");
+        assert!(r.remember(&fresh, 1000 + 61), "old entries expired");
     }
 }

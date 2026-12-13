@@ -32,6 +32,7 @@ pub mod pool;
 pub mod quic;
 pub mod reality;
 pub mod server;
+pub mod service;
 pub mod stats;
 pub mod timer;
 pub mod tls;

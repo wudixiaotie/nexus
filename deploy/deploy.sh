@@ -437,7 +437,6 @@ echo "4. 防火墙状态:            nftables 已启用 (仅放行 ${SSH_PORT}/t
 echo "5. 内核:                  bbr / fq，swappiness=20（未禁用 IPv6）"
 echo "6. Nexus:                 ${NEXUS_TAG}  用户 nexus  ${DB}"
 echo "7. 带宽:                  上行 ${BW_UP}  下行 ${BW_DOWN}"
-echo "8. 混淆:                  不支持 Hysteria2 salamander。链接里不要加 obfs。"
 echo ""
 echo "========== 客户端配置（含密钥） =========="
 cfg show --reveal

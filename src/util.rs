@@ -227,6 +227,13 @@ pub fn read_u24(buf: &[u8]) -> Result<usize> {
     Ok(((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize)
 }
 
+/// `NEXUS_POOL_LOG` is set: extra pool and queue logging for debugging.
+/// Read once; the hot paths only load a cached bool.
+pub fn pool_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NEXUS_POOL_LOG").is_some())
+}
+
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
