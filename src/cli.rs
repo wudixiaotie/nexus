@@ -401,6 +401,12 @@ nexus upgrade — 升级到 GitHub 上的最新发行版
 SHA256SUMS 与程序来自同一个发行版：它能发现下载损坏或被截断，
 但防不了发行版本身被替换（保证完整性，不保证来源）；来源靠 HTTPS 连到 github.com。
 升级不会改动数据库里的用户、证书和设置。
+
+私有仓库：把只读 GitHub Token（Fine-grained，Contents: Read-only）放在环境变量
+NEXUS_GITHUB_TOKEN，或保存到数据库同目录的 github.token（默认
+/var/lib/nexus/github.token，chmod 600，只读第一行）。有 Token 时改从
+api.github.com 读取发行版并下载资源，Token 只发给 GitHub，不会带到跳转后的
+其它主机，也不会出现在输出里。没有 Token 时 404 会提示这一点。
 "
     .to_string()
 }

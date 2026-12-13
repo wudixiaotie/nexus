@@ -6,10 +6,14 @@
 # 用法: bash deploy_ubuntu.sh
 # 没有命令行参数，脚本在终端里依次询问，每一项都带格式示例：
 #   名字（主机名 vps-<名字>）、完整域名（须已解析到本机）、上行带宽、下行带宽、
-#   用户名（至少一个，多个用空格分隔）、ACME 邮箱（可选，直接回车跳过）。
+#   用户名（至少一个，多个用空格分隔）、ACME 邮箱（可选，直接回车跳过）、
+#   GitHub 只读 Token（私有仓库必填，公开仓库直接回车跳过，输入不回显）。
 # nexus 至少需要一个用户才能启动；之后可用 nexus config add user <名字> 再添加。
 # 带宽是整台机器的上限：上行是客户端到 nexus，下行是 nexus 到客户端。
 # 整数单位是字节/秒；kbit / mbit / gbit（以及 kbps / mbps / gbps）是十进制比特/秒。
+# 私有仓库：Token 用 Fine-grained token，只给这个仓库 Contents: Read-only。
+#   单独下载本脚本： curl -fsSL -H "Authorization: Bearer <token>" -H "Accept: application/vnd.github.raw+json" \
+#     -o deploy_ubuntu.sh "https://api.github.com/repos/wudixiaotie/nexus/contents/deploy/deploy_ubuntu.sh" && sudo bash deploy_ubuntu.sh
 # 服务是 /etc/systemd/system/nexus.service；nexus upgrade 会用 systemctl restart nexus 重启它。
 set -euo pipefail
 unset CDPATH
@@ -74,16 +78,38 @@ ask() {
 need() {
     [ -n "$1" ] || die "$2不能为空"
 }
-ask VPS_NAME "1/6 名字，将作为主机名 vps-<名字> (例如 node1)"
+ask_secret() {
+    # ask_secret <变量名> <提示>：同 ask，但输入不回显（Token）
+    if [ -t 0 ]; then
+        printf "%s: " "$2"
+        read -rs reply || reply=""
+        echo
+    elif { : </dev/tty; } 2>/dev/null; then
+        printf "%s: " "$2" >/dev/tty
+        read -rs reply </dev/tty || reply=""
+        echo >/dev/tty
+    else
+        die "需要在终端里运行，按提示逐项输入"
+    fi
+    printf -v "$1" '%s' "$reply"
+}
+ask VPS_NAME "1/7 名字，将作为主机名 vps-<名字> (例如 node1)"
 need "$VPS_NAME" "名字"
-ask DOMAIN "2/6 完整域名，须已解析到本机 (例如 proxy.example.com)"
+ask DOMAIN "2/7 完整域名，须已解析到本机 (例如 proxy.example.com)"
 need "$DOMAIN" "域名"
-ask BW_UP "3/6 上行带宽，客户端到 nexus (例如 100mbit)"
+ask BW_UP "3/7 上行带宽，客户端到 nexus (例如 100mbit)"
 need "$BW_UP" "上行带宽"
-ask BW_DOWN "4/6 下行带宽，nexus 到客户端 (例如 100mbit)"
+ask BW_DOWN "4/7 下行带宽，nexus 到客户端 (例如 100mbit)"
 need "$BW_DOWN" "下行带宽"
-ask USERS "5/6 用户名，多个用空格分隔 (例如 alice bob)"
-ask ACME_EMAIL "6/6 ACME 邮箱，可选，直接回车跳过 (例如 admin@example.com)"
+ask USERS "5/7 用户名，多个用空格分隔 (例如 alice bob)"
+ask ACME_EMAIL "6/7 ACME 邮箱，可选，直接回车跳过 (例如 admin@example.com)"
+ask_secret GH_TOKEN "7/7 GitHub 只读 Token，私有仓库必填，公开仓库直接回车跳过，输入不显示 (例如 github_pat_...)"
+
+# GitHub Token 可选：留空表示公开仓库。只允许 Token 用到的字符，不回显。
+GH_TOKEN=$(printf '%s' "$GH_TOKEN" | tr -d ' \t\r')
+if [ -n "$GH_TOKEN" ]; then
+    printf '%s' "$GH_TOKEN" | grep -qE '^[A-Za-z0-9_.-]+$' || die "Token 格式不对 (例如 github_pat_...)"
+fi
 
 echo "$VPS_NAME" | grep -qE '^[a-z0-9]([a-z0-9-]{0,20}[a-z0-9])?$' || die "名字只能是小写字母、数字和连字符"
 
@@ -245,14 +271,50 @@ chmod 644 /etc/profile.d/aliases.sh
 
 # 6. 下载官方静态二进制并安装 systemd 服务
 echo "-> [6/9] 下载并校验 nexus ${ARCH}..."
-NEXUS_TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/wudixiaotie/nexus/releases/latest | sed -E 's|.*/tag/||')
-if [ -z "$NEXUS_TAG" ] || [ "$NEXUS_TAG" = "https://github.com/wudixiaotie/nexus/releases/latest" ]; then
-    die "获取 Nexus 最新版本号失败，请检查网络连接。"
-fi
+# 私有仓库：用 GitHub 只读 Token 访问 api.github.com。Token 经 stdin 交给 curl
+# （-K -），不出现在进程参数里；curl 跳转到别的主机（资源存储）时自动去掉
+# Authorization，所以 Token 不会发给 GitHub 以外的地方。
+GH_API="https://api.github.com/repos/wudixiaotie/nexus"
+gh_curl() {
+    # gh_curl <Accept> <curl 其余参数...>
+    gh_accept="$1"
+    shift
+    printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" \
+        | curl -fsSL -K - -A nexus -H "Accept: ${gh_accept}" -H "X-GitHub-Api-Version: 2022-11-28" "$@"
+}
+gh_release_tag() {
+    # gh_release_tag <release JSON>
+    printf '%s' "$1" | tr -d ' \t\r\n' \
+        | sed -n 's|.*"tag_name":"\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*|\1|p' | head -n 1
+}
+gh_asset_url() {
+    # gh_asset_url <release JSON> <资源名>：资源的 API 地址（url 与 name 在同一个对象里）
+    printf '%s' "$1" | tr -d ' \t\r\n' \
+        | sed -n 's|.*"url":"\(https://api.github.com/repos/wudixiaotie/nexus/releases/assets/[0-9]*\)"[^{}]*"name":"'"$2"'".*|\1|p' | head -n 1
+}
 ASSET="nexus-linux-${ARCH}"
-echo "   获取到 Nexus 最新版本: ${NEXUS_TAG}，正在下载 ${ASSET}..."
-curl -fL --retry 3 -o "/tmp/${ASSET}" "https://github.com/wudixiaotie/nexus/releases/download/${NEXUS_TAG}/${ASSET}"
-curl -fL --retry 3 -o /tmp/SHA256SUMS "https://github.com/wudixiaotie/nexus/releases/download/${NEXUS_TAG}/SHA256SUMS"
+if [ -n "$GH_TOKEN" ]; then
+    echo "   使用 GitHub Token 访问私有仓库..."
+    RELEASE_JSON=$(gh_curl "application/vnd.github+json" "${GH_API}/releases/latest") \
+        || die "读取最新 release 失败：请检查 Token 是否有效，并有 Contents: Read-only 权限"
+    NEXUS_TAG=$(gh_release_tag "$RELEASE_JSON")
+    [ -n "$NEXUS_TAG" ] || die "获取 Nexus 最新版本号失败"
+    ASSET_URL=$(gh_asset_url "$RELEASE_JSON" "$ASSET")
+    SUMS_URL=$(gh_asset_url "$RELEASE_JSON" "SHA256SUMS")
+    [ -n "$ASSET_URL" ] || die "release ${NEXUS_TAG} 里没有 ${ASSET}"
+    [ -n "$SUMS_URL" ] || die "release ${NEXUS_TAG} 里没有 SHA256SUMS"
+    echo "   获取到 Nexus 最新版本: ${NEXUS_TAG}，正在下载 ${ASSET}..."
+    gh_curl "application/octet-stream" --retry 3 -o "/tmp/${ASSET}" "$ASSET_URL"
+    gh_curl "application/octet-stream" --retry 3 -o /tmp/SHA256SUMS "$SUMS_URL"
+else
+    NEXUS_TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/wudixiaotie/nexus/releases/latest | sed -E 's|.*/tag/||')
+    if [ -z "$NEXUS_TAG" ] || [ "$NEXUS_TAG" = "https://github.com/wudixiaotie/nexus/releases/latest" ]; then
+        die "获取 Nexus 最新版本号失败，请检查网络连接。"
+    fi
+    echo "   获取到 Nexus 最新版本: ${NEXUS_TAG}，正在下载 ${ASSET}..."
+    curl -fL --retry 3 -o "/tmp/${ASSET}" "https://github.com/wudixiaotie/nexus/releases/download/${NEXUS_TAG}/${ASSET}"
+    curl -fL --retry 3 -o /tmp/SHA256SUMS "https://github.com/wudixiaotie/nexus/releases/download/${NEXUS_TAG}/SHA256SUMS"
+fi
 grep -E "^[0-9a-f]{64}  ${ASSET}$" /tmp/SHA256SUMS > /tmp/nexus.sha256 || die "SHA256SUMS 里没有 ${ASSET}"
 (
     cd /tmp
@@ -264,6 +326,13 @@ chmod 755 "$NEXUS"
 echo "   [通过] Nexus ${NEXUS_TAG} 已安装"
 
 mkdir -p /var/lib/nexus
+if [ -n "$GH_TOKEN" ]; then
+    # 给 nexus upgrade 用：root 所有、权限 600，nexus 服务用户读不到。
+    ( umask 077; printf '%s\n' "$GH_TOKEN" > /var/lib/nexus/github.token )
+    chown root:root /var/lib/nexus/github.token
+    chmod 600 /var/lib/nexus/github.token
+    echo "   [通过] Token 已保存到 /var/lib/nexus/github.token（root，600），nexus upgrade 会读它"
+fi
 getent group nexus >/dev/null || groupadd --system nexus
 id -u nexus >/dev/null 2>&1 || useradd --system --gid nexus --home-dir /var/lib/nexus --no-create-home --shell /usr/sbin/nologin nexus
 chmod 700 /var/lib/nexus

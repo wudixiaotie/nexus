@@ -537,14 +537,42 @@ pub(crate) async fn https_get(
     max_body: usize,
     timeout: Duration,
 ) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+    https_get_with(url, "nexus-upgrade", &[], max_body, timeout).await
+}
+
+/// [`https_get`] with a User-Agent and extra request headers (an `Accept`
+/// among them replaces the default). A header name or value with a control
+/// character is refused, so a bad token cannot add headers.
+pub(crate) async fn https_get_with(
+    url: &str,
+    user_agent: &str,
+    extra: &[(&str, &str)],
+    max_body: usize,
+    timeout: Duration,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
     let (host, port, path) = parse_https(url)?;
+    let mut lines = String::new();
+    let mut accept = "*/*";
+    for (k, v) in extra {
+        if k.bytes().chain(v.bytes()).any(|b| b < 0x20 || b == 0x7f) {
+            return Err(err!("bad request header"));
+        }
+        if k.eq_ignore_ascii_case("accept") {
+            accept = v;
+        } else {
+            lines.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    if user_agent.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(err!("bad user agent"));
+    }
     let work = async {
         let sock = TcpStream::connect((host.as_str(), port)).await?;
         let mut conn = tls_client(&host)?;
         let mut sock = sock;
         drive_handshake(&mut conn, &mut sock).await?;
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: nexus-upgrade\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {user_agent}\r\nAccept: {accept}\r\n{lines}Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
         );
         write_tls(&mut conn, &mut sock, req.as_bytes()).await?;
         // Headers are small; allow for them on top of the body.
