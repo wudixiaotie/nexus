@@ -207,8 +207,9 @@ echo "   [通过] 主机名为 ${HOSTNAME}"
 
 # 3. 配置防火墙
 echo "-> [3/11] 配置并启用 nftables 防火墙规则..."
-# 只放行 SSH/tcp、443/tcp、443/udp。IPv6 邻居发现必须放行，否则出站 AAAA 会坏掉。
-# 不再把 IPv6 协议栈整个关掉：ACME 和域名解析可能走到 IPv6。
+# 只放行 SSH/tcp、443/tcp、443/udp（IPv4）。
+# IPv6 在第 6 步关闭；nexus 出站 IPv6 默认本来就是关的；
+# 只要域名没有 AAAA 记录，ACME TLS-ALPN-01 走 IPv4 即可。
 cat > /etc/nftables.nft << EOF
 #!/usr/sbin/nft -f
 
@@ -222,12 +223,9 @@ table inet filter {
         ct state established,related accept
         ct state invalid drop
         ip protocol icmp accept
-        icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
 
         ip protocol tcp tcp dport { ${SSH_PORT}, 443 } accept
-        ip6 nexthdr tcp tcp dport { ${SSH_PORT}, 443 } accept
         ip protocol udp udp dport 443 accept
-        ip6 nexthdr udp udp dport 443 accept
     }
 
     chain forward {
@@ -301,7 +299,6 @@ echo "   [通过] Swap 已启用"
 # 6. 内核参数
 echo "-> [6/11] 配置内核参数 (swappiness=20, fq, BBR)..."
 # 去掉的项：
-# - 禁用 IPv6。证书申请和域名解析可能用到 IPv6，协议栈保持打开，防火墙只放行邻居发现。
 # - 不把 net.core.rmem_max / wmem_max 写进 sysctl。正确性不依赖内核调参。
 #   进程自己申请约 7 MiB 的 UDP 缓冲；内核拒绝时打一条警告，和 quic-go 一样。
 sed -i '/vm.swappiness/d;/net.core.default_qdisc/d;/net.ipv4.tcp_congestion_control/d;/net.ipv4.tcp_rmem/d;/net.ipv4.tcp_wmem/d;/disable_ipv6/d' /etc/sysctl.conf
@@ -329,6 +326,30 @@ check_sysctl net.core.default_qdisc fq
 check_sysctl net.ipv4.tcp_congestion_control bbr
 check_sysctl net.ipv4.tcp_rmem "4096 87380 4194304"
 check_sysctl net.ipv4.tcp_wmem "4096 65536 4194304"
+
+# 关闭 IPv6：nexus 出站 IPv6 默认本来就是关的；只要域名没有 AAAA 记录，
+# ACME TLS-ALPN-01 走 IPv4 即可。整个文件重写，重复运行结果相同。
+# /etc/sysctl.conf 在开机时比 /etc/sysctl.d 后应用，上面已删掉其中的 disable_ipv6 行。
+mkdir -p /etc/sysctl.d
+cat > /etc/sysctl.d/99-nexus-ipv6.conf << 'IPV6OFF'
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 1
+IPV6OFF
+sysctl -p /etc/sysctl.d/99-nexus-ipv6.conf >/dev/null 2>&1 || true
+if [ ! -e /proc/sys/net/ipv6/conf/all/disable_ipv6 ]; then
+    echo "   [通过] 内核没有 IPv6"
+elif [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = "1" ]; then
+    echo "   [通过] IPv6 已关闭"
+else
+    die "IPv6 未关闭（/proc/sys/net/ipv6/conf/all/disable_ipv6 不是 1）"
+fi
+# /etc/resolv.conf 里如果只有 IPv6 的 nameserver，关闭 IPv6 后 nexus 无法解析域名：
+# 它按顺序尝试各个 nameserver，IPv6 的会立刻失败，但不会改用 1.1.1.1。只提示，不改文件。
+if [ -f /etc/resolv.conf ] && grep -qE '^nameserver[[:space:]]' /etc/resolv.conf \
+    && ! grep -qE '^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' /etc/resolv.conf; then
+    echo "   [注意] /etc/resolv.conf 没有 IPv4 的 nameserver，只有 IPv6 的；关闭 IPv6 后域名解析会失败，请加入一个 IPv4 的 nameserver（例如 1.1.1.1）"
+fi
 
 # 7. 常用命令别名
 echo "-> [7/11] 配置常用命令别名..."
@@ -509,7 +530,7 @@ echo "1. 当前主机名:            $(hostname)"
 echo "2. 域名:                  ${DOMAIN}"
 echo "3. SSH 端口:              ${SSH_PORT} (已禁用密码登录，仅允许密钥)"
 echo "4. 防火墙状态:            nftables 已启用 (仅放行 ${SSH_PORT}/tcp, 443/tcp, 443/udp)"
-echo "5. 内核:                  bbr / fq，swappiness=20（未禁用 IPv6）"
+echo "5. 内核:                  bbr / fq，swappiness=20（已禁用 IPv6）"
 echo "6. Nexus:                 ${NEXUS_TAG}  用户 nexus  ${DB}"
 echo "7. 带宽:                  上行 ${BW_UP}  下行 ${BW_DOWN}"
 echo ""
