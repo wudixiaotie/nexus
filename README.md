@@ -20,7 +20,7 @@ nexus config add user alice       # UUID for VLESS, password for Hysteria2
 nexus config del user alice
 nexus config set limit rtt 250ms  # optional override; see below
 nexus config del limit rtt
-nexus config set timezone +08:00  # day boundary for `nexus stat USER`
+nexus config set timezone +08:00  # day boundary for `nexus stat USER`; log timestamps use it too
 nexus config set hy2-devices 5    # Hy2 clients per user at once (default 5; restart to apply)
 nexus config set obfs on          # Hy2 salamander obfuscation, off by default (see below)
 nexus config set ipv6 off         # outbound IPv6 switch, off by default (see below)
@@ -220,7 +220,7 @@ When a connection authenticates and its user is already at N, nexus looks at tha
 
 The 20 s threshold is twice the client keepalive. sing-box's hysteria2 outbound (sing-quic, which NekoBox uses; the official Hysteria client has the same defaults) runs quic-go with `KeepAlivePeriod` 10 s and `MaxIdleTimeout` 30 s (`DefaultKeepAlivePeriod` / `DefaultMaxIdleTimeout` in sing-quic `hysteria/protocol.go`, used by `hysteria2/client.go`). A live client sends something at least every ~10 s, so 20 s means two keepalives in a row were lost, and it is still below our 30 s idle timeout.
 
-Days are cut at midnight in a configurable offset. When none is set, the host's current local offset from `/etc/localtime` is used, and Beijing time (UTC+08:00) when that file is missing (Alpine without `tzdata`). `nexus config set timezone OFFSET` takes `+08:00`, `-05:00`, `+05:30`, `utc`; `nexus config del timezone` restores the default. The title says which one is used (「按北京时间」 or 「按 UTC+05:30」). The offset is stored in an extension section at the end of the database body (a count of fields, then type/length/value entries; unknown types are skipped), so databases without it read as before.
+Days are cut at midnight in a configurable offset. When none is set, the host's current local offset from `/etc/localtime` is used, and Beijing time (UTC+08:00) when that file is missing (Alpine without `tzdata`). `nexus config set timezone OFFSET` takes `+08:00`, `-05:00`, `+05:30`, `utc`; `nexus config del timezone` restores the default. Since 0.11.3 the log timestamps (`--log`, default `/var/log/nexus/nexus.log`) use this offset too when it is set explicitly, written with the offset (`2026-12-14T21:13:16+08:00`); when `timezone` is not set they stay UTC with `Z` as before (the host offset and Beijing default are not used for the log). The daemon reads it at start, so restart the service after changing it. The title says which one is used (「按北京时间」 or 「按 UTC+05:30」). The offset is stored in an extension section at the end of the database body (a count of fields, then type/length/value entries; unknown types are skipped), so databases without it read as before.
 
 A user that was deleted but still has history works and is marked （已删除）. An unknown user is an error (exit 1): 「没有这个用户：NAME」. With the daemon running the CLI asks it for the hourly history (control socket request `history`), which includes counters not yet written to `<db>.traffic`; without the daemon it reads the file.
 

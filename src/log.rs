@@ -107,13 +107,39 @@ impl log::Log for RotatingLog {
     }
 }
 
+/// The configured `timezone` offset in minutes, or `None` (UTC, `Z`) when
+/// it is not set. Read once from the database at startup.
+static TZ_OFFSET_MIN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(TZ_UNSET);
+const TZ_UNSET: i32 = i32::MIN;
+
+/// Follow the `timezone` setting for later log lines. `None` keeps UTC.
+pub fn set_tz_offset(offset_min: Option<i16>) {
+    TZ_OFFSET_MIN.store(
+        offset_min.map(i32::from).unwrap_or(TZ_UNSET),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn tz_offset() -> Option<i16> {
+    match TZ_OFFSET_MIN.load(std::sync::atomic::Ordering::Relaxed) {
+        TZ_UNSET => None,
+        m => Some(m as i16),
+    }
+}
+
 fn chrono_stamp() -> String {
+    stamp_at(crate::util::now_unix(), tz_offset())
+}
+
+/// `2026-12-14T13:13:16Z`, or with the offset (`...T21:13:16+08:00`).
+fn stamp_at(secs: u64, offset_min: Option<i16>) -> String {
     // Avoid a time crate. Format is UTC-ish seconds plus a monotonic-looking
     // wall clock from SystemTime, rendered as unix seconds. Operators still
     // get order and a machine-readable stamp.
-    let secs = crate::util::now_unix();
-    let days = secs / 86400;
-    let tod = secs % 86400;
+    let shifted = secs as i64 + offset_min.unwrap_or(0) as i64 * 60;
+    let shifted = shifted.max(0) as u64;
+    let days = shifted / 86400;
+    let tod = shifted % 86400;
     // Civil date from days since 1970-01-01 (Howard Hinnant).
     let z = days as i64 + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -128,7 +154,11 @@ fn chrono_stamp() -> String {
     let hh = tod / 3600;
     let mm = (tod % 3600) / 60;
     let ss = tod % 60;
-    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+    let zone = match offset_min {
+        None => "Z".to_string(),
+        Some(m) => crate::config::format_tz_offset(m),
+    };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}{zone}")
 }
 
 static LOGGER: OnceLock<RotatingLog> = OnceLock::new();
@@ -149,6 +179,42 @@ mod tests {
     use super::*;
     use log::Log;
     use std::io::Write;
+
+    #[test]
+    fn stamps_follow_the_configured_timezone_and_stay_utc_without_one() {
+        // 2026-12-14T13:13:16Z
+        let t = 1_797_253_996;
+        assert_eq!(stamp_at(t, None), "2026-12-14T13:13:16Z");
+        assert_eq!(stamp_at(t, Some(480)), "2026-12-14T21:13:16+08:00");
+        assert_eq!(stamp_at(t, Some(0)), "2026-12-14T13:13:16+00:00");
+        assert_eq!(stamp_at(t, Some(330)), "2026-12-14T18:43:16+05:30");
+        // Negative offsets and day/month/year boundaries.
+        assert_eq!(stamp_at(t, Some(-300)), "2026-12-14T08:13:16-05:00");
+        assert_eq!(stamp_at(t, Some(-840)), "2026-12-13T23:13:16-14:00");
+        assert_eq!(stamp_at(t, Some(840)), "2026-12-15T03:13:16+14:00");
+        // 2026-12-31T23:30:00Z + 1 h is the next year.
+        assert_eq!(
+            stamp_at(1_798_759_800, Some(60)),
+            "2027-01-01T00:30:00+01:00"
+        );
+        // 2026-01-01T00:30:00Z - 1 h is the previous year.
+        assert_eq!(
+            stamp_at(1_767_227_400, Some(-60)),
+            "2025-12-31T23:30:00-01:00"
+        );
+    }
+
+    #[test]
+    fn the_log_offset_defaults_to_utc_and_can_be_set() {
+        assert_eq!(tz_offset(), None);
+        assert!(chrono_stamp().ends_with('Z'));
+        set_tz_offset(Some(480));
+        assert_eq!(tz_offset(), Some(480));
+        assert!(chrono_stamp().ends_with("+08:00"));
+        set_tz_offset(None);
+        assert_eq!(tz_offset(), None);
+        assert!(chrono_stamp().ends_with('Z'));
+    }
 
     #[test]
     fn rotates_at_cap() {

@@ -100,6 +100,8 @@ pub struct Shared {
 pub async fn serve(opts: Opts) -> Result<()> {
     let cfg = Config::load(&opts.db)?;
     cfg.integrity()?;
+    // Log timestamps follow the configured timezone; unset keeps UTC.
+    crate::log::set_tz_offset(cfg.tz_offset_min);
     let shared = Arc::new(Shared::from_config(opts, cfg)?);
     ::log::info!("{}", shared.plan_line);
     if crate::timer::clock_looks_wrong(util::now_unix()) {

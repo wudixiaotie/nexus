@@ -463,7 +463,9 @@ stat --decoy
   两组，新的一天在上，最后一行是 30 天合计。日期按上面同一个时区切分，数据来源
   和 stat USER 相同。--decoy 是选项，不会和叫 decoy 的用户冲突；不能和用户名同用。
 
-访问日志（--log 指定的文件）每个代理连接两行：
+访问日志（--log 指定的文件）每个代理连接两行。每行开头的时间戳在设置了
+timezone 时用该时区（如 ...T21:13:16+08:00），没设置时用 UTC（...Z）；
+修改 timezone 后重启服务才生效：
   conn open  proto=vless|hy2|hy2-udp user=名字 src=来源IP:端口 dst=目标域名或IP:端口 fam=4|6
   conn close ... dur=时长 up=上行字节 down=下行字节 by=结束原因
 "
@@ -507,7 +509,9 @@ set / add / del
   acme-directory    覆盖 --acme-directory，必须是 https URL
   timezone OFFSET   stat USER 按天切分用的时区偏移，如 +08:00、-05:00、+05:30、utc；
                     默认取本机时区（/etc/localtime），读不到时用 +08:00（北京时间）。
-                    del timezone 恢复默认
+                    del timezone 恢复默认。
+                    访问日志的时间戳也用这个时区（带偏移，如 +08:00）；没设置时
+                    日志用 UTC（Z），不取本机时区。修改后重启服务才对日志生效
   hy2-devices N     每个用户同时在线的 Hy2 客户端（QUIC 连接）上限，1 到 255，默认 5。
                     满额后新连接到来时，只顶掉已经静默超过 20 秒（两个 10 秒心跳都没到）
                     的旧连接；心跳正常的连接不会被顶掉，新连接被拒绝（连接关闭，
