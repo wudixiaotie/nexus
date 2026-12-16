@@ -52,6 +52,16 @@ pub enum Command {
     Version,
 }
 
+impl Command {
+    /// Whether a successful command changed the database in a way the daemon
+    /// only picks up at startup, so the "restart the service" hint applies.
+    /// Every config change does, `timezone` included (log timestamps since
+    /// 0.11.3). `check` and `show` change nothing.
+    pub fn changes_daemon_config(&self) -> bool {
+        !matches!(self, Command::Check | Command::Show { .. })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Opts {
     pub db: PathBuf,
@@ -579,6 +589,43 @@ check
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_config_change_asks_for_a_restart_including_timezone() {
+        let cmd = |s: &str| {
+            Opts::parse(
+                &std::iter::once("nexus")
+                    .chain(s.split_whitespace())
+                    .map(String::from)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .cmd
+        };
+        for s in [
+            "config set domain proxy.example.com",
+            "config set bandwidth 100mbit 100mbit",
+            "config set acme-email admin@example.com",
+            "config set timezone +08:00",
+            "config del timezone",
+            "config set hy2-devices 3",
+            "config del hy2-devices",
+            "config set vless-sessions 10",
+            "config del vless-sessions",
+            "config set ipv6 on",
+            "config del ipv6",
+            "config set obfs secret",
+            "config del obfs",
+            "config gen reality",
+            "config add user alice",
+            "config del user alice",
+        ] {
+            assert!(cmd(s).changes_daemon_config(), "{s}");
+        }
+        for s in ["config check", "config show"] {
+            assert!(!cmd(s).changes_daemon_config(), "{s}");
+        }
+    }
+
     #[test]
     fn upgrade_and_version_commands_parse() {
         let args = |s: &str| -> Vec<String> {

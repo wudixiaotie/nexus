@@ -105,10 +105,7 @@ fn main() -> ExitCode {
 fn dispatch_config(opts: &Opts) -> nexus::Result<()> {
     let res = dispatch_config_inner(opts);
     // The daemon reads the DB once at startup (M13).
-    let changes = !matches!(
-        opts.cmd,
-        Command::Check | Command::Show { .. } | Command::SetTimezone(_) | Command::DelTimezone
-    );
+    let changes = opts.cmd.changes_daemon_config();
     if res.is_ok() && changes {
         eprintln!(
             "nexus: saved; restart the service to apply ({})",
