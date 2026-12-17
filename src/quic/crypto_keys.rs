@@ -1,6 +1,6 @@
 //! QUIC initial secrets and transport parameters.
 
-use super::{MAX_BIDI, MAX_UNI_CLIENT};
+use super::{MAX_BIDI_PREAUTH, MAX_UNI_CLIENT};
 use crate::crypto::{self, TrafficKeys};
 use crate::timer::QUIC_IDLE_MS;
 use crate::util::{self, varint_write};
@@ -49,7 +49,7 @@ pub(crate) fn server_params(
     put_var_param(&mut p, 0x05, stream);
     put_var_param(&mut p, 0x06, stream);
     put_var_param(&mut p, 0x07, stream);
-    put_var_param(&mut p, 0x08, MAX_BIDI);
+    put_var_param(&mut p, 0x08, MAX_BIDI_PREAUTH);
     put_var_param(&mut p, 0x09, MAX_UNI_CLIENT);
     put_param(&mut p, 0x0c, &[]);
     put_var_param(&mut p, 0x0e, 2);

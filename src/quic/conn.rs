@@ -26,7 +26,9 @@ use super::packet::{
 use super::recovery::{
     detect_lost, pto_duration, Reordering, RttEstimate, Sent, Space, MAX_ACK_DELAY,
 };
-use super::{Backlog, BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_UNI_CLIENT};
+use super::{
+    Backlog, BytesIn, CertSnap, Ingress, StreamOut, MAX_BIDI, MAX_BIDI_PREAUTH, MAX_UNI_CLIENT,
+};
 
 /// RFC 9000 20.1 transport error codes sent in CONNECTION_CLOSE.
 pub(crate) mod code {
@@ -82,7 +84,7 @@ pub(crate) const MAX_OOO_CHUNKS_PREAUTH: usize = 8;
 /// at once in a 1 MiB stream window.
 pub(crate) const MAX_OOO_CHUNKS_AUTHED: usize = 128;
 /// Disjoint out-of-order CRYPTO ranges kept per level.
-pub(crate) const MAX_CRYPTO_CHUNKS: usize = 64;
+pub(crate) const MAX_CRYPTO_CHUNKS: usize = 16;
 
 /// A buffered range: offset, bytes, and whether a FIN ends it.
 pub(crate) type Chunk = (u64, Vec<u8>, bool);
@@ -209,7 +211,7 @@ fn trim_recv(st: &StreamState, offset: u64, data: Vec<u8>) -> (u64, Vec<u8>) {
 
 /// How many declared-lost packet numbers are remembered to detect
 /// spurious losses.
-const RECENT_LOST: usize = 4096;
+const RECENT_LOST: usize = 1024;
 
 pub struct Conn {
     pub(crate) peer: SocketAddr,
@@ -426,7 +428,7 @@ impl Conn {
             stream_tx: HashMap::new(),
             backlogs: HashMap::new(),
             bidi_next: 0,
-            bidi_limit: MAX_BIDI,
+            bidi_limit: MAX_BIDI_PREAUTH,
             bidi_reaped: 0,
             max_data_local,
             data_delivered: 0,
@@ -1473,7 +1475,14 @@ impl Conn {
             }
             self.bidi_reaped += 1;
         }
-        let limit = self.bidi_reaped + MAX_BIDI;
+        // Before /auth the budget is the small pre-auth one, so reaping
+        // cannot lift it.
+        let budget = if self.authed {
+            MAX_BIDI
+        } else {
+            MAX_BIDI_PREAUTH
+        };
+        let limit = self.bidi_reaped + budget;
         if limit > self.bidi_limit {
             self.bidi_limit = limit;
             self.sendq.push_back(Frame::MaxStreamsBidi(limit));
@@ -1507,6 +1516,13 @@ impl Conn {
         self.stream_cap = pool.stream_cap();
         self.pool = pool;
         self.authed = true;
+        // The handshake advertised only MAX_BIDI_PREAUTH streams; an
+        // authenticated client gets the full budget now.
+        let limit = self.bidi_reaped + MAX_BIDI;
+        if limit > self.bidi_limit {
+            self.bidi_limit = limit;
+            self.sendq.push_back(Frame::MaxStreamsBidi(limit));
+        }
     }
 
     /// Handshake done: leave the half-open table and reserve the receive
@@ -2597,7 +2613,10 @@ mod tests {
 
     #[test]
     fn finished_streams_are_reaped_and_max_streams_raised() {
+        // These cover the authenticated budget (MAX_BIDI).
         let (mut conn, mut rx) = app_conn_held();
+        conn.authed = true;
+        conn.bidi_limit = super::MAX_BIDI;
         conn.max_data_local = 1 << 30;
         // Twice the initial grant, one stream at a time, like a client
         // making short TCP requests over one long Hy2 connection.
@@ -2621,7 +2640,10 @@ mod tests {
 
     #[test]
     fn reset_streams_are_reaped_and_credit_keeps_flowing() {
+        // These cover the authenticated budget (MAX_BIDI).
         let (mut conn, _rx) = app_conn_held();
+        conn.authed = true;
+        conn.bidi_limit = super::MAX_BIDI;
         conn.max_data_local = 1 << 30;
         // Client resets every stream (browser tab closed / dial aborted) well
         // past the initial grant; the server never sends a FIN of its own
@@ -2642,7 +2664,10 @@ mod tests {
 
     #[test]
     fn more_than_max_bidi_open_at_once_is_refused() {
+        // These cover the authenticated budget (MAX_BIDI).
         let (mut conn, _rx) = app_conn_held();
+        conn.authed = true;
+        conn.bidi_limit = super::MAX_BIDI;
         conn.max_data_local = 1 << 30;
         conn.ingest_stream(super::MAX_BIDI * 4, 0, b"x".to_vec(), false);
         assert_eq!(conn.close_code, Some(super::code::STREAM_LIMIT));
@@ -2830,6 +2855,8 @@ mod tests {
     #[test]
     fn aborted_stream_is_reset_both_ways_and_reaped() {
         let (mut conn, _rx) = app_conn_held();
+        conn.authed = true;
+        conn.bidi_limit = super::MAX_BIDI;
         conn.ingest_stream(0, 0, b"req".to_vec(), false);
         conn.enqueue_stream(0, vec![7u8; 4000], false);
         conn.abort_stream(0);
@@ -2929,6 +2956,70 @@ mod tests {
         conn.auth_pool = Some(std::sync::Arc::clone(&fin));
         conn.on_established();
         (conn, pre, fin)
+    }
+
+    #[test]
+    fn preauth_bidi_streams_are_capped_at_16_and_promote_raises_them_to_1024() {
+        let (mut conn, _pre, _fin) = promotable();
+        conn.max_data_local = 1 << 30;
+        assert_eq!(conn.bidi_limit, super::MAX_BIDI_PREAUTH);
+        assert_eq!(super::MAX_BIDI_PREAUTH, 16);
+        // Stream index 15 (id 60) is the last one allowed before /auth.
+        conn.ingest_stream(15 * 4, 0, b"auth".to_vec(), false);
+        assert!(conn.close_code.is_none());
+        assert!(
+            !conn
+                .sendq
+                .iter()
+                .any(|f| matches!(f, Frame::MaxStreamsBidi(_))),
+            "nothing raised the pre-auth limit"
+        );
+        // Finishing streams before /auth must not lift it to MAX_BIDI either.
+        conn.ingest_stream(0, 0, b"".to_vec(), true);
+        conn.enqueue_stream(0, b"".to_vec(), true);
+        conn.reap_streams();
+        assert!(
+            conn.bidi_limit <= super::MAX_BIDI_PREAUTH + 1,
+            "{}",
+            conn.bidi_limit
+        );
+        conn.promote();
+        assert!(conn.authed);
+        assert_eq!(conn.bidi_limit, super::MAX_BIDI);
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::MaxStreamsBidi(n) if *n == super::MAX_BIDI)));
+        // After /auth stream index 1023 is accepted ...
+        conn.ingest_stream(1023 * 4, 0, b"x".to_vec(), false);
+        assert!(conn.close_code.is_none());
+        // ... and 1024 is not.
+        conn.ingest_stream(1024 * 4, 0, b"x".to_vec(), false);
+        assert_eq!(conn.close_code, Some(super::code::STREAM_LIMIT));
+
+        // Before /auth, stream index 16 is refused.
+        let (mut conn, _pre, _fin) = promotable();
+        conn.max_data_local = 1 << 30;
+        conn.ingest_stream(16 * 4, 0, b"x".to_vec(), false);
+        assert_eq!(conn.close_code, Some(super::code::STREAM_LIMIT));
+    }
+
+    #[test]
+    fn handshake_advertises_the_preauth_bidi_limit() {
+        let tp =
+            crate::quic::crypto_keys::server_params(&[1u8; 8], None, &[2u8; 8], 1 << 20, 1 << 16);
+        let mut buf = &tp[..];
+        let mut bidi = None;
+        while !buf.is_empty() {
+            let (id, n1) = crate::util::varint_parse(buf).unwrap();
+            let (len, n2) = crate::util::varint_parse(&buf[n1..]).unwrap();
+            let start = n1 + n2;
+            if id == 0x08 {
+                bidi = Some(crate::util::varint_parse(&buf[start..]).unwrap().0);
+            }
+            buf = &buf[start + len as usize..];
+        }
+        assert_eq!(bidi, Some(super::MAX_BIDI_PREAUTH));
     }
 
     #[test]

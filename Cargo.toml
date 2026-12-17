@@ -1,6 +1,6 @@
 [package]
 name = "nexus"
-version = "0.11.6"
+version = "0.11.7"
 edition = "2021"
 publish = false
 description = "Single-binary VLESS Reality Vision and Hysteria2 server"

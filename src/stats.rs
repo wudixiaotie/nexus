@@ -965,7 +965,7 @@ struct RateWindow {
 }
 
 /// Hy2 UDP sessions one client connection may hold (server.rs HY2_UDP_MAX).
-pub const HY2_UDP_PER_CLIENT: usize = 256;
+pub const HY2_UDP_PER_CLIENT: usize = 64;
 
 pub const RATE_STEP: Duration = Duration::from_secs(1);
 pub const RATE_WINDOW: Duration = Duration::from_secs(10);
@@ -2949,7 +2949,7 @@ mod tests {
 │ 缓冲池     │ 0 B（上限 96 MiB，0%）                           │
 ├────────────┼──────────────────────────────────────────────────┤
 │ VLESS 代理 │ 3（峰值 9）                                      │
-│ Hy2 代理   │ 12 个（每客户端上限 1024 TCP、256 UDP）          │
+│ Hy2 代理   │ 12 个（每客户端上限 1024 TCP、64 UDP）           │
 │ Hy2 客户端 │ 2（峰值 4）                                      │
 │ 内存可承载 │ 每用户 1895 个 VLESS 代理                        │
 ├────────────┼──────────────────────────────────────────────────┤

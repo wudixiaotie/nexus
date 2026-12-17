@@ -36,6 +36,10 @@ pub const MAX_STREAM_DATA: u64 = 256 * 1024;
 /// state is a few KiB (two tasks, one StreamState); buffered data is bounded
 /// by MAX_DATA per connection and charged to the global pool.
 pub const MAX_BIDI: u64 = 1024;
+/// Client-initiated bidi streams a connection may open before Hy2 /auth:
+/// the advertised initial_max_streams_bidi. /auth itself is one request on
+/// one stream; promote() raises the limit to MAX_BIDI.
+pub const MAX_BIDI_PREAUTH: u64 = 16;
 pub const MAX_UNI_CLIENT: u64 = 3;
 
 #[derive(Clone, Debug)]

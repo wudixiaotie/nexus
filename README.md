@@ -107,7 +107,7 @@ Payload bytes (up = client to server, down = server to client) are counted per u
 │ 缓冲池     │ 0 B（上限 96 MiB，0%）                           │
 ├────────────┼──────────────────────────────────────────────────┤
 │ VLESS 代理 │ 3（峰值 9）                                      │
-│ Hy2 代理   │ 12 个（每客户端上限 1024 TCP、256 UDP）          │
+│ Hy2 代理   │ 12 个（每客户端上限 1024 TCP、64 UDP）           │
 │ Hy2 客户端 │ 2（峰值 4）                                      │
 │ 内存可承载 │ 每用户 1895 个 VLESS 代理                        │
 ├────────────┼──────────────────────────────────────────────────┤
@@ -200,7 +200,7 @@ Two global caps are shown, both semaphores the daemon holds for the life of a se
 - **VLESS 代理** counts VLESS proxies: one per Reality TCP connection that passed authentication. That is the same number as the VLESS 代理 column of the connections table. At the cap a new authenticated connection is closed. Separately, one user may hold at most `vless-sessions` VLESS sessions: over that, the new session is refused (nothing is evicted, TCP sessions are all live) with `conn fail proto=vless user=NAME src=… dst=… err=session limit N`; it is not a failed login.
 - **Hy2 客户端** counts authenticated Hysteria2 QUIC client connections (devices), one per connection after a good `/auth`. At the cap, `/auth` is refused. Per user, at most `hy2-devices` (see the device limit below).
 
-- **Hy2 代理** is the total of proxied TCP streams and UDP sessions over all Hy2 clients, the same number as the Hy2 代理 column of the connections table. It has no global cap. Each QUIC connection may have at most 1024 open streams (`MAX_STREAMS`, raised as streams finish) and 256 UDP sessions.
+- **Hy2 代理** is the total of proxied TCP streams and UDP sessions over all Hy2 clients, the same number as the Hy2 代理 column of the connections table. It has no global cap. Each QUIC connection may have at most 1024 open streams (`MAX_STREAMS`, raised as streams finish) and 64 UDP sessions.
 
 The daemon table's VLESS 代理 and Hy2 客户端 rows show the current total and the peak since the daemon started, for example `3（峰值 9）`; the caps are per user, so they are in the 合计 row of each user in the 连接 table instead, read from the database: `3 / 512` for VLESS 代理 and `2 / 5` for Hy2 客户端 (the left numbers are padded so the slashes line up). The daemon-wide caps (see above) are enforced but not displayed. One row shows the safety net instead: `内存可承载 │ 每用户 1895 个 VLESS 代理` is the memory-derived VLESS cap divided by the number of users (floor; no row with zero users or from a daemon older than 0.5.1), with `，低于设定的 512` appended when the configured `vless-sessions` is higher, meaning memory would refuse sessions before the per-user cap does. The daemon sends that cap as a 17th field of the `R` line, which older CLIs ignore. Also, the start-up memory line logs `vless_sessions` and `hy2_clients`. The six extra `R` fields still carry the caps, for older CLIs. The values come over the control socket as six extra fields at the end of the `R` line, which older CLIs ignore. A reader skips reply lines of a type it does not know, and `nexus upgrade` only checks the header and the `V` version line, so later releases can add lines without a deployed older `nexus upgrade` mistaking the new daemon for a dead one. A daemon older than 0.4.0 does not send them, so the rows are left out, as they are when the daemon is stopped.
 
