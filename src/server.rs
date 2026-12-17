@@ -754,16 +754,23 @@ async fn handle_tcp(sock: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> R
                     key,
                     chain: vec![ch.cert],
                 };
-                let _ = finish_tls(
-                    incoming.sock,
-                    incoming.prefix,
-                    &hello,
-                    &id,
-                    Some(b"acme-tls/1"),
-                    Arc::clone(&shared.vless_pool),
-                    None,
+                // Bounded like the Reality handshake: a validator (or a
+                // probe posing as one) that stops sending must not hold a
+                // handshake slot and the per-IP slot until TCP keepalive.
+                let _ = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    finish_tls(
+                        incoming.sock,
+                        incoming.prefix,
+                        &hello,
+                        &id,
+                        Some(b"acme-tls/1"),
+                        Arc::clone(&shared.vless_pool),
+                        None,
+                    ),
                 )
-                .await?;
+                .await
+                .map_err(|_| err!("acme handshake timeout"))??;
                 drop(permit);
                 return Ok(());
             }
@@ -1524,6 +1531,9 @@ struct UdpSession {
     /// udpIdleTimeout), so a client cannot leak sockets and tasks.
     last: Arc<std::sync::atomic::AtomicU64>,
     conn: Arc<Conn>,
+    /// The reader task. Aborted when the session is replaced by the same
+    /// session id with another target, so its socket and fd go at once.
+    reader: tokio::task::AbortHandle,
 }
 
 const HY2_UDP_IDLE: Duration = Duration::from_secs(60);
@@ -1643,7 +1653,7 @@ impl Hy2Udp {
             let counted = Arc::clone(&conn);
             let owner = Arc::downgrade(self);
             let bw = Arc::clone(&self.shared.bw);
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 // hysteria's udpBufferSize. Replies above one datagram are
                 // fragmented (M8) instead of producing an oversize packet.
                 let mut buf = vec![0u8; 4096];
@@ -1701,15 +1711,49 @@ impl Hy2Udp {
                     }
                 }
             });
-            self.inner.lock().await.socks.insert(
+            let reader = handle.abort_handle();
+            let mut g = self.inner.lock().await;
+            // Check again under the lock: another datagram of this
+            // connection may have changed the table while this one resolved
+            // and connected.
+            match g.socks.get(&session) {
+                Some(existing) if existing.addr == addr => {
+                    // Same target, opened meanwhile: keep it.
+                    drop(g);
+                    conn.end(stats::EndBy::Client);
+                    reader.abort();
+                    return Ok(());
+                }
+                None if g.socks.len() >= HY2_UDP_MAX => {
+                    drop(g);
+                    conn.end(stats::EndBy::Err);
+                    reader.abort();
+                    return Err(err!("too many udp sessions"));
+                }
+                _ => {}
+            }
+            let old = g.socks.insert(
                 session,
                 UdpSession {
                     sock,
                     addr: addr.to_string(),
                     last,
                     conn,
+                    reader,
                 },
             );
+            drop(g);
+            if let Some(old) = old {
+                // The client moved this session to another target. Stop the
+                // old reader now: it holds the old socket (fd) until its
+                // idle timeout otherwise, and its cleanup only removes its
+                // own socket, so the new entry stays. Dropping the task
+                // drops its Arc<Conn>, and the entry's Arc<Conn> is dropped
+                // with the old session, so the connection is counted down
+                // and its "conn close" line is written exactly once.
+                old.conn.end(stats::EndBy::Client);
+                old.reader.abort();
+            }
             return Ok(());
         }
         // Not logged: a client retrying a blocked target would write one line
@@ -3036,5 +3080,54 @@ mod tests {
     #[test]
     fn ct_eq_basics() {
         assert!(ct_eq(b"pass", b"pass") && !ct_eq(b"pass", b"pasS") && !ct_eq(b"pass", b"pas"));
+    }
+
+    /// One Hy2 UDP session id that moves to another target replaces its
+    /// socket: the old reader task is aborted (its socket and fd go with
+    /// it), the old connection is closed once, and the table keeps one entry.
+    #[tokio::test]
+    async fn hy2_udp_session_changing_target_aborts_the_old_reader() {
+        let shared = decoy_test_shared("udp-retarget");
+        let (etx, _erx) = tokio::sync::mpsc::channel(64);
+        let udp = Arc::new(Hy2Udp::new(
+            etx,
+            Arc::clone(&shared),
+            "127.0.0.1:1".parse().unwrap(),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            None,
+        ));
+        let meter = stats::UserMeter::new("t");
+        *udp.user.lock().unwrap() = Some(meter);
+
+        udp.ensure_socket(1, "1.1.1.1:9001").await.unwrap();
+        let (old_sock, old_reader, old_conn) = {
+            let g = udp.inner.lock().await;
+            let s = g.socks.get(&1).unwrap();
+            (Arc::clone(&s.sock), s.reader.clone(), Arc::clone(&s.conn))
+        };
+        // Same target again: nothing changes.
+        udp.ensure_socket(1, "1.1.1.1:9001").await.unwrap();
+        assert!(Arc::ptr_eq(
+            &udp.inner.lock().await.socks.get(&1).unwrap().sock,
+            &old_sock
+        ));
+
+        udp.ensure_socket(1, "8.8.8.8:9002").await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            let g = udp.inner.lock().await;
+            assert_eq!(g.socks.len(), 1);
+            let s = g.socks.get(&1).unwrap();
+            assert_eq!(s.addr, "8.8.8.8:9002");
+            assert!(!Arc::ptr_eq(&s.sock, &old_sock));
+            assert!(!s.reader.is_finished());
+        }
+        assert!(old_reader.is_finished(), "old reader was not aborted");
+        // Only this clone is left: the aborted task and the replaced table
+        // entry both dropped the old socket, so its fd is closed.
+        assert_eq!(Arc::strong_count(&old_sock), 1);
+        assert_eq!(Arc::strong_count(&old_conn), 1);
+        assert_eq!(old_conn.end_by(), stats::EndBy::Client);
     }
 }

@@ -333,29 +333,37 @@ type Attempt2<T> = Pin<Box<dyn Future<Output = (usize, io::Result<T>)> + Send>>;
 
 /// Wait for the first of the pending attempts to finish and remove it.
 /// Every pending attempt is polled, so each registers its waker.
+///
+/// Every attempt that finished in this poll is removed, not only the one
+/// returned: polling a finished attempt again panics ("async fn resumed
+/// after completion"), which happened when two attempts failed in the same
+/// poll. A success wins over failures that finished in the same poll;
+/// otherwise the last failure is returned, as before.
 async fn poll_any<T>(pending: &mut Vec<Attempt2<T>>) -> (usize, io::Result<T>) {
     std::future::poll_fn(|cx: &mut Context<'_>| {
-        let mut done = None;
+        let mut done: Vec<(usize, (usize, io::Result<T>))> = Vec::new();
         for (k, f) in pending.iter_mut().enumerate() {
             if let Poll::Ready(r) = f.as_mut().poll(cx) {
-                // Prefer a success over a failure that finished in the same
-                // poll.
                 let ok = r.1.is_ok();
-                if done.is_none() || ok {
-                    done = Some((k, r));
-                }
+                done.push((k, r));
                 if ok {
                     break;
                 }
             }
         }
-        match done {
-            Some((k, r)) => {
-                drop(pending.swap_remove(k));
-                Poll::Ready(r)
-            }
-            None => Poll::Pending,
+        let Some(pick) = done
+            .iter()
+            .position(|(_, r)| r.1.is_ok())
+            .or_else(|| done.len().checked_sub(1))
+        else {
+            return Poll::Pending;
+        };
+        let mut finished: Vec<usize> = done.iter().map(|(k, _)| *k).collect();
+        finished.sort_unstable();
+        for k in finished.into_iter().rev() {
+            drop(pending.swap_remove(k));
         }
+        Poll::Ready(done.swap_remove(pick).1)
     })
     .await
 }
@@ -596,6 +604,75 @@ mod tests {
         let s = connect_tcp(&addrs).await.unwrap();
         assert!(s.peer_addr().unwrap().is_ipv4());
         assert!(family_down(true));
+        reset();
+    }
+
+    /// Two attempts that fail in the very same poll. Before the fix the
+    /// second finished attempt stayed in `pending` and was polled again,
+    /// which panicked.
+    async fn fail_together(
+        addrs: &[SocketAddr],
+        gate: std::sync::Arc<tokio::sync::Notify>,
+        calls: std::sync::Arc<AtomicUsize>,
+    ) -> std::result::Result<(&'static str, SocketAddr), (io::Error, Option<SocketAddr>)> {
+        connect_with(addrs, Duration::from_secs(10), move |a| {
+            let gate = gate.clone();
+            let calls = calls.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                if a.port() == 3 {
+                    return Ok("third");
+                }
+                // Both of the first two wait for the same notification, so
+                // they are ready together.
+                gate.notified().await;
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            })
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn two_attempts_failing_in_the_same_poll_do_not_panic_and_the_next_is_tried() {
+        let _g = TEST_LOCK.lock().await;
+        reset();
+        let addrs = vec![
+            SocketAddr::new(ip("192.0.2.1"), 1),
+            SocketAddr::new(ip("192.0.2.2"), 2),
+            SocketAddr::new(ip("192.0.2.3"), 3),
+        ];
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let g = gate.clone();
+        tokio::spawn(async move {
+            // After the 250 ms stagger both attempts are waiting.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            g.notify_waiters();
+        });
+        let r = fail_together(&addrs, gate, calls.clone()).await;
+        assert_eq!(r.unwrap().0, "third");
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        reset();
+    }
+
+    #[tokio::test]
+    async fn two_attempts_failing_in_the_same_poll_return_the_error_when_none_is_left() {
+        let _g = TEST_LOCK.lock().await;
+        reset();
+        let addrs = vec![
+            SocketAddr::new(ip("192.0.2.1"), 1),
+            SocketAddr::new(ip("192.0.2.2"), 2),
+        ];
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let g = gate.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            g.notify_waiters();
+        });
+        let r = fail_together(&addrs, gate, calls.clone()).await;
+        assert_eq!(r.unwrap_err().0.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         reset();
     }
 }

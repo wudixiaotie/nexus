@@ -73,6 +73,11 @@ pub(crate) struct StreamState {
     pub(crate) uni_prefix: Vec<u8>,
 }
 
+/// Most disjoint out-of-order ranges kept per stream. Adjacent and
+/// overlapping ranges are merged, so normal reordering stays far below this;
+/// past it a new disjoint range is dropped (see ingest_stream).
+pub(crate) const MAX_OOO_CHUNKS: usize = 32;
+
 pub(crate) fn fresh_stream(send_max: u64, recv_max: u64) -> StreamState {
     StreamState {
         recv_off: 0,
@@ -733,7 +738,20 @@ impl Conn {
                     ::log::debug!("quic peer close {code:#x} app {app}");
                     self.closed = true;
                 }
-                Frame::PathChallenge(d) => self.sendq.push_front(Frame::PathResponse(d)),
+                Frame::PathChallenge(d) => {
+                    // At most one PATH_RESPONSE waits in the queue: a peer
+                    // flooding PATH_CHALLENGE frames would otherwise grow
+                    // sendq without bound (each is answered, only the latest
+                    // matters). Overwrite the pending one in place.
+                    let pending = self.sendq.iter_mut().find_map(|f| match f {
+                        Frame::PathResponse(old) => Some(old),
+                        _ => None,
+                    });
+                    match pending {
+                        Some(old) => *old = d,
+                        None => self.sendq.push_front(Frame::PathResponse(d)),
+                    }
+                }
                 // Only a server sends these.
                 Frame::HandshakeDone | Frame::Other(0x07) => self.fail(code::PROTOCOL),
                 _ => {}
@@ -1058,17 +1076,63 @@ impl Conn {
             self.fail(code::FLOW_CONTROL);
             return;
         }
+        // Ranges already buffered (and not yet delivered) are kept merged
+        // and disjoint, so ordinary reordering leaves only a few entries.
+        let overlaps = |o: u64, d: &[u8]| o <= end && offset <= o + d.len() as u64;
         if !data.is_empty()
-            && st
-                .recv_buf
-                .iter()
-                .any(|(o, d, _)| *o <= offset && *o + d.len() as u64 >= offset + data.len() as u64)
+            && st.recv_buf.iter().any(|(o, d, f)| {
+                *o <= offset
+                    && *o + d.len() as u64 >= end
+                    && (*f || !fin || *o + d.len() as u64 != end)
+            })
         {
+            return;
+        }
+        if offset > st.recv_off
+            && st.recv_buf.len() >= MAX_OOO_CHUNKS
+            && !st.recv_buf.iter().any(|(o, d, _)| overlaps(*o, d))
+        {
+            // More disjoint out-of-order ranges than any normal path
+            // produces: drop the new range. The packet is acknowledged, so
+            // the peer will not resend it by itself; the gap is filled when
+            // the peer retransmits after loss elsewhere is detected, or the
+            // stream stays stuck and the idle timeout ends the connection.
+            // Bytes not buffered are not charged to flow control.
             return;
         }
         self.data_recvd += fresh;
         st.recv_hi = st.recv_hi.max(end);
-        st.recv_buf.push((offset, data, fin));
+        // Merge the new range with every buffered range it overlaps or
+        // touches. A FIN belongs to the end of the range that carried it.
+        let mut start = offset;
+        let mut stop = end;
+        let mut merged = data;
+        let mut fin_at: Option<u64> = if fin { Some(end) } else { None };
+        let mut k = 0;
+        while k < st.recv_buf.len() {
+            let (o, d, _) = &st.recv_buf[k];
+            // Against the merged range as it grows, so a range that only
+            // touches a previously merged one is merged too.
+            if *o <= stop && start <= *o + d.len() as u64 {
+                let (o, d, f) = st.recv_buf.swap_remove(k);
+                let e = o + d.len() as u64;
+                if f {
+                    fin_at = Some(fin_at.map_or(e, |x| x.max(e)));
+                }
+                let ns = start.min(o);
+                let ne = stop.max(e);
+                let mut buf = vec![0u8; (ne - ns) as usize];
+                buf[(start - ns) as usize..(stop - ns) as usize].copy_from_slice(&merged);
+                buf[(o - ns) as usize..(e - ns) as usize].copy_from_slice(&d);
+                start = ns;
+                stop = ne;
+                merged = buf;
+            } else {
+                k += 1;
+            }
+        }
+        let merged_fin = fin_at == Some(stop);
+        st.recv_buf.push((start, merged, merged_fin));
         // Deliver contiguous prefix. Drop leftovers that a retransmit left behind.
         st.recv_buf.sort_by_key(|p| p.0);
         let mut deliver = Vec::new();
@@ -2981,5 +3045,165 @@ mod tests {
             conn.lost_pkts, lost,
             "no new losses within the learned reordering"
         );
+    }
+
+    fn drain_bidi(s: &mut crate::quic::StreamOut) -> (Vec<u8>, bool) {
+        let mut data = Vec::new();
+        let mut fin = false;
+        while let Ok(c) = s.recv.try_recv() {
+            data.extend_from_slice(&c.data);
+            fin |= c.fin;
+        }
+        (data, fin)
+    }
+
+    #[test]
+    fn out_of_order_ranges_that_touch_or_overlap_are_merged() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        // Gap at the start: three ranges arrive backwards, overlapping.
+        conn.ingest_stream(0, 6, b"gh".to_vec(), false);
+        conn.ingest_stream(0, 4, b"efg".to_vec(), false);
+        conn.ingest_stream(0, 2, b"cde".to_vec(), false);
+        {
+            let st = conn.streams.get(&0).unwrap();
+            assert_eq!(st.recv_buf.len(), 1, "{:?}", st.recv_buf);
+            assert_eq!(st.recv_buf[0].0, 2);
+            assert_eq!(st.recv_buf[0].1, b"cdefgh");
+        }
+        // A separate range further on stays separate.
+        conn.ingest_stream(0, 10, b"k".to_vec(), false);
+        assert_eq!(conn.streams.get(&0).unwrap().recv_buf.len(), 2);
+        // Bridging range joins both.
+        conn.ingest_stream(0, 8, b"ijk".to_vec(), false);
+        assert_eq!(conn.streams.get(&0).unwrap().recv_buf.len(), 1);
+        // Fill the gap: everything is delivered in order.
+        conn.ingest_stream(0, 0, b"ab".to_vec(), false);
+        let Ok(crate::quic::Ingress::Bidi(mut s)) = rx.try_recv() else {
+            panic!("stream not announced");
+        };
+        assert_eq!(drain_bidi(&mut s).0, b"abcdefghijk");
+        assert!(conn.streams.get(&0).unwrap().recv_buf.is_empty());
+        assert!(!conn.closed);
+    }
+
+    #[test]
+    fn a_fin_on_a_merged_range_is_kept_at_the_stream_end() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        // Tail with FIN arrives first, then the piece before it, then a
+        // retransmit of the tail without FIN.
+        conn.ingest_stream(0, 4, b"ef".to_vec(), true);
+        conn.ingest_stream(0, 2, b"cd".to_vec(), false);
+        conn.ingest_stream(0, 4, b"ef".to_vec(), false);
+        {
+            let st = conn.streams.get(&0).unwrap();
+            assert_eq!(st.recv_buf.len(), 1);
+            assert!(st.recv_buf[0].2, "FIN lost by merge");
+        }
+        // The same tail again, now with the FIN, is not lost either.
+        conn.ingest_stream(0, 0, b"ab".to_vec(), false);
+        let Ok(crate::quic::Ingress::Bidi(mut s)) = rx.try_recv() else {
+            panic!("stream not announced");
+        };
+        let (data, fin) = drain_bidi(&mut s);
+        assert_eq!(data, b"abcdef");
+        assert!(fin, "FIN not delivered");
+    }
+
+    #[test]
+    fn disjoint_out_of_order_ranges_are_capped_and_delivery_resumes() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        // 1-byte ranges at odd offsets 1, 3, 5, ... each separated by a gap.
+        for i in 0..200u64 {
+            conn.ingest_stream(0, 2 * i + 1, vec![b'x'], false);
+        }
+        let st = conn.streams.get(&0).unwrap();
+        assert!(
+            st.recv_buf.len() <= super::MAX_OOO_CHUNKS,
+            "{}",
+            st.recv_buf.len()
+        );
+        assert_eq!(st.recv_buf.len(), super::MAX_OOO_CHUNKS);
+        // Flow control counts up to the highest offset received (the last
+        // buffered range ends at offset 64); the dropped ranges add nothing.
+        assert_eq!(conn.data_recvd, 2 * super::MAX_OOO_CHUNKS as u64);
+        assert!(!conn.closed);
+        // The whole stream arrives in order (peer retransmits): delivered.
+        // Overlapping retransmissions must carry the same bytes (RFC 9000
+        // 2.2): the buffered odd offsets hold 'x'.
+        let all: Vec<u8> = (0..400u32)
+            .map(|i| {
+                if i % 2 == 1 {
+                    b'x'
+                } else {
+                    b'a' + (i % 26) as u8
+                }
+            })
+            .collect();
+        conn.ingest_stream(0, 0, all.clone(), true);
+        let Ok(crate::quic::Ingress::Bidi(mut s)) = rx.try_recv() else {
+            panic!("stream not announced");
+        };
+        let (data, fin) = drain_bidi(&mut s);
+        assert_eq!(data, all);
+        assert!(fin);
+    }
+
+    #[test]
+    fn in_order_data_is_accepted_even_when_the_out_of_order_buffer_is_full() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        for i in 0..40u64 {
+            conn.ingest_stream(0, 2 * i + 2, vec![b'x'], false);
+        }
+        assert_eq!(
+            conn.streams.get(&0).unwrap().recv_buf.len(),
+            super::MAX_OOO_CHUNKS
+        );
+        // Offset 0 is deliverable at once, whatever the buffer holds.
+        conn.ingest_stream(0, 0, b"a".to_vec(), false);
+        let Ok(crate::quic::Ingress::Bidi(mut s)) = rx.try_recv() else {
+            panic!("stream not announced");
+        };
+        assert_eq!(drain_bidi(&mut s).0, b"a");
+        // Now offset 1 continues it and pulls in the buffered byte at 2.
+        conn.ingest_stream(0, 1, b"b".to_vec(), false);
+        assert_eq!(drain_bidi(&mut s).0, b"bx");
+    }
+
+    #[tokio::test]
+    async fn path_challenge_flood_keeps_one_pending_path_response() {
+        let mut conn = app_conn();
+        let certs = no_certs();
+        for i in 0..100u8 {
+            conn.handle_frames(
+                super::Level::App,
+                vec![Frame::PathChallenge([i; 8])],
+                &certs,
+            )
+            .await
+            .unwrap();
+        }
+        let rs: Vec<[u8; 8]> = conn
+            .sendq
+            .iter()
+            .filter_map(|f| match f {
+                Frame::PathResponse(d) => Some(*d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rs, vec![[99u8; 8]]);
+        // Once the response went out, the next challenge queues a new one.
+        conn.sendq.clear();
+        conn.handle_frames(
+            super::Level::App,
+            vec![Frame::PathChallenge([7; 8])],
+            &certs,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(conn.sendq.front(), Some(Frame::PathResponse(d)) if *d == [7; 8]));
     }
 }
