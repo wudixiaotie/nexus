@@ -1466,9 +1466,13 @@ async fn hy2_session_until(
                 let flag = Arc::clone(&authed);
                 let udp = Arc::clone(&udp);
                 tokio::spawn(async move {
-                    if let Err(e) = hy2_bidi(stream, s, egress, flag, udp, peer_ip).await {
+                    let id = stream.id;
+                    if let Err(e) = hy2_bidi(stream, s, egress.clone(), flag, udp, peer_ip).await {
                         ::log::debug!("hy2 stream {e}");
                     }
+                    // Many early returns end neither side of the stream;
+                    // without this it would never be reaped.
+                    let _ = egress.send(Egress::Done { id }).await;
                 });
             }
             Ingress::Uni(_) => {}

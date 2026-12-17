@@ -59,8 +59,16 @@ pub(crate) struct StreamState {
     pub(crate) recv_buf: Vec<(u64, Vec<u8>, bool)>,
     pub(crate) send_off: u64,
     pub(crate) send_max: u64,
+    /// The FIN was handed to the application.
     pub(crate) fin_recv: bool,
     pub(crate) fin_sent: bool,
+    /// The stream's final size, known once the peer sent a FIN or a
+    /// RESET_STREAM (RFC 9000 4.5). Nothing else establishes it.
+    pub(crate) final_size: Option<u64>,
+    /// Nobody reads this stream any more (we aborted it, the application
+    /// dropped it, or the peer reset it). Bytes are counted and their
+    /// flow-control credit given back as they arrive, never buffered.
+    pub(crate) discard: bool,
     /// Highest stream offset handed to the peer, for connection flow control.
     pub(crate) sent_hi: u64,
     /// Absolute receive offset the peer has been told it may send.
@@ -187,6 +195,8 @@ pub(crate) fn fresh_stream(send_max: u64, recv_max: u64) -> StreamState {
         send_max,
         fin_recv: false,
         fin_sent: false,
+        final_size: None,
+        discard: false,
         sent_hi: 0,
         recv_hi: 0,
         stopped: false,
@@ -1124,25 +1134,27 @@ impl Conn {
     /// Buffer stream bytes and hand a contiguous prefix to the application.
     /// Never waits on the application: a full channel leaves the bytes in
     /// `recv_buf` so the connection loop can still send and run loss recovery.
-    pub(crate) fn ingest_stream(&mut self, id: u64, offset: u64, data: Vec<u8>, fin: bool) {
+    /// Open the client stream a frame refers to, and the lower ones it
+    /// implies (RFC 9000 3.2). False when the frame is to be ignored (a
+    /// stream already finished and forgotten) or the connection failed.
+    fn open_peer_stream(&mut self, id: u64) -> bool {
         // Server-initiated IDs: a bidi one we never opened, or any of our
         // send-only uni streams (RFC 9000 19.8: STREAM_STATE_ERROR).
         if id % 4 == 3 || (id % 4 == 1 && !self.streams.contains_key(&id)) {
             self.fail(code::STREAM_STATE);
-            return;
+            return false;
         }
         if id % 4 == 0 && !self.streams.contains_key(&id) {
             let idx = id / 4;
             if idx < self.bidi_next {
                 // A late retransmit for a stream we already finished.
-                return;
+                return false;
             }
             if idx >= self.bidi_limit {
                 // Past the MAX_STREAMS we granted.
                 self.fail(code::STREAM_LIMIT);
-                return;
+                return false;
             }
-            // Opening stream N implicitly opens the lower ones (RFC 9000 3.2).
             let send_max = self.send_limit(id);
             for g in self.bidi_next..idx {
                 self.streams
@@ -1150,12 +1162,19 @@ impl Conn {
             }
             self.bidi_next = idx + 1;
         }
-        if id % 4 == 2 {
-            let uni_index = id / 4;
-            if uni_index >= MAX_UNI_CLIENT && !self.streams.contains_key(&id) {
-                self.fail(code::STREAM_LIMIT);
-                return;
-            }
+        if id % 4 == 2 && id / 4 >= MAX_UNI_CLIENT && !self.streams.contains_key(&id) {
+            self.fail(code::STREAM_LIMIT);
+            return false;
+        }
+        true
+    }
+
+    /// Buffer stream bytes and hand a contiguous prefix to the application.
+    /// Never waits on the application: a full channel leaves the bytes in
+    /// `recv_buf` so the connection loop can still send and run loss recovery.
+    pub(crate) fn ingest_stream(&mut self, id: u64, offset: u64, data: Vec<u8>, fin: bool) {
+        if !self.open_peer_stream(id) {
+            return;
         }
         if self.max_data_local == 0 {
             self.fail(code::INTERNAL);
@@ -1172,6 +1191,17 @@ impl Conn {
             .streams
             .entry(id)
             .or_insert_with(|| fresh_stream(send_max, stream_cap));
+        // RFC 9000 4.5: no data past a known final size, a FIN may not move
+        // it, and it may not end below bytes already received.
+        let raw_end = offset.saturating_add(data.len() as u64);
+        let bad_final = match st.final_size {
+            Some(f) => raw_end > f || (fin && raw_end != f),
+            None => fin && raw_end < st.recv_hi,
+        };
+        if bad_final {
+            self.fail(code::FINAL_SIZE);
+            return;
+        }
         // Retransmits (our ACK was dropped) overlap bytes we already have.
         // A duplicate left at the front of recv_buf blocks every later
         // offset, and charging it twice closes the connection. Trim to the
@@ -1184,6 +1214,20 @@ impl Conn {
         let fresh = end.saturating_sub(st.recv_hi);
         if end > stream_limit || self.data_recvd.saturating_add(fresh) > self.max_data_local {
             self.fail(code::FLOW_CONTROL);
+            return;
+        }
+        if fin {
+            st.final_size = Some(raw_end);
+        }
+        if st.discard {
+            // Nobody reads it: count the new bytes and give their credit
+            // back at once. recv_off follows recv_hi, so a later retransmit
+            // of anything up to here is trimmed and never counted again.
+            self.data_recvd += fresh;
+            st.recv_hi = st.recv_hi.max(end);
+            let n = st.recv_hi - st.recv_off;
+            st.recv_off = st.recv_hi;
+            self.note_delivered(n);
             return;
         }
         // Ranges not yet delivered are kept merged and disjoint, so ordinary
@@ -1322,10 +1366,17 @@ impl Conn {
                 self.note_delivered(n);
                 self.slide_stream(id);
             }
-            // Room was checked above, so this is the application having
-            // dropped the stream (or a race on close): keep the bytes.
-            Err(TrySendError::Full(b)) | Err(TrySendError::Closed(b)) => {
+            Err(TrySendError::Full(b)) => {
                 self.rewind_deliver(id, b.data, b.fin);
+            }
+            // The application dropped the stream: nobody will read it again.
+            // Keeping the bytes would hold their credit (and the stream)
+            // forever and retry them on every loop. Discard instead; a bidi
+            // stream also asks the peer to stop. A uni one (an HTTP/3
+            // control stream) must not be stopped, so it is only drained.
+            Err(TrySendError::Closed(_)) => {
+                self.note_delivered(n);
+                self.discard_recv(id, id % 4 == 0);
             }
         }
     }
@@ -1371,24 +1422,38 @@ impl Conn {
     /// The peer abandoned its side. Count the final size against flow
     /// control, end the application's read side, and let the stream be reaped.
     fn on_reset_stream(&mut self, id: u64, final_size: u64) {
-        if id % 4 == 3 || (id % 4 == 1 && !self.streams.contains_key(&id)) {
-            self.fail(code::STREAM_STATE);
+        // RESET_STREAM opens a stream like STREAM does (RFC 9000 3.2): its
+        // final size counts against flow control even if no data arrived.
+        if !self.open_peer_stream(id) {
             return;
         }
-        let Some(st) = self.streams.get_mut(&id) else {
-            return;
-        };
-        if final_size < st.recv_hi || (st.fin_recv && final_size != st.recv_hi) {
+        let send_max = self.send_limit(id);
+        let stream_cap = self.stream_cap;
+        let st = self
+            .streams
+            .entry(id)
+            .or_insert_with(|| fresh_stream(send_max, stream_cap));
+        if final_size < st.recv_hi || st.final_size.is_some_and(|f| f != final_size) {
             self.fail(code::FINAL_SIZE);
             return;
         }
-        if final_size > st.recv_hi {
-            self.data_recvd = self.data_recvd.saturating_add(final_size - st.recv_hi);
-            st.recv_hi = final_size;
+        let extra = final_size - st.recv_hi;
+        if final_size > st.recv_max || self.data_recvd.saturating_add(extra) > self.max_data_local {
+            self.fail(code::FLOW_CONTROL);
+            return;
         }
-        st.recv_buf.clear();
-        st.fin_recv = true;
-        self.stream_tx.remove(&id);
+        st.final_size = Some(final_size);
+        st.recv_hi = final_size;
+        self.data_recvd += extra;
+        let announced = self.announced.contains(&id);
+        // Everything up to the final size is given back: buffered bytes,
+        // holes, and bytes that never arrived (the peer counts them sent).
+        self.discard_recv(id, false);
+        if id % 4 == 0 && !announced {
+            // The application never saw it, so nothing would ever end our
+            // side and the stream could not be reaped.
+            self.reset_send(id);
+        }
     }
 
     /// quic-go and hysteria answer STOP_SENDING with RESET_STREAM and stop
@@ -1403,17 +1468,43 @@ impl Conn {
 
     /// The relay gave up (origin error or idle timeout): reset our side and
     /// ask the client to stop sending, like quic-go's CancelWrite+CancelRead.
+    /// Abandon a stream both ways. The receive side waits for the peer's
+    /// RESET_STREAM (or FIN) to learn the final size; until then late bytes
+    /// are counted and credited as they arrive.
     pub(crate) fn abort_stream(&mut self, id: u64) {
         self.reset_send(id);
+        self.discard_recv(id, true);
+    }
+
+    /// The application is done with a stream. A send side it never ended
+    /// is reset; data and a FIN it already handed over are kept. Anything
+    /// still to be read is discarded.
+    pub(crate) fn finish_stream(&mut self, id: u64) {
+        if self.streams.get(&id).is_some_and(|s| !s.fin_sent) {
+            self.reset_send(id);
+        }
+        self.discard_recv(id, id % 4 == 0);
+    }
+
+    /// Stop reading a stream: drop what is buffered and give back the
+    /// credit of every byte counted so far (recv_hi), holes included, so
+    /// the connection window does not shrink. Idempotent: recv_off is moved
+    /// to recv_hi, so nothing is ever credited twice.
+    fn discard_recv(&mut self, id: u64, stop_sending: bool) {
         let Some(st) = self.streams.get_mut(&id) else {
             return;
         };
-        if !st.fin_recv {
-            st.fin_recv = true;
-            st.recv_buf.clear();
-            self.sendq.push_back(Frame::StopSending { id });
+        if !st.discard {
+            st.discard = true;
+            if stop_sending && st.final_size.is_none() {
+                self.sendq.push_back(Frame::StopSending { id });
+            }
         }
+        st.recv_buf.clear();
+        let n = st.recv_hi.saturating_sub(st.recv_off);
+        st.recv_off = st.recv_hi;
         self.stream_tx.remove(&id);
+        self.note_delivered(n);
     }
 
     fn reset_send(&mut self, id: u64) {
@@ -1452,7 +1543,13 @@ impl Conn {
             .streams
             .iter()
             .filter(|(id, st)| {
-                **id % 4 == 0 && st.fin_recv && st.recv_buf.is_empty() && st.fin_sent
+                // Read side done: the final size is known (FIN or
+                // RESET_STREAM) and every byte up to it delivered or
+                // credited. An aborted stream waits for the peer's reset.
+                **id % 4 == 0
+                    && st.final_size == Some(st.recv_off)
+                    && st.recv_buf.is_empty()
+                    && st.fin_sent
             })
             .map(|(id, _)| *id)
             .collect();
@@ -1878,6 +1975,8 @@ impl Conn {
                 // PATH_RESPONSE is never retransmitted (RFC 9000 13.3).
                 Frame::Ack { .. } | Frame::Padding | Frame::PathResponse(_) => {}
                 Frame::HandshakeDone => self.handshake_done_sent = false,
+                // Data of a stream we reset is not sent again (RFC 9000 3.1).
+                Frame::Stream { id, .. } if self.streams.get(&id).is_some_and(|s| s.stopped) => {}
                 // CRYPTO lives in the per-level buffer. Replaying it on the
                 // application send queue delivers EncryptedExtensions again
                 // after the handshake, which the client rejects.
@@ -2873,6 +2972,11 @@ mod tests {
             .iter()
             .any(|f| matches!(f, Frame::Stream { id: 0, .. })));
         let _ = conn.drain_output();
+        // The final size is not known until the client answers.
+        assert!(conn.streams.contains_key(&0), "reaped before the reset");
+        conn.on_reset_stream(0, 3);
+        assert!(!conn.closed);
+        let _ = conn.drain_output();
         assert!(!conn.streams.contains_key(&0), "stream not reaped");
         assert!(conn.bidi_limit > super::MAX_BIDI);
     }
@@ -3315,16 +3419,17 @@ mod tests {
             assert!(st.recv_buf[0].1.capacity() < 2 * 870 * 1200);
         }
         assert!(took < std::time::Duration::from_millis(500), "{took:?}");
-        conn.ingest_stream(0, 0, vec![0u8; 1200], true);
+        conn.ingest_stream(0, 0, vec![0u8; 1200], false);
         let Ok(crate::quic::Ingress::Bidi(mut s)) = rx.try_recv() else {
             panic!("stream not announced");
         };
         let (data, fin) = drain_bidi(&mut s);
         assert_eq!(data.len(), 870 * 1200);
         assert_eq!(data[1200 * 5], 5);
-        // The FIN came on the first range, which ends at 1200: it is not
-        // the stream end, so it is not delivered as one.
         assert!(!fin);
+        // A FIN below bytes already received is a final-size error.
+        conn.ingest_stream(0, 0, vec![0u8; 1200], true);
+        assert_eq!(conn.close_code, Some(super::code::FINAL_SIZE));
     }
 
     #[test]
@@ -3472,5 +3577,326 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(conn.sendq.front(), Some(Frame::PathResponse(d)) if *d == [7; 8]));
+    }
+    /// Bytes counted against the connection window that were neither
+    /// delivered nor credited back. Zero whenever nothing is buffered.
+    fn uncredited(conn: &Conn) -> u64 {
+        conn.data_recvd - conn.data_delivered
+    }
+
+    #[test]
+    fn reset_after_abort_with_bytes_in_flight_keeps_the_connection() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.authed = true;
+        conn.bidi_limit = super::MAX_BIDI;
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(0, 0, vec![1u8; 1000], false);
+        conn.ingest_stream(4, 0, b"x".to_vec(), false);
+        let Ok(crate::quic::Ingress::Bidi(_s0)) = rx.try_recv() else {
+            panic!("stream 0 not announced");
+        };
+        let Ok(crate::quic::Ingress::Bidi(mut s4)) = rx.try_recv() else {
+            panic!("stream 4 not announced");
+        };
+        // The origin failed mid-upload: the relay aborts stream 0.
+        conn.abort_stream(0);
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::StopSending { id: 0 })));
+        // Bytes the client sent before it saw STOP_SENDING, one packet lost.
+        conn.ingest_stream(0, 2000, vec![2u8; 500], false);
+        let _ = conn.drain_output();
+        assert!(
+            conn.streams.contains_key(&0),
+            "reaped before the peer's reset"
+        );
+        // quic-go answers with RESET_STREAM at everything it wrote, more
+        // than we received. This used to be FINAL_SIZE_ERROR.
+        conn.on_reset_stream(0, 4000);
+        assert!(!conn.closed, "{:?}", conn.close_code);
+        assert_eq!(conn.data_recvd, 4000 + 1);
+        assert_eq!(uncredited(&conn), 0);
+        let _ = conn.drain_output();
+        assert!(
+            !conn.streams.contains_key(&0),
+            "stream not reaped after reset"
+        );
+        // The sibling stream keeps working.
+        conn.ingest_stream(4, 1, b"yz".to_vec(), true);
+        let (data, fin) = drain_bidi(&mut s4);
+        assert_eq!(data, b"xyz");
+        assert!(fin);
+        assert!(!conn.closed);
+    }
+
+    #[test]
+    fn aborted_and_reset_uploads_do_not_shrink_the_window() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.authed = true;
+        conn.bidi_limit = super::MAX_BIDI;
+        let w = conn.max_data_local;
+        let chunk = (w / 2).min(conn.stream_cap / 4);
+        let extra = chunk / 2;
+        let mut before = conn.max_data_local - conn.data_recvd;
+        for i in 0..64u64 {
+            let id = i * 4;
+            // Buffered behind a hole, so none of it reaches the application.
+            conn.ingest_stream(id, 100, vec![3u8; chunk as usize], false);
+            assert!(!conn.closed, "upload {i} refused: {:?}", conn.close_code);
+            if i % 2 == 0 {
+                conn.abort_stream(id);
+                conn.ingest_stream(id, 0, vec![3u8; 100], false);
+            }
+            conn.on_reset_stream(id, 100 + chunk + extra);
+            assert!(!conn.closed, "reset {i}: {:?}", conn.close_code);
+            assert_eq!(uncredited(&conn), 0, "upload {i} leaked credit");
+            let _ = conn.drain_output();
+            conn.in_flight = 0;
+            while rx.try_recv().is_ok() {}
+            let avail = conn.max_data_local - conn.data_recvd;
+            assert!(
+                avail >= before.min(w),
+                "window shrank at {i}: {avail} < {before}"
+            );
+            before = avail;
+            assert!(!conn.streams.contains_key(&id), "stream {id} kept");
+        }
+        assert!(64 * (100 + chunk + extra) > 4 * w, "test moved too little");
+        // A full-window upload still goes through.
+        let id = 64 * 4;
+        conn.ingest_stream(id, 0, vec![4u8; chunk as usize], false);
+        assert!(!conn.closed, "{:?}", conn.close_code);
+        assert!(matches!(rx.try_recv(), Ok(crate::quic::Ingress::Bidi(_))));
+    }
+
+    #[test]
+    fn late_frames_and_duplicate_resets_are_counted_once() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(0, 0, vec![1u8; 1000], false);
+        let Ok(crate::quic::Ingress::Bidi(_s)) = rx.try_recv() else {
+            panic!("not announced");
+        };
+        assert_eq!(conn.data_delivered, 1000);
+        conn.ingest_stream(0, 2000, vec![2u8; 500], false);
+        assert_eq!((conn.data_recvd, conn.data_delivered), (2500, 1000));
+        conn.abort_stream(0);
+        // Buffered bytes and the hole are credited once.
+        assert_eq!((conn.data_recvd, conn.data_delivered), (2500, 2500));
+        // The hole arriving late, and a retransmit, change nothing.
+        conn.ingest_stream(0, 1000, vec![2u8; 1000], false);
+        conn.ingest_stream(0, 2000, vec![2u8; 500], false);
+        assert_eq!((conn.data_recvd, conn.data_delivered), (2500, 2500));
+        // New bytes are counted and credited at once.
+        conn.ingest_stream(0, 2500, vec![2u8; 500], false);
+        assert_eq!((conn.data_recvd, conn.data_delivered), (3000, 3000));
+        conn.on_reset_stream(0, 3500);
+        assert_eq!((conn.data_recvd, conn.data_delivered), (3500, 3500));
+        // A retransmitted RESET_STREAM, and a second abort.
+        conn.on_reset_stream(0, 3500);
+        conn.abort_stream(0);
+        assert_eq!((conn.data_recvd, conn.data_delivered), (3500, 3500));
+        assert!(!conn.closed);
+        // Data past the final size the reset set is an error.
+        conn.ingest_stream(0, 3500, vec![9u8; 10], false);
+        assert_eq!(conn.close_code, Some(super::code::FINAL_SIZE));
+    }
+
+    #[test]
+    fn final_size_violations_close_the_connection() {
+        // Data past a FIN.
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(0, 0, b"abc".to_vec(), true);
+        conn.ingest_stream(0, 3, b"d".to_vec(), false);
+        assert_eq!(conn.close_code, Some(super::code::FINAL_SIZE));
+        // A second FIN at another size.
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(0, 5, b"f".to_vec(), true);
+        conn.ingest_stream(0, 0, b"ab".to_vec(), true);
+        assert_eq!(conn.close_code, Some(super::code::FINAL_SIZE));
+        // A FIN below bytes already received.
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(0, 10, b"k".to_vec(), false);
+        conn.ingest_stream(0, 0, b"ab".to_vec(), true);
+        assert_eq!(conn.close_code, Some(super::code::FINAL_SIZE));
+        // A RESET_STREAM that moves the FIN's size.
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(0, 0, b"abc".to_vec(), true);
+        conn.on_reset_stream(0, 7);
+        assert_eq!(conn.close_code, Some(super::code::FINAL_SIZE));
+        // A retransmitted FIN at the same size is fine.
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(0, 0, b"abc".to_vec(), true);
+        conn.ingest_stream(0, 0, b"abc".to_vec(), true);
+        conn.on_reset_stream(0, 3);
+        assert!(!conn.closed);
+    }
+
+    #[test]
+    fn a_reset_past_the_windows_is_a_flow_control_error() {
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        let cap = conn.stream_cap;
+        conn.on_reset_stream(0, cap + 1);
+        assert_eq!(conn.close_code, Some(super::code::FLOW_CONTROL));
+    }
+
+    #[test]
+    fn a_dropped_stream_is_drained_credited_and_reaped() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(0, 0, b"req".to_vec(), false);
+        let Ok(crate::quic::Ingress::Bidi(s)) = rx.try_recv() else {
+            panic!("not announced");
+        };
+        // connect() failed: the handler answered with FIN and dropped the
+        // stream; the client then sends its tail and FIN.
+        conn.enqueue_stream(0, b"err".to_vec(), true);
+        drop(s);
+        conn.ingest_stream(0, 3, b"tail".to_vec(), true);
+        assert!(
+            conn.streams.get(&0).unwrap().recv_buf.is_empty(),
+            "bytes kept"
+        );
+        assert_eq!(uncredited(&conn), 0);
+        // The FIN gave the final size: no STOP_SENDING needed.
+        assert!(!conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::StopSending { .. })));
+        let _ = conn.drain_output();
+        let _ = conn.drain_output();
+        assert!(
+            !conn.streams.contains_key(&0),
+            "dropped stream never reaped"
+        );
+    }
+
+    #[test]
+    fn a_dropped_uni_stream_is_drained_without_stop_sending() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        // HTTP/3 control stream (type 0x00) with SETTINGS.
+        conn.ingest_stream(2, 0, vec![0x00, 0x04, 0x00], false);
+        let Ok(crate::quic::Ingress::Uni(u)) = rx.try_recv() else {
+            panic!("uni not announced");
+        };
+        drop(u);
+        conn.ingest_stream(2, 3, vec![0x07, 0x01, 0x00], false);
+        assert!(conn.streams.get(&2).unwrap().recv_buf.is_empty());
+        assert_eq!(uncredited(&conn), 0);
+        assert!(!conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::StopSending { .. })));
+        let n = conn.data_delivered;
+        conn.flush_inbound();
+        assert_eq!(conn.data_delivered, n);
+    }
+
+    #[test]
+    fn reset_of_an_unopened_stream_opens_counts_and_reaps_it() {
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        // Every STREAM frame of stream 8 was lost; only the reset arrived.
+        conn.on_reset_stream(8, 1200);
+        assert!(!conn.closed, "{:?}", conn.close_code);
+        assert_eq!(conn.data_recvd, 1200);
+        assert_eq!(uncredited(&conn), 0);
+        assert_eq!(conn.bidi_next, 3);
+        // The application never saw it, so our side is reset for it.
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::ResetStream { id: 8, .. })));
+        let _ = conn.drain_output();
+        assert!(
+            !conn.streams.contains_key(&8),
+            "never-seen reset stream kept"
+        );
+        // Its late data is ignored, not reopened.
+        conn.ingest_stream(8, 0, vec![1u8; 10], false);
+        assert!(!conn.streams.contains_key(&8));
+        assert!(!conn.closed);
+    }
+
+    #[test]
+    fn finish_stream_resets_only_an_unended_send_side() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(0, 0, b"req".to_vec(), false);
+        conn.ingest_stream(4, 0, b"req".to_vec(), false);
+        while rx.try_recv().is_ok() {}
+        // A handler that returned early ended neither side.
+        conn.finish_stream(0);
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::ResetStream { id: 0, .. })));
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::StopSending { id: 0 })));
+        // One that already queued its answer with FIN keeps it.
+        conn.enqueue_stream(4, b"resp".to_vec(), true);
+        conn.finish_stream(4);
+        assert!(conn.sendq.iter().any(|f| matches!(
+            f,
+            Frame::Stream {
+                id: 4,
+                fin: true,
+                ..
+            }
+        )));
+        assert!(!conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::ResetStream { id: 4, .. })));
+        assert_eq!(uncredited(&conn), 0);
+        // The client resets both in answer to STOP_SENDING: both reaped.
+        conn.on_reset_stream(0, 3);
+        conn.on_reset_stream(4, 3);
+        let _ = conn.drain_output();
+        let _ = conn.drain_output();
+        assert!(!conn.streams.contains_key(&0));
+        assert!(!conn.streams.contains_key(&4));
+        assert!(!conn.closed);
+    }
+
+    #[test]
+    fn lost_data_of_a_reset_stream_is_not_sent_again() {
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.ingest_stream(0, 0, b"req".to_vec(), false);
+        conn.enqueue_stream(0, vec![5u8; 10], false);
+        conn.abort_stream(0);
+        let lost = vec![
+            Frame::Stream {
+                id: 0,
+                offset: 0,
+                data: vec![5u8; 10],
+                fin: false,
+            },
+            Frame::ResetStream {
+                id: 0,
+                final_size: 0,
+            },
+        ];
+        conn.sendq.clear();
+        conn.requeue(super::Level::App, lost);
+        assert!(!conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::Stream { id: 0, .. })));
+        assert!(conn
+            .sendq
+            .iter()
+            .any(|f| matches!(f, Frame::ResetStream { id: 0, .. })));
     }
 }

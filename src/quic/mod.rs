@@ -160,6 +160,12 @@ pub enum Egress {
     Abort {
         id: u64,
     },
+    /// The application is finished with a stream (sent after its handler
+    /// returns, on every path): a send side it never ended is reset and
+    /// anything left to read is discarded, so the stream is always reaped.
+    Done {
+        id: u64,
+    },
     Close,
     /// Hy2 /auth succeeded: move the connection's memory from the small
     /// pre-auth pool to the QUIC pool.

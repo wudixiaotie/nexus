@@ -257,6 +257,7 @@ fn take_egress(conn: &mut Conn, msg: Egress) {
         }
         Egress::Rate(r) => conn.set_rate(r),
         Egress::Abort { id } => conn.abort_stream(id),
+        Egress::Done { id } => conn.finish_stream(id),
         Egress::Authed => conn.promote(),
         Egress::Close => conn.fail(super::conn::code::NO_ERROR),
         Egress::CloseApp(code) => conn.fail_app(code),
