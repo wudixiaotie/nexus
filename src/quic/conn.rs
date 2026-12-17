@@ -73,10 +73,109 @@ pub(crate) struct StreamState {
     pub(crate) uni_prefix: Vec<u8>,
 }
 
-/// Most disjoint out-of-order ranges kept per stream. Adjacent and
-/// overlapping ranges are merged, so normal reordering stays far below this;
-/// past it a new disjoint range is dropped (see ingest_stream).
-pub(crate) const MAX_OOO_CHUNKS: usize = 32;
+/// Most disjoint out-of-order ranges kept per stream before Hy2 /auth.
+/// Adjacent and overlapping ranges are merged, so normal reordering stays
+/// far below this; one more closes the connection (FLOW_CONTROL_ERROR)
+/// instead of dropping a range whose packet was already acknowledged.
+pub(crate) const MAX_OOO_CHUNKS_PREAUTH: usize = 8;
+/// The same after /auth: a lossy long-fat path can leave many holes open
+/// at once in a 1 MiB stream window.
+pub(crate) const MAX_OOO_CHUNKS_AUTHED: usize = 128;
+/// Disjoint out-of-order CRYPTO ranges kept per level.
+pub(crate) const MAX_CRYPTO_CHUNKS: usize = 64;
+
+/// A buffered range: offset, bytes, and whether a FIN ends it.
+pub(crate) type Chunk = (u64, Vec<u8>, bool);
+
+/// What [insert_range] did with a range.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Insert {
+    /// Already fully buffered; nothing changed.
+    Dup,
+    /// Buffered (merged with its neighbours, or a new disjoint range).
+    Added,
+    /// A new disjoint range past the cap; nothing changed.
+    Overflow,
+}
+
+/// Add [offset, offset + data.len()) to buf, which is kept sorted by offset
+/// with ranges that neither overlap nor touch. A range that touches or
+/// overlaps buffered ones is merged into one: the left neighbour grows in
+/// place (amortized, no copy of what it already holds), so in-order data
+/// arriving behind a hole costs only its own bytes. A FIN belongs to the end
+/// of the range that carried it. Overlapping bytes are the same by RFC 9000
+/// 2.2; the ones already buffered are kept.
+pub(crate) fn insert_range(
+    buf: &mut Vec<Chunk>,
+    offset: u64,
+    data: Vec<u8>,
+    fin: bool,
+    cap: usize,
+) -> Insert {
+    let end = offset + data.len() as u64;
+    // First range ending at or after offset, then every range starting at
+    // or before end: those touch or overlap the new one.
+    let i = buf.partition_point(|(o, d, _)| *o + (d.len() as u64) < offset);
+    let j = i + buf[i..].partition_point(|(o, _, _)| *o <= end);
+    if i == j {
+        if buf.len() >= cap {
+            return Insert::Overflow;
+        }
+        buf.insert(i, (offset, data, fin));
+        return Insert::Added;
+    }
+    {
+        let (o, d, f) = &mut buf[i];
+        let e = *o + d.len() as u64;
+        if *o <= offset && e >= end {
+            // Inside one range. A FIN for exactly its end is news; a FIN
+            // before buffered bytes is a peer error and is ignored.
+            if fin && e == end && !*f {
+                *f = true;
+                return Insert::Added;
+            }
+            return Insert::Dup;
+        }
+    }
+    let mut parts = buf.drain(i..j);
+    let mut fin_at = if fin { Some(end) } else { None };
+    let first = parts.next().expect("i < j");
+    let (start, mut acc, mut stop, mut rest_first) = if first.0 <= offset {
+        // Grow the left neighbour in place.
+        let (o, mut d, f) = first;
+        let e = o + d.len() as u64;
+        if f {
+            fin_at = Some(fin_at.map_or(e, |x| x.max(e)));
+        }
+        if end > e {
+            d.extend_from_slice(&data[(e - offset) as usize..]);
+        }
+        (o, d, e.max(end), None)
+    } else {
+        (offset, data, end, Some(first))
+    };
+    let mut absorb = |p: Chunk, acc: &mut Vec<u8>, stop: &mut u64| {
+        let (o, d, f) = p;
+        let e = o + d.len() as u64;
+        if f {
+            fin_at = Some(fin_at.map_or(e, |x| x.max(e)));
+        }
+        if e > *stop {
+            acc.extend_from_slice(&d[(*stop - o) as usize..]);
+            *stop = e;
+        }
+    };
+    if let Some(p) = rest_first.take() {
+        absorb(p, &mut acc, &mut stop);
+    }
+    for p in parts.by_ref() {
+        absorb(p, &mut acc, &mut stop);
+    }
+    drop(parts);
+    let merged_fin = fin_at == Some(stop);
+    buf.insert(i, (start, acc, merged_fin));
+    Insert::Added
+}
 
 pub(crate) fn fresh_stream(send_max: u64, recv_max: u64) -> StreamState {
     StreamState {
@@ -196,6 +295,8 @@ pub struct Conn {
     /// Where the connection's memory moves once Hy2 /auth succeeds (see
     /// [`Conn::promote`]). `None`: `pool` is already the final one.
     pub(crate) auth_pool: Option<Arc<Pool>>,
+    /// Hy2 /auth succeeded (set by promote): the larger reassembly cap applies.
+    pub(crate) authed: bool,
     /// Held while the handshake is in progress (endpoint half-open limits).
     pub(crate) half_open: Option<super::retry::HalfOpenSlot>,
     /// After a Retry: (original DCID, Retry source CID) for the transport
@@ -332,6 +433,7 @@ impl Conn {
             recv_credit,
             pool: Arc::clone(&pool),
             auth_pool: None,
+            authed: false,
             half_open: None,
             retry: None,
             win_sample_at: Instant::now(),
@@ -784,25 +886,31 @@ impl Conn {
             return;
         }
         if offset > have {
-            let dup = space
-                .crypto_pending
-                .iter()
-                .any(|(o, d)| *o <= offset && *o + d.len() as u64 >= end);
-            if !dup {
-                space.crypto_pending.push((offset, data));
+            // Merged and capped: 1-byte frames at distinct offsets (or one
+            // offset with growing lengths) used to pile up without bound,
+            // each insert scanning every entry.
+            if insert_range(
+                &mut space.crypto_pending,
+                offset,
+                data,
+                false,
+                MAX_CRYPTO_CHUNKS,
+            ) == Insert::Overflow
+            {
+                self.fail(code::CRYPTO_BUFFER);
             }
             return;
         }
         space
             .crypto_buf
             .extend_from_slice(&data[(have - offset) as usize..]);
-        // Pull in queued chunks that are now contiguous.
-        loop {
+        // Pull in queued ranges that are now contiguous (sorted, disjoint).
+        while let Some((o, _, _)) = space.crypto_pending.first() {
             let have = space.crypto_buf.len() as u64;
-            let Some(pos) = space.crypto_pending.iter().position(|(o, _)| *o <= have) else {
+            if *o > have {
                 break;
-            };
-            let (o, d) = space.crypto_pending.swap_remove(pos);
+            }
+            let (o, d, _) = space.crypto_pending.remove(0);
             let e = o + d.len() as u64;
             if e > have {
                 space
@@ -1076,93 +1184,74 @@ impl Conn {
             self.fail(code::FLOW_CONTROL);
             return;
         }
-        // Ranges already buffered (and not yet delivered) are kept merged
-        // and disjoint, so ordinary reordering leaves only a few entries.
-        let overlaps = |o: u64, d: &[u8]| o <= end && offset <= o + d.len() as u64;
-        if !data.is_empty()
-            && st.recv_buf.iter().any(|(o, d, f)| {
-                *o <= offset
-                    && *o + d.len() as u64 >= end
-                    && (*f || !fin || *o + d.len() as u64 != end)
-            })
-        {
-            return;
-        }
-        if offset > st.recv_off
-            && st.recv_buf.len() >= MAX_OOO_CHUNKS
-            && !st.recv_buf.iter().any(|(o, d, _)| overlaps(*o, d))
-        {
-            // More disjoint out-of-order ranges than any normal path
-            // produces: drop the new range. The packet is acknowledged, so
-            // the peer will not resend it by itself; the gap is filled when
-            // the peer retransmits after loss elsewhere is detected, or the
-            // stream stays stuck and the idle timeout ends the connection.
-            // Bytes not buffered are not charged to flow control.
-            return;
+        // Ranges not yet delivered are kept merged and disjoint, so ordinary
+        // reordering leaves only a few. In-order data is always taken.
+        let cap = if offset > st.recv_off {
+            if self.authed {
+                MAX_OOO_CHUNKS_AUTHED
+            } else {
+                MAX_OOO_CHUNKS_PREAUTH
+            }
+        } else {
+            usize::MAX
+        };
+        match insert_range(&mut st.recv_buf, offset, data, fin, cap) {
+            Insert::Dup => return,
+            Insert::Added => {}
+            Insert::Overflow => {
+                // More holes than any sane path: close instead of dropping
+                // a range whose packet is already acknowledged, which the
+                // peer would never resend (the stream would stall forever).
+                self.fail(code::FLOW_CONTROL);
+                return;
+            }
         }
         self.data_recvd += fresh;
         st.recv_hi = st.recv_hi.max(end);
-        // Merge the new range with every buffered range it overlaps or
-        // touches. A FIN belongs to the end of the range that carried it.
-        let mut start = offset;
-        let mut stop = end;
-        let mut merged = data;
-        let mut fin_at: Option<u64> = if fin { Some(end) } else { None };
-        let mut k = 0;
-        while k < st.recv_buf.len() {
-            let (o, d, _) = &st.recv_buf[k];
-            // Against the merged range as it grows, so a range that only
-            // touches a previously merged one is merged too.
-            if *o <= stop && start <= *o + d.len() as u64 {
-                let (o, d, f) = st.recv_buf.swap_remove(k);
-                let e = o + d.len() as u64;
-                if f {
-                    fin_at = Some(fin_at.map_or(e, |x| x.max(e)));
+        self.deliver_ready(id);
+    }
+
+    /// Hand the contiguous prefix of a stream to the application. Room in
+    /// the channel is checked first, so a full channel leaves recv_buf as
+    /// it is: no bytes are moved or copied until they can go.
+    fn deliver_ready(&mut self, id: u64) {
+        let ready = self
+            .streams
+            .get(&id)
+            .and_then(|st| st.recv_buf.first().map(|c| c.0 == st.recv_off))
+            .unwrap_or(false);
+        if !ready {
+            return;
+        }
+        let announced = self.announced.contains(&id);
+        if announced {
+            if let Some(tx) = self.stream_tx.get(&id) {
+                if tx.capacity() == 0 && !tx.is_closed() {
+                    return;
                 }
-                let ns = start.min(o);
-                let ne = stop.max(e);
-                let mut buf = vec![0u8; (ne - ns) as usize];
-                buf[(start - ns) as usize..(stop - ns) as usize].copy_from_slice(&merged);
-                buf[(o - ns) as usize..(e - ns) as usize].copy_from_slice(&d);
-                start = ns;
-                stop = ne;
-                merged = buf;
-            } else {
-                k += 1;
             }
+        } else if self.app_ingress.capacity() == 0 {
+            return;
         }
-        let merged_fin = fin_at == Some(stop);
-        st.recv_buf.push((start, merged, merged_fin));
-        // Deliver contiguous prefix. Drop leftovers that a retransmit left behind.
-        st.recv_buf.sort_by_key(|p| p.0);
-        let mut deliver = Vec::new();
-        let mut fin_now = false;
-        while let Some((off, data, _)) = st.recv_buf.first() {
-            let end = *off + data.len() as u64;
-            // Already delivered. An empty FIN exactly at recv_off is not:
-            // dropping it left the relay waiting for the client's FIN forever.
-            if end < st.recv_off || (end == st.recv_off && !data.is_empty()) {
-                st.recv_buf.remove(0);
-                continue;
+        let (deliver, fin_now) = {
+            let st = self.streams.get_mut(&id).unwrap();
+            let mut deliver: Vec<u8> = Vec::new();
+            let mut fin_now = false;
+            while st.recv_buf.first().map(|c| c.0 == st.recv_off) == Some(true) {
+                let (_, d, f) = st.recv_buf.remove(0);
+                st.recv_off += d.len() as u64;
+                if deliver.is_empty() {
+                    deliver = d;
+                } else {
+                    deliver.extend_from_slice(&d);
+                }
+                if f {
+                    st.fin_recv = true;
+                    fin_now = true;
+                }
             }
-            if *off < st.recv_off {
-                let skip = (st.recv_off - *off) as usize;
-                let (_, data, fin) = st.recv_buf.remove(0);
-                st.recv_buf
-                    .insert(0, (st.recv_off, data[skip..].to_vec(), fin));
-                continue;
-            }
-            if *off != st.recv_off {
-                break;
-            }
-            let (_, d, f) = st.recv_buf.remove(0);
-            st.recv_off += d.len() as u64;
-            deliver.extend_from_slice(&d);
-            if f {
-                st.fin_recv = true;
-                fin_now = true;
-            }
-        }
+            (deliver, fin_now)
+        };
         if deliver.is_empty() && !fin_now {
             return;
         }
@@ -1191,53 +1280,55 @@ impl Conn {
                 return;
             }
         }
-        let fresh = !self.announced.contains(&id);
-        if fresh {
+        if !announced {
             let (tx, rx) = mpsc::channel(64);
             let backlog = Arc::new(Backlog::default());
+            let out = StreamOut {
+                id,
+                recv: rx,
+                backlog: Arc::clone(&backlog),
+            };
             let kind = if id % 4 == 0 {
-                Ingress::Bidi(StreamOut {
-                    id,
-                    recv: rx,
-                    backlog: Arc::clone(&backlog),
-                })
+                Ingress::Bidi(out)
             } else {
-                Ingress::Uni(StreamOut {
-                    id,
-                    recv: rx,
-                    backlog: Arc::clone(&backlog),
-                })
+                Ingress::Uni(out)
             };
             // The receiver must be handed to the app before data.
             if self.app_ingress.try_send(kind).is_err() {
-                self.rewind_deliver(id, &deliver, fin_now);
+                self.rewind_deliver(id, deliver, fin_now);
                 return;
             }
             self.announced.insert(id);
             self.stream_tx.insert(id, tx);
             self.backlogs.insert(id, backlog);
         }
+        let n = deliver.len() as u64;
         let sent = match self.stream_tx.get(&id) {
             Some(tx) => tx.try_send(BytesIn {
-                data: deliver.clone(),
+                data: deliver,
                 fin: fin_now,
             }),
-            None => return,
+            None => {
+                // Read side already given up (abort or reset): discard, but
+                // give the flow-control credit back.
+                self.note_delivered(n);
+                return;
+            }
         };
         match sent {
             Ok(()) => {
-                self.note_delivered(deliver.len() as u64);
+                self.note_delivered(n);
                 self.slide_stream(id);
             }
-            Err(TrySendError::Full(_)) | Err(TrySendError::Closed(_)) => {
-                // Closed: the application dropped the stream. Full: try again
-                // on the next tick. Either way the bytes stay in recv_buf.
-                self.rewind_deliver(id, &deliver, fin_now);
+            // Room was checked above, so this is the application having
+            // dropped the stream (or a race on close): keep the bytes.
+            Err(TrySendError::Full(b)) | Err(TrySendError::Closed(b)) => {
+                self.rewind_deliver(id, b.data, b.fin);
             }
         }
     }
 
-    fn rewind_deliver(&mut self, id: u64, data: &[u8], fin: bool) {
+    fn rewind_deliver(&mut self, id: u64, data: Vec<u8>, fin: bool) {
         let Some(st) = self.streams.get_mut(&id) else {
             return;
         };
@@ -1247,92 +1338,20 @@ impl Conn {
             st.fin_recv = false;
         }
         if !data.is_empty() || fin {
-            st.recv_buf.insert(0, (st.recv_off, data.to_vec(), fin));
+            st.recv_buf.insert(0, (st.recv_off, data, fin));
         }
     }
 
     /// Retry deliveries that lost the race with a full application channel.
     pub(crate) fn flush_inbound(&mut self) {
-        let ids: Vec<u64> = self.streams.keys().copied().collect();
+        let ids: Vec<u64> = self
+            .streams
+            .iter()
+            .filter(|(_, st)| st.recv_buf.first().map(|c| c.0 == st.recv_off) == Some(true))
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
-            let ready = self
-                .streams
-                .get(&id)
-                .and_then(|st| st.recv_buf.first().map(|(off, _, _)| *off == st.recv_off))
-                .unwrap_or(false);
-            if !ready {
-                continue;
-            }
-            // Re-enter the deliver path by pulling the contiguous prefix the
-            // same way ingest does, without counting the bytes as newly received.
-            self.pump_buffered(id);
-        }
-    }
-
-    fn pump_buffered(&mut self, id: u64) {
-        let (deliver, fin_now) = {
-            let Some(st) = self.streams.get_mut(&id) else {
-                return;
-            };
-            let mut deliver = Vec::new();
-            let mut fin_now = false;
-            while let Some((off, _, _)) = st.recv_buf.first() {
-                if *off != st.recv_off {
-                    break;
-                }
-                let (_, d, f) = st.recv_buf.remove(0);
-                st.recv_off += d.len() as u64;
-                deliver.extend_from_slice(&d);
-                if f {
-                    st.fin_recv = true;
-                    fin_now = true;
-                }
-            }
-            (deliver, fin_now)
-        };
-        if deliver.is_empty() && !fin_now {
-            return;
-        }
-        let fresh = !self.announced.contains(&id);
-        if fresh {
-            let (tx, rx) = mpsc::channel(64);
-            let backlog = Arc::new(Backlog::default());
-            let kind = if id % 4 == 0 {
-                Ingress::Bidi(StreamOut {
-                    id,
-                    recv: rx,
-                    backlog: Arc::clone(&backlog),
-                })
-            } else {
-                Ingress::Uni(StreamOut {
-                    id,
-                    recv: rx,
-                    backlog: Arc::clone(&backlog),
-                })
-            };
-            if self.app_ingress.try_send(kind).is_err() {
-                self.rewind_deliver(id, &deliver, fin_now);
-                return;
-            }
-            self.announced.insert(id);
-            self.stream_tx.insert(id, tx);
-            self.backlogs.insert(id, backlog);
-        }
-        let sent = match self.stream_tx.get(&id) {
-            Some(tx) => tx.try_send(BytesIn {
-                data: deliver.clone(),
-                fin: fin_now,
-            }),
-            None => return,
-        };
-        match sent {
-            Ok(()) => {
-                self.note_delivered(deliver.len() as u64);
-                self.slide_stream(id);
-            }
-            Err(TrySendError::Full(_)) | Err(TrySendError::Closed(_)) => {
-                self.rewind_deliver(id, &deliver, fin_now);
-            }
+            self.deliver_ready(id);
         }
     }
 
@@ -1487,6 +1506,7 @@ impl Conn {
         self.window_cap = pool.window_cap();
         self.stream_cap = pool.stream_cap();
         self.pool = pool;
+        self.authed = true;
     }
 
     /// Handshake done: leave the half-open table and reserve the receive
@@ -2218,7 +2238,9 @@ impl Conn {
                 at: now,
                 size: pkt.len(),
                 eliciting,
-                frames: frames.clone(),
+                // Moved, not cloned: every sent byte used to be copied once
+                // more here just to be kept for retransmission.
+                frames,
             });
             out.push(pkt);
         } else {
@@ -3112,56 +3134,62 @@ mod tests {
     }
 
     #[test]
-    fn disjoint_out_of_order_ranges_are_capped_and_delivery_resumes() {
-        let (mut conn, mut rx) = app_conn_held();
+    fn one_disjoint_range_past_the_preauth_cap_closes_the_connection() {
+        let (mut conn, _rx) = app_conn_held();
         conn.max_data_local = 1 << 20;
+        assert!(!conn.authed);
         // 1-byte ranges at odd offsets 1, 3, 5, ... each separated by a gap.
-        for i in 0..200u64 {
+        for i in 0..super::MAX_OOO_CHUNKS_PREAUTH as u64 {
             conn.ingest_stream(0, 2 * i + 1, vec![b'x'], false);
         }
-        let st = conn.streams.get(&0).unwrap();
-        assert!(
-            st.recv_buf.len() <= super::MAX_OOO_CHUNKS,
-            "{}",
-            st.recv_buf.len()
+        assert_eq!(
+            conn.streams.get(&0).unwrap().recv_buf.len(),
+            super::MAX_OOO_CHUNKS_PREAUTH
         );
-        assert_eq!(st.recv_buf.len(), super::MAX_OOO_CHUNKS);
-        // Flow control counts up to the highest offset received (the last
-        // buffered range ends at offset 64); the dropped ranges add nothing.
-        assert_eq!(conn.data_recvd, 2 * super::MAX_OOO_CHUNKS as u64);
-        assert!(!conn.closed);
-        // The whole stream arrives in order (peer retransmits): delivered.
-        // Overlapping retransmissions must carry the same bytes (RFC 9000
-        // 2.2): the buffered odd offsets hold 'x'.
-        let all: Vec<u8> = (0..400u32)
-            .map(|i| {
-                if i % 2 == 1 {
-                    b'x'
-                } else {
-                    b'a' + (i % 26) as u8
-                }
-            })
-            .collect();
-        conn.ingest_stream(0, 0, all.clone(), true);
-        let Ok(crate::quic::Ingress::Bidi(mut s)) = rx.try_recv() else {
-            panic!("stream not announced");
-        };
-        let (data, fin) = drain_bidi(&mut s);
-        assert_eq!(data, all);
-        assert!(fin);
+        assert!(conn.close_code.is_none());
+        // Touching the last range merges, so it is not one more.
+        conn.ingest_stream(
+            0,
+            2 * super::MAX_OOO_CHUNKS_PREAUTH as u64,
+            vec![b'x'],
+            false,
+        );
+        assert_eq!(
+            conn.streams.get(&0).unwrap().recv_buf.len(),
+            super::MAX_OOO_CHUNKS_PREAUTH
+        );
+        assert!(conn.close_code.is_none());
+        // A new hole past the cap: closed, never silently dropped.
+        conn.ingest_stream(0, 1000, vec![b'x'], false);
+        assert_eq!(conn.close_code, Some(super::code::FLOW_CONTROL));
+    }
+
+    #[test]
+    fn authenticated_connections_get_the_larger_cap() {
+        let (mut conn, _rx) = app_conn_held();
+        conn.max_data_local = 1 << 20;
+        conn.stream_cap = 1 << 20;
+        conn.authed = true;
+        for i in 0..super::MAX_OOO_CHUNKS_AUTHED as u64 {
+            conn.ingest_stream(0, 2 * i + 1, vec![b'x'], false);
+        }
+        assert!(conn.close_code.is_none());
+        assert_eq!(
+            conn.streams.get(&0).unwrap().recv_buf.len(),
+            super::MAX_OOO_CHUNKS_AUTHED
+        );
+        conn.ingest_stream(0, 100_000, vec![b'x'], false);
+        assert_eq!(conn.close_code, Some(super::code::FLOW_CONTROL));
     }
 
     #[test]
     fn in_order_data_is_accepted_even_when_the_out_of_order_buffer_is_full() {
         let (mut conn, mut rx) = app_conn_held();
         conn.max_data_local = 1 << 20;
-        for i in 0..40u64 {
+        for i in 0..super::MAX_OOO_CHUNKS_PREAUTH as u64 {
             conn.ingest_stream(0, 2 * i + 2, vec![b'x'], false);
         }
-        assert_eq!(
-            conn.streams.get(&0).unwrap().recv_buf.len(),
-            super::MAX_OOO_CHUNKS
-        );
+        assert!(conn.close_code.is_none());
         // Offset 0 is deliverable at once, whatever the buffer holds.
         conn.ingest_stream(0, 0, b"a".to_vec(), false);
         let Ok(crate::quic::Ingress::Bidi(mut s)) = rx.try_recv() else {
@@ -3171,6 +3199,154 @@ mod tests {
         // Now offset 1 continues it and pulls in the buffered byte at 2.
         conn.ingest_stream(0, 1, b"b".to_vec(), false);
         assert_eq!(drain_bidi(&mut s).0, b"bx");
+        assert!(conn.close_code.is_none());
+    }
+
+    #[test]
+    fn data_behind_one_hole_is_appended_in_place() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 30;
+        conn.stream_cap = 1 << 20;
+        conn.authed = true;
+        // The 60x slowdown of v0.11.5: every packet behind a hole re-copied
+        // the whole buffered tail. Now the tail grows in place.
+        let t = std::time::Instant::now();
+        for i in 1..870u64 {
+            conn.ingest_stream(0, i * 1200, vec![(i % 251) as u8; 1200], false);
+        }
+        let took = t.elapsed();
+        {
+            let st = conn.streams.get(&0).unwrap();
+            assert_eq!(st.recv_buf.len(), 1);
+            assert_eq!(st.recv_buf[0].0, 1200);
+            assert_eq!(st.recv_buf[0].1.len(), 869 * 1200);
+            // One growing allocation, not one per packet of the full size.
+            assert!(st.recv_buf[0].1.capacity() < 2 * 870 * 1200);
+        }
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        conn.ingest_stream(0, 0, vec![0u8; 1200], true);
+        let Ok(crate::quic::Ingress::Bidi(mut s)) = rx.try_recv() else {
+            panic!("stream not announced");
+        };
+        let (data, fin) = drain_bidi(&mut s);
+        assert_eq!(data.len(), 870 * 1200);
+        assert_eq!(data[1200 * 5], 5);
+        // The FIN came on the first range, which ends at 1200: it is not
+        // the stream end, so it is not delivered as one.
+        assert!(!fin);
+    }
+
+    #[test]
+    fn insert_range_merges_bridges_and_keeps_fin() {
+        let mut b: Vec<super::Chunk> = Vec::new();
+        assert_eq!(
+            super::insert_range(&mut b, 10, b"kl".to_vec(), false, 4),
+            super::Insert::Added
+        );
+        assert_eq!(
+            super::insert_range(&mut b, 2, b"cd".to_vec(), false, 4),
+            super::Insert::Added
+        );
+        assert_eq!(
+            super::insert_range(&mut b, 20, vec![], true, 4),
+            super::Insert::Added
+        );
+        assert_eq!(b.len(), 3);
+        // Covered: duplicate.
+        assert_eq!(
+            super::insert_range(&mut b, 2, b"c".to_vec(), false, 4),
+            super::Insert::Dup
+        );
+        // Appends to [2,4) and bridges to [10,12).
+        assert_eq!(
+            super::insert_range(&mut b, 3, b"defghij".to_vec(), false, 4),
+            super::Insert::Added
+        );
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0], (2, b"cdefghijkl".to_vec(), false));
+        // Range starting before a buffered one takes its tail too.
+        assert_eq!(
+            super::insert_range(&mut b, 0, b"abc".to_vec(), false, 4),
+            super::Insert::Added
+        );
+        assert_eq!(b[0], (0, b"abcdefghijkl".to_vec(), false));
+        // Fills up to the empty FIN at 20: the FIN stays at the end.
+        assert_eq!(
+            super::insert_range(&mut b, 12, b"mnopqrst".to_vec(), false, 4),
+            super::Insert::Added
+        );
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].1, b"abcdefghijklmnopqrst".to_vec());
+        assert!(b[0].2);
+        // A FIN for the exact end of a buffered range without one is news.
+        let mut c: Vec<super::Chunk> = vec![(4, b"ef".to_vec(), false)];
+        assert_eq!(
+            super::insert_range(&mut c, 4, b"ef".to_vec(), true, 4),
+            super::Insert::Added
+        );
+        assert!(c[0].2);
+        // Disjoint past the cap.
+        let mut d: Vec<super::Chunk> = vec![(0, vec![1], false), (5, vec![1], false)];
+        assert_eq!(
+            super::insert_range(&mut d, 9, vec![1], false, 2),
+            super::Insert::Overflow
+        );
+        assert_eq!(d.len(), 2);
+    }
+
+    #[test]
+    fn crypto_flood_of_tiny_frames_closes_with_crypto_buffer_quickly() {
+        let mut conn = app_conn();
+        let lv = super::Level::Initial;
+        let t = std::time::Instant::now();
+        let mut n = 0u64;
+        'flood: for len in 1..=8u64 {
+            for off in (1..(16 * 1024 - len)).step_by(2) {
+                conn.ingest_crypto(lv, off, vec![b'x'; len as usize]);
+                n += 1;
+                if conn.close_code.is_some() {
+                    break 'flood;
+                }
+            }
+        }
+        assert_eq!(conn.close_code, Some(super::code::CRYPTO_BUFFER));
+        assert!(conn.spaces[0].crypto_pending.len() <= super::MAX_CRYPTO_CHUNKS);
+        assert_eq!(n, super::MAX_CRYPTO_CHUNKS as u64 + 1);
+        assert!(t.elapsed() < std::time::Duration::from_millis(100));
+        // Same offset, growing lengths: merged into one entry, no close.
+        let mut conn = app_conn();
+        for len in 1..2000usize {
+            conn.ingest_crypto(lv, 5, vec![b'y'; len]);
+        }
+        assert!(conn.close_code.is_none());
+        assert_eq!(conn.spaces[0].crypto_pending.len(), 1);
+    }
+
+    #[test]
+    fn a_full_application_channel_leaves_the_buffer_untouched() {
+        let (mut conn, mut rx) = app_conn_held();
+        conn.max_data_local = 1 << 30;
+        conn.stream_cap = 1 << 20;
+        conn.ingest_stream(0, 0, vec![1u8; 100], false);
+        let Ok(crate::quic::Ingress::Bidi(mut s)) = rx.try_recv() else {
+            panic!("stream not announced");
+        };
+        // Fill the 64-slot channel without reading it.
+        for i in 1..=64u64 {
+            conn.ingest_stream(0, i * 100, vec![1u8; 100], false);
+        }
+        assert_eq!(conn.streams.get(&0).unwrap().recv_buf.len(), 1);
+        let before = conn.streams.get(&0).unwrap().recv_buf[0].1.as_ptr();
+        conn.flush_inbound();
+        conn.flush_inbound();
+        // Not drained and re-inserted (no copy): the same allocation.
+        assert_eq!(conn.streams.get(&0).unwrap().recv_buf[0].1.as_ptr(), before);
+        let (data, _) = drain_bidi(&mut s);
+        assert_eq!(data.len(), 64 * 100);
+        conn.flush_inbound();
+        let (data, _) = drain_bidi(&mut s);
+        assert_eq!(data.len(), 100);
+        assert!(conn.streams.get(&0).unwrap().recv_buf.is_empty());
     }
 
     #[tokio::test]

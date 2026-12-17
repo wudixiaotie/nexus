@@ -188,14 +188,34 @@ pub fn parse_udp(buf: &[u8]) -> Result<UdpMessage> {
 }
 
 pub fn encode_udp(msg: &UdpMessage) -> Vec<u8> {
-    let mut o = Vec::with_capacity(16 + msg.addr.len() + msg.data.len());
-    o.extend_from_slice(&msg.session.to_be_bytes());
-    o.extend_from_slice(&msg.packet_id.to_be_bytes());
-    o.push(msg.frag_id);
-    o.push(msg.frag_count);
-    util::varint_push(&mut o, msg.addr.len() as u64);
-    o.extend_from_slice(msg.addr.as_bytes());
-    o.extend_from_slice(&msg.data);
+    encode_udp_parts(
+        msg.session,
+        msg.packet_id,
+        msg.frag_id,
+        msg.frag_count,
+        &msg.addr,
+        &msg.data,
+    )
+}
+
+/// encode_udp without building a UdpMessage: the payload is copied once,
+/// straight into the wire bytes.
+pub fn encode_udp_parts(
+    session: u32,
+    packet_id: u16,
+    frag_id: u8,
+    frag_count: u8,
+    addr: &str,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut o = Vec::with_capacity(16 + addr.len() + data.len());
+    o.extend_from_slice(&session.to_be_bytes());
+    o.extend_from_slice(&packet_id.to_be_bytes());
+    o.push(frag_id);
+    o.push(frag_count);
+    util::varint_push(&mut o, addr.len() as u64);
+    o.extend_from_slice(addr.as_bytes());
+    o.extend_from_slice(data);
     o
 }
 
@@ -210,15 +230,7 @@ pub const MAX_UDP_MESSAGE: usize = 1080;
 pub fn fragment_udp(session: u32, packet_id: u16, addr: &str, data: &[u8]) -> Vec<Vec<u8>> {
     let header = 4 + 2 + 1 + 1 + util::varint_len(addr.len() as u64) + addr.len();
     if header + data.len() <= MAX_UDP_MESSAGE {
-        let msg = UdpMessage {
-            session,
-            packet_id: 0,
-            frag_id: 0,
-            frag_count: 1,
-            addr: addr.to_string(),
-            data: data.to_vec(),
-        };
-        return vec![encode_udp(&msg)];
+        return vec![encode_udp_parts(session, 0, 0, 1, addr, data)];
     }
     if header >= MAX_UDP_MESSAGE {
         return Vec::new();
@@ -231,14 +243,7 @@ pub fn fragment_udp(session: u32, packet_id: u16, addr: &str, data: &[u8]) -> Ve
     data.chunks(room)
         .enumerate()
         .map(|(i, chunk)| {
-            encode_udp(&UdpMessage {
-                session,
-                packet_id: packet_id.max(1),
-                frag_id: i as u8,
-                frag_count: count as u8,
-                addr: addr.to_string(),
-                data: chunk.to_vec(),
-            })
+            encode_udp_parts(session, packet_id.max(1), i as u8, count as u8, addr, chunk)
         })
         .collect()
 }

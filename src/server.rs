@@ -1510,11 +1510,20 @@ struct Hy2Udp {
 
 impl Hy2Udp {
     /// Drop the per-connection slots: client count, device slot, session cap.
+    /// The UDP sessions go too: their sockets would otherwise stay open
+    /// until the idle timeout although no reply can reach the client.
     async fn release(&self) {
         self.unauth.lock().unwrap_or_else(|p| p.into_inner()).take();
         *self.client_guard.lock().await = None;
         *self.device_guard.lock().await = None;
         *self.permit.lock().await = None;
+        let gone: Vec<UdpSession> = {
+            let mut g = self.inner.lock().await;
+            g.socks.drain().map(|(_, s)| s).collect()
+        };
+        for s in gone {
+            s.close((stats::EndBy::QuicGone, ""));
+        }
     }
 }
 
@@ -1523,17 +1532,89 @@ struct Hy2UdpInner {
     socks: std::collections::HashMap<u32, UdpSession>,
 }
 
-struct UdpSession {
-    sock: Arc<tokio::net::UdpSocket>,
-    addr: String,
-    /// Unix millis of the last datagram either way. The reader task closes
-    /// the socket after [`HY2_UDP_IDLE`] without traffic (hysteria's
+/// Most targets (and reply names) one UDP session remembers. Past it the
+/// oldest is forgotten; a forgotten target is only resolved again.
+const HY2_UDP_TARGETS: usize = 16;
+
+/// State the reader tasks of one session share with it.
+struct UdpCore {
+    /// Unix millis of the last datagram either way. The readers close the
+    /// session after HY2_UDP_IDLE without traffic (hysteria's
     /// udpIdleTimeout), so a client cannot leak sockets and tasks.
-    last: Arc<std::sync::atomic::AtomicU64>,
+    last: std::sync::atomic::AtomicU64,
     conn: Arc<Conn>,
-    /// The reader task. Aborted when the session is replaced by the same
-    /// session id with another target, so its socket and fd go at once.
-    reader: tokio::task::AbortHandle,
+    /// Resolved address -> the name the client sent to, so a reply from
+    /// 1.2.3.4:53 goes back as example.com:53 when the client asked for
+    /// that (hysteria's OriginalAddr). Bounded by HY2_UDP_TARGETS.
+    names: std::sync::Mutex<Vec<(SocketAddr, String)>>,
+}
+
+impl UdpCore {
+    fn reply_addr(&self, from: SocketAddr) -> String {
+        let names = self.names.lock().unwrap_or_else(|p| p.into_inner());
+        match names.iter().find(|(a, _)| *a == from) {
+            Some((_, n)) => n.clone(),
+            None => from.to_string(),
+        }
+    }
+}
+
+/// One Hysteria UDP session: like hysteria's udpSessionEntry, one
+/// unconnected socket per address family, so a session that talks to many
+/// targets (DNS to several servers, DHT, STUN) keeps one socket and gets
+/// every reply. The IPv6 socket is bound only when an IPv6 target is used.
+struct UdpSession {
+    core: Arc<UdpCore>,
+    v4: Option<Arc<tokio::net::UdpSocket>>,
+    v6: Option<Arc<tokio::net::UdpSocket>>,
+    /// What the client sent to -> the address it resolved to, newest last.
+    targets: Vec<(String, SocketAddr)>,
+    readers: Vec<tokio::task::AbortHandle>,
+}
+
+impl UdpSession {
+    fn sock_for(&self, target: SocketAddr) -> Option<Arc<tokio::net::UdpSocket>> {
+        if target.is_ipv4() {
+            self.v4.clone()
+        } else {
+            self.v6.clone()
+        }
+    }
+
+    fn target(&self, addr: &str) -> Option<SocketAddr> {
+        self.targets
+            .iter()
+            .find(|(a, _)| a == addr)
+            .map(|(_, t)| *t)
+    }
+
+    fn remember(&mut self, addr: &str, target: SocketAddr) {
+        if self.target(addr).is_some() {
+            return;
+        }
+        if self.targets.len() >= HY2_UDP_TARGETS {
+            self.targets.remove(0);
+        }
+        self.targets.push((addr.to_string(), target));
+        if addr != target.to_string() {
+            let mut names = self.core.names.lock().unwrap_or_else(|p| p.into_inner());
+            names.retain(|(a, _)| *a != target);
+            if names.len() >= HY2_UDP_TARGETS {
+                names.remove(0);
+            }
+            names.push((target, addr.to_string()));
+        }
+    }
+
+    /// Stop the readers (their sockets and fds go with them) and record how
+    /// the session ended. The stats line is written once, when the last
+    /// Arc of the connection drops.
+    fn close(self, by: (stats::EndBy, &'static str)) {
+        self.core.conn.end(by);
+        for r in &self.readers {
+            r.abort();
+        }
+    }
 }
 
 const HY2_UDP_IDLE: Duration = Duration::from_secs(60);
@@ -1586,35 +1667,50 @@ impl Hy2Udp {
         let Some((addr, payload)) = assembled else {
             return;
         };
-        if self.ensure_socket(session, &addr).await.is_err() {
-            return;
-        }
-        let sock = {
-            let g = self.inner.lock().await;
-            g.socks.get(&session).map(|s| {
-                s.last.store(util::mono_ms(), Ordering::Relaxed);
-                (s.sock.clone(), Arc::clone(&s.conn))
-            })
-        };
-        if let Some((sock, conn)) = sock {
-            // H15: UDP upload is charged to the global up cap. Over the cap
-            // the datagram is dropped, as a congested link would.
-            if self.shared.bw.up.try_take(payload.len()) && sock.send(&payload).await.is_ok() {
-                conn.add_up(payload.len());
-            }
-        }
+        let _ = self.send_udp(session, &addr, &payload).await;
     }
 
-    async fn ensure_socket(self: &Arc<Self>, session: u32, addr: &str) -> Result<()> {
-        {
+    /// Send one client datagram to addr from the session's socket. A target
+    /// seen before is sent to directly; a new one is resolved and checked
+    /// against the outbound guard first. Not logged on failure: a client
+    /// retrying a blocked target would write one line per datagram.
+    async fn send_udp(self: &Arc<Self>, session: u32, addr: &str, payload: &[u8]) -> Result<()> {
+        let known = {
             let g = self.inner.lock().await;
-            if let Some(existing) = g.socks.get(&session) {
-                if existing.addr == addr {
-                    return Ok(());
+            match g.socks.get(&session) {
+                Some(s) => {
+                    s.core.last.store(util::mono_ms(), Ordering::Relaxed);
+                    s.target(addr)
+                        .and_then(|t| s.sock_for(t).map(|k| (t, k, Arc::clone(&s.core))))
                 }
-            } else if g.socks.len() >= HY2_UDP_MAX {
-                return Err(err!("too many udp sessions"));
+                None if g.socks.len() >= HY2_UDP_MAX => {
+                    return Err(err!("too many udp sessions"));
+                }
+                None => None,
             }
+        };
+        // H15: UDP upload is charged to the global up cap. Over the cap the
+        // datagram is dropped, as a congested link would.
+        if !self.shared.bw.up.try_take(payload.len()) {
+            return Ok(());
+        }
+        if let Some((target, sock, core)) = known {
+            return match sock.send_to(payload, target).await {
+                Ok(_) => {
+                    core.conn.add_up(payload.len());
+                    Ok(())
+                }
+                Err(e) => {
+                    if crate::dial::is_unreachable(&e) {
+                        crate::dial::mark_unreachable(target.ip());
+                        // Resolve again next time: another address may work.
+                        if let Some(s) = self.inner.lock().await.socks.get_mut(&session) {
+                            s.targets.retain(|(a, _)| a != addr);
+                        }
+                    }
+                    Err(e.into())
+                }
+            };
         }
         let meter = self
             .user()
@@ -1623,142 +1719,180 @@ impl Hy2Udp {
         let addrs = allowed_addrs(&self.shared, host, port).await?;
         let mut last = err!("udp no address");
         for target in addrs {
-            let ip = target.ip();
-            let bind = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-            let sock = match tokio::net::UdpSocket::bind(bind).await {
-                Ok(s) => s,
+            let (sock, core) = match self.socket_for(session, target, addr, &meter).await {
+                Ok(v) => v,
                 Err(e) => {
-                    last = e.into();
+                    last = e;
                     continue;
                 }
             };
-            // A connected UDP socket picks its route now, so a family with no
-            // route (ENETUNREACH) fails here and the next address is tried.
-            if let Err(e) = sock.connect(target).await {
-                if crate::dial::is_unreachable(&e) {
-                    crate::dial::mark_unreachable(ip);
-                }
-                last = e.into();
-                continue;
-            }
-            crate::dial::mark_reachable(ip);
-            let sock = Arc::new(sock);
-            let reader = Arc::clone(&sock);
-            let egress = self.egress.clone();
-            let addr_owned = addr.to_string();
-            let last = Arc::new(std::sync::atomic::AtomicU64::new(util::mono_ms()));
-            let seen = Arc::clone(&last);
-            let remote = sock.peer_addr().ok().map(|a| a.ip()).or(Some(ip));
-            let conn = Arc::new(meter.open_kex(Proto::Hy2Udp, self.peer, addr, "", remote));
-            let counted = Arc::clone(&conn);
-            let owner = Arc::downgrade(self);
-            let bw = Arc::clone(&self.shared.bw);
-            let handle = tokio::spawn(async move {
-                // hysteria's udpBufferSize. Replies above one datagram are
-                // fragmented (M8) instead of producing an oversize packet.
-                let mut buf = vec![0u8; 4096];
-                let mut packet_id: u16 = 0;
-                let end;
-                loop {
-                    let n = match tokio::time::timeout(HY2_UDP_IDLE, reader.recv(&mut buf)).await {
-                        Ok(Ok(n)) => n,
-                        Ok(Err(e)) => {
-                            end = stats::EndBy::from_io(stats::EndBy::OriginErr, &e);
-                            break;
-                        }
-                        Err(_) => {
-                            let idle = util::mono_ms().saturating_sub(seen.load(Ordering::Relaxed));
-                            if idle >= HY2_UDP_IDLE.as_millis() as u64 {
-                                end = (stats::EndBy::Idle, "");
-                                break;
-                            }
-                            continue;
-                        }
-                    };
-                    seen.store(util::mono_ms(), Ordering::Relaxed);
-                    // H15, the download half: a reply over the global down
-                    // cap is dropped, as a congested link would, the same as
-                    // the upload in `push_client`.
-                    if !bw.down.try_take(n) {
-                        continue;
-                    }
-                    counted.add_down(n);
-                    packet_id = packet_id.wrapping_add(1).max(1);
-                    let parts =
-                        crate::hy2::fragment_udp(session, packet_id, &addr_owned, &buf[..n]);
-                    let mut gone = false;
-                    for part in parts {
-                        if egress.send(Egress::Datagram(part)).await.is_err() {
-                            gone = true;
-                            break;
+            match sock.send_to(payload, target).await {
+                Ok(_) => {
+                    crate::dial::mark_reachable(target.ip());
+                    core.conn.add_up(payload.len());
+                    if let Some(s) = self.inner.lock().await.socks.get_mut(&session) {
+                        if Arc::ptr_eq(&s.core, &core) {
+                            s.remember(addr, target);
                         }
                     }
-                    if gone {
-                        // The QUIC connection is gone.
-                        end = (stats::EndBy::QuicGone, "");
-                        break;
-                    }
-                }
-                counted.end(end);
-                if let Some(owner) = owner.upgrade() {
-                    let mut g = owner.inner.lock().await;
-                    if g.socks
-                        .get(&session)
-                        .map(|s| Arc::ptr_eq(&s.sock, &reader))
-                        .unwrap_or(false)
-                    {
-                        g.socks.remove(&session);
-                    }
-                }
-            });
-            let reader = handle.abort_handle();
-            let mut g = self.inner.lock().await;
-            // Check again under the lock: another datagram of this
-            // connection may have changed the table while this one resolved
-            // and connected.
-            match g.socks.get(&session) {
-                Some(existing) if existing.addr == addr => {
-                    // Same target, opened meanwhile: keep it.
-                    drop(g);
-                    conn.end(stats::EndBy::Client);
-                    reader.abort();
                     return Ok(());
                 }
-                None if g.socks.len() >= HY2_UDP_MAX => {
-                    drop(g);
-                    conn.end(stats::EndBy::Err);
-                    reader.abort();
-                    return Err(err!("too many udp sessions"));
+                Err(e) => {
+                    // A family with no route (ENETUNREACH): try the next.
+                    if crate::dial::is_unreachable(&e) {
+                        crate::dial::mark_unreachable(target.ip());
+                        last = e.into();
+                        continue;
+                    }
+                    return Err(e.into());
                 }
-                _ => {}
             }
-            let old = g.socks.insert(
+        }
+        Err(last)
+    }
+
+    /// The session's socket for target's family, opening the session (one
+    /// stats connection, logged with its first target) and binding the
+    /// socket on first use.
+    async fn socket_for(
+        self: &Arc<Self>,
+        session: u32,
+        target: SocketAddr,
+        addr: &str,
+        meter: &Arc<UserMeter>,
+    ) -> Result<(Arc<tokio::net::UdpSocket>, Arc<UdpCore>)> {
+        let mut g = self.inner.lock().await;
+        if !g.socks.contains_key(&session) {
+            if g.socks.len() >= HY2_UDP_MAX {
+                return Err(err!("too many udp sessions"));
+            }
+            let conn =
+                Arc::new(meter.open_kex(Proto::Hy2Udp, self.peer, addr, "", Some(target.ip())));
+            g.socks.insert(
                 session,
                 UdpSession {
-                    sock,
-                    addr: addr.to_string(),
-                    last,
-                    conn,
-                    reader,
+                    core: Arc::new(UdpCore {
+                        last: std::sync::atomic::AtomicU64::new(util::mono_ms()),
+                        conn,
+                        names: std::sync::Mutex::new(Vec::new()),
+                    }),
+                    v4: None,
+                    v6: None,
+                    targets: Vec::new(),
+                    readers: Vec::new(),
                 },
             );
-            drop(g);
-            if let Some(old) = old {
-                // The client moved this session to another target. Stop the
-                // old reader now: it holds the old socket (fd) until its
-                // idle timeout otherwise, and its cleanup only removes its
-                // own socket, so the new entry stays. Dropping the task
-                // drops its Arc<Conn>, and the entry's Arc<Conn> is dropped
-                // with the old session, so the connection is counted down
-                // and its "conn close" line is written exactly once.
-                old.conn.end(stats::EndBy::Client);
-                old.reader.abort();
-            }
-            return Ok(());
         }
-        // Not logged: a client retrying a blocked target would write one line
-        // per datagram.
-        Err(last)
+        let s = g.socks.get_mut(&session).expect("inserted above");
+        if let Some(sock) = s.sock_for(target) {
+            return Ok((sock, Arc::clone(&s.core)));
+        }
+        let bind = if target.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let sock = match tokio::net::UdpSocket::bind(bind).await {
+            Ok(k) => Arc::new(k),
+            Err(e) => {
+                // A session that never got a socket is not kept.
+                if s.v4.is_none() && s.v6.is_none() {
+                    if let Some(s) = g.socks.remove(&session) {
+                        s.close((stats::EndBy::Err, ""));
+                    }
+                }
+                return Err(e.into());
+            }
+        };
+        let core = Arc::clone(&s.core);
+        let handle = tokio::spawn(udp_reader(
+            Arc::clone(&sock),
+            Arc::clone(&core),
+            session,
+            self.egress.clone(),
+            Arc::clone(&self.shared.bw),
+            Arc::downgrade(self),
+        ));
+        s.readers.push(handle.abort_handle());
+        if target.is_ipv4() {
+            s.v4 = Some(Arc::clone(&sock));
+        } else {
+            s.v6 = Some(Arc::clone(&sock));
+        }
+        Ok((sock, core))
+    }
+}
+
+/// Reads replies for one session socket and sends them to the client.
+/// Ends the whole session on idle, a socket error, or a gone connection.
+async fn udp_reader(
+    sock: Arc<tokio::net::UdpSocket>,
+    core: Arc<UdpCore>,
+    session: u32,
+    egress: tokio::sync::mpsc::Sender<Egress>,
+    bw: Arc<crate::bw::Bandwidth>,
+    owner: std::sync::Weak<Hy2Udp>,
+) {
+    // hysteria's udpBufferSize. Replies above one datagram are fragmented
+    // (M8) instead of producing an oversize packet.
+    let mut buf = vec![0u8; 4096];
+    let mut packet_id: u16 = 0;
+    let end: (stats::EndBy, &'static str);
+    loop {
+        let (n, from) = match tokio::time::timeout(HY2_UDP_IDLE, sock.recv_from(&mut buf)).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                end = stats::EndBy::from_io(stats::EndBy::OriginErr, &e);
+                break;
+            }
+            Err(_) => {
+                let idle = util::mono_ms().saturating_sub(core.last.load(Ordering::Relaxed));
+                if idle >= HY2_UDP_IDLE.as_millis() as u64 {
+                    end = (stats::EndBy::Idle, "");
+                    break;
+                }
+                continue;
+            }
+        };
+        core.last.store(util::mono_ms(), Ordering::Relaxed);
+        // H15, the download half: a reply over the global down cap is
+        // dropped, as a congested link would, like the upload.
+        if !bw.down.try_take(n) {
+            continue;
+        }
+        core.conn.add_down(n);
+        packet_id = packet_id.wrapping_add(1).max(1);
+        let reply_addr = core.reply_addr(from);
+        let parts = crate::hy2::fragment_udp(session, packet_id, &reply_addr, &buf[..n]);
+        let mut gone = false;
+        for part in parts {
+            if egress.send(Egress::Datagram(part)).await.is_err() {
+                gone = true;
+                break;
+            }
+        }
+        if gone {
+            // The QUIC connection is gone.
+            end = (stats::EndBy::QuicGone, "");
+            break;
+        }
+    }
+    core.conn.end(end);
+    drop(sock);
+    if let Some(owner) = owner.upgrade() {
+        let mut g = owner.inner.lock().await;
+        let mine = g
+            .socks
+            .get(&session)
+            .map(|s| Arc::ptr_eq(&s.core, &core))
+            .unwrap_or(false);
+        if mine {
+            if let Some(s) = g.socks.remove(&session) {
+                drop(g);
+                // Aborts this task too; nothing is left to do after.
+                s.close(end);
+            }
+        }
     }
 }
 
@@ -3082,13 +3216,50 @@ mod tests {
         assert!(ct_eq(b"pass", b"pass") && !ct_eq(b"pass", b"pasS") && !ct_eq(b"pass", b"pas"));
     }
 
-    /// One Hy2 UDP session id that moves to another target replaces its
-    /// socket: the old reader task is aborted (its socket and fd go with
-    /// it), the old connection is closed once, and the table keeps one entry.
+    /// One Hy2 UDP session talking to two targets (hysteria's
+    /// udpSessionEntry): one unconnected IPv4 socket, no IPv6 socket, and the
+    /// replies of both come back, including one still in flight when the
+    /// client moved on. A target named by domain is answered with that name.
     #[tokio::test]
-    async fn hy2_udp_session_changing_target_aborts_the_old_reader() {
-        let shared = decoy_test_shared("udp-retarget");
-        let (etx, _erx) = tokio::sync::mpsc::channel(64);
+    async fn hy2_udp_session_with_two_targets_keeps_one_socket_and_both_replies() {
+        let dir = std::env::temp_dir().join(format!("nexus-udp2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = crate::cli::Opts::parse(&[
+            "nexus".to_string(),
+            "--db".to_string(),
+            dir.join("nexus.db").display().to_string(),
+            "--allow-loopback".to_string(),
+        ])
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.domain = "proxy.example.com".into();
+        cfg.limits.bw_up = Some(12_500_000);
+        cfg.limits.bw_down = Some(12_500_000);
+        cfg.reality_sk = Some([7u8; 32]);
+        cfg.short_id = Some([1u8; 8]);
+        let shared = Arc::new(Shared::from_config(opts, cfg).unwrap());
+
+        // Two echo servers; the first answers late, after the client has
+        // already sent to the second.
+        async fn echo(delay: u64) -> u16 {
+            let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = s.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                loop {
+                    let Ok((n, from)) = s.recv_from(&mut b).await else {
+                        return;
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let _ = s.send_to(&b[..n], from).await;
+                }
+            });
+            port
+        }
+        let pa = echo(150).await;
+        let pb = echo(0).await;
+
+        let (etx, mut erx) = tokio::sync::mpsc::channel(64);
         let udp = Arc::new(Hy2Udp::new(
             etx,
             Arc::clone(&shared),
@@ -3096,38 +3267,42 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicU64::new(0)),
             None,
         ));
-        let meter = stats::UserMeter::new("t");
-        *udp.user.lock().unwrap() = Some(meter);
+        *udp.user.lock().unwrap() = Some(stats::UserMeter::new("t"));
 
-        udp.ensure_socket(1, "1.1.1.1:9001").await.unwrap();
-        let (old_sock, old_reader, old_conn) = {
-            let g = udp.inner.lock().await;
-            let s = g.socks.get(&1).unwrap();
-            (Arc::clone(&s.sock), s.reader.clone(), Arc::clone(&s.conn))
-        };
-        // Same target again: nothing changes.
-        udp.ensure_socket(1, "1.1.1.1:9001").await.unwrap();
-        assert!(Arc::ptr_eq(
-            &udp.inner.lock().await.socks.get(&1).unwrap().sock,
-            &old_sock
-        ));
-
-        udp.ensure_socket(1, "8.8.8.8:9002").await.unwrap();
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        {
+        let a = format!("127.0.0.1:{pa}");
+        let b = format!("localhost:{pb}");
+        udp.send_udp(1, &a, b"to-a").await.unwrap();
+        udp.send_udp(1, &b, b"to-b").await.unwrap();
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            let Some(Egress::Datagram(d)) =
+                tokio::time::timeout(Duration::from_secs(3), erx.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("no datagram");
+            };
+            let m = crate::hy2::parse_udp(&d).unwrap();
+            assert_eq!(m.session, 1);
+            got.push((m.addr, m.data));
+        }
+        got.sort();
+        let mut want = vec![(a.clone(), b"to-a".to_vec()), (b.clone(), b"to-b".to_vec())];
+        want.sort();
+        assert_eq!(got, want);
+        let conn = {
             let g = udp.inner.lock().await;
             assert_eq!(g.socks.len(), 1);
             let s = g.socks.get(&1).unwrap();
-            assert_eq!(s.addr, "8.8.8.8:9002");
-            assert!(!Arc::ptr_eq(&s.sock, &old_sock));
-            assert!(!s.reader.is_finished());
-        }
-        assert!(old_reader.is_finished(), "old reader was not aborted");
-        // Only this clone is left: the aborted task and the replaced table
-        // entry both dropped the old socket, so its fd is closed.
-        assert_eq!(Arc::strong_count(&old_sock), 1);
-        assert_eq!(Arc::strong_count(&old_conn), 1);
-        assert_eq!(old_conn.end_by(), stats::EndBy::Client);
+            assert!(s.v4.is_some());
+            assert!(s.v6.is_none());
+            assert_eq!(s.readers.len(), 1);
+            assert_eq!(s.targets.len(), 2);
+            Arc::clone(&s.core.conn)
+        };
+        // The connection going away closes the session and its socket.
+        udp.release().await;
+        assert!(udp.inner.lock().await.socks.is_empty());
+        assert_eq!(conn.end_by(), stats::EndBy::QuicGone);
     }
 }

@@ -68,10 +68,14 @@ pub fn protect_long(
     let pn_off = hdr.len();
     let pn_bytes = pn.to_be_bytes();
     hdr.extend_from_slice(&pn_bytes[8 - pn_len..]);
-    let mut body = payload.to_vec();
+    // Sealed in place behind the header: no copy of the payload.
+    let hl = hdr.len();
+    hdr.reserve(payload.len() + 16);
+    hdr.extend_from_slice(payload);
     let nonce = crypto::traffic_nonce(&keys.iv, pn);
-    crypto::aes128_seal(&keys.key, &nonce, &hdr, &mut body)?;
-    hdr.extend_from_slice(&body);
+    let (aad, body) = hdr.split_at_mut(hl);
+    let tag = crypto::aes128_seal_detached(&keys.key, &nonce, aad, body)?;
+    hdr.extend_from_slice(&tag);
     apply_hp(&mut hdr, keys, pn_off, pn_len, true)?;
     let _ = pn_bytes;
     Ok(hdr)
@@ -95,10 +99,13 @@ pub fn protect_short(
     let pn_off = hdr.len();
     let pn_bytes = pn.to_be_bytes();
     hdr.extend_from_slice(&pn_bytes[8 - pn_len..]);
-    let mut body = payload.to_vec();
+    let hl = hdr.len();
+    hdr.reserve(payload.len() + 16);
+    hdr.extend_from_slice(payload);
     let nonce = crypto::traffic_nonce(&keys.iv, pn);
-    crypto::aes128_seal(&keys.key, &nonce, &hdr, &mut body)?;
-    hdr.extend_from_slice(&body);
+    let (aad, body) = hdr.split_at_mut(hl);
+    let tag = crypto::aes128_seal_detached(&keys.key, &nonce, aad, body)?;
+    hdr.extend_from_slice(&tag);
     apply_hp(&mut hdr, keys, pn_off, pn_len, false)?;
     Ok(hdr)
 }
@@ -314,26 +321,28 @@ pub(crate) fn decrypt_body(
     if end < pn_off + 4 + 16 || buf.len() < end {
         return Err(err!("sample"));
     }
-    let mut pkt = buf[..end].to_vec();
+    // Only the header is copied to unmask it; the body is copied once and
+    // opened in place.
     let mut sample = [0u8; 16];
-    sample.copy_from_slice(&pkt[pn_off + 4..pn_off + 20]);
+    sample.copy_from_slice(&buf[pn_off + 4..pn_off + 20]);
     let mask = crypto::aes128_block(&keys.hp, &sample);
-    if long {
-        pkt[0] ^= mask[0] & 0x0f;
+    let first = if long {
+        buf[0] ^ (mask[0] & 0x0f)
     } else {
-        pkt[0] ^= mask[0] & 0x1f;
-    }
-    let pn_len = ((pkt[0] & 0x03) as usize) + 1;
+        buf[0] ^ (mask[0] & 0x1f)
+    };
+    let pn_len = ((first & 0x03) as usize) + 1;
+    let mut header = buf[..pn_off + pn_len].to_vec();
+    header[0] = first;
     for i in 0..pn_len {
-        pkt[pn_off + i] ^= mask[1 + i];
+        header[pn_off + i] ^= mask[1 + i];
     }
     let mut pn_raw = 0u64;
     for i in 0..pn_len {
-        pn_raw = (pn_raw << 8) | pkt[pn_off + i] as u64;
+        pn_raw = (pn_raw << 8) | header[pn_off + i] as u64;
     }
     let pn = decode_pn(pn_raw, pn_len, expected_pn);
-    let header = pkt[..pn_off + pn_len].to_vec();
-    let mut body = pkt[pn_off + pn_len..].to_vec();
+    let mut body = buf[pn_off + pn_len..end].to_vec();
     let nonce = crypto::traffic_nonce(&keys.iv, pn);
     let n = crypto::aes128_open(&keys.key, &nonce, &header, &mut body)?;
     body.truncate(n);

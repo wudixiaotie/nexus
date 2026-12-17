@@ -50,7 +50,7 @@ pub(crate) struct Space {
     /// Contiguous CRYPTO bytes received from offset 0.
     pub(crate) crypto_buf: Vec<u8>,
     /// Out-of-order CRYPTO chunks past `crypto_buf`.
-    pub(crate) crypto_pending: Vec<(u64, Vec<u8>)>,
+    pub(crate) crypto_pending: Vec<super::conn::Chunk>,
     /// Set when a packet arrives. Cleared when an ACK covering it is emitted.
     pub(crate) ack_pending: bool,
     pub(crate) largest_acked: u64,
